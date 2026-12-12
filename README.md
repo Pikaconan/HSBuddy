@@ -122,6 +122,16 @@ npm run tauri build
 
 ---
 
+## 联系与交流
+
+使用过程中遇到 Bug、新机制计数需求或功能建议，欢迎通过以下方式交流反馈：
+
+- **QQ 交流群**：`1128868170`
+- **电子邮箱**：`pikaconan@qq.com`
+- **问题反馈**：[GitHub Issues](https://github.com/Pikaconan/HSBuddy/issues)
+
+---
+
 ## 致谢
 
 - 卡牌数据来源：[HearthstoneJSON](https://hearthstonejson.com/)

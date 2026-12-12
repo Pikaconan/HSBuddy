@@ -710,6 +710,62 @@
       line-height: 1.6;
     }
 
+    /* Contact Cards */
+    .contact-value {
+      margin-top: 14px;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      word-break: break-all;
+    }
+
+    .contact-actions {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 20px;
+    }
+
+    .contact-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 16px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: border-color 0.2s ease, background-color 0.2s ease, color 0.2s ease, transform 0.15s ease;
+    }
+
+    .contact-btn:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .contact-btn:active {
+      transform: scale(0.97);
+    }
+
+    .contact-btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .contact-btn-primary:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      color: #ffffff;
+    }
+
     /* Footer */
     footer {
       border-top: 1px solid var(--border);
@@ -766,6 +822,7 @@
         <li><a href="#hud">浮窗交互</a></li>
         <li><a href="#architecture">纯日志架构</a></li>
         <li><a href="#stats">生态与复盘</a></li>
+        <li><a href="#contact">联系交流</a></li>
       </ul>
       <div class="nav-actions">
         <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换深色模式">
@@ -1155,6 +1212,45 @@
     </div>
   </section>
 
+  <!-- Contact Section -->
+  <section id="contact">
+    <div class="container">
+      <div class="section-header">
+        <div class="section-tag">联系与交流</div>
+        <h2 class="section-title">欢迎反馈问题与共建交流。</h2>
+        <p class="section-desc">
+          遇到日志解析异常、新版本机制计数需求或产品改进建议，欢迎加入 QQ 交流群或直接发送邮件联系。
+        </p>
+      </div>
+
+      <div class="bento-grid">
+        <div class="card col-6">
+          <div class="card-badge">社区交流</div>
+          <h3>QQ 交流群</h3>
+          <p>分享使用反馈、同步版本更新动态、探讨标准/狂野卡组与新机制适配需求。</p>
+          <div class="contact-value">1128868170</div>
+          <div class="contact-actions">
+            <button class="contact-btn contact-btn-primary" type="button" data-copy="1128868170" data-label="复制群号">
+              复制群号
+            </button>
+          </div>
+        </div>
+
+        <div class="card col-6">
+          <div class="card-badge">邮件联系</div>
+          <h3>电子邮箱</h3>
+          <p>如涉及日志样本反馈、问题排查或合作交流，欢迎直接通过邮件联系开发者。</p>
+          <div class="contact-value">pikaconan@qq.com</div>
+          <div class="contact-actions">
+            <button class="contact-btn contact-btn-primary" type="button" data-copy="pikaconan@qq.com" data-label="复制邮箱">
+              复制邮箱
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <footer>
     <div class="container footer-inner">
       <div>HSBuddy · 炉石传说现代化桌面记牌器（Tauri v2 · Rust · React 19 · Tailwind CSS v4）</div>
@@ -1266,12 +1362,42 @@
       });
     });
 
-    // 4. Demo Copy Button
+    // 4. Demo Copy Button & Contact Copy Buttons
+    function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+      }
+      fallbackCopy(text);
+      return Promise.resolve();
+    }
+
+    function fallbackCopy(text) {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      try { document.execCommand("copy"); } catch {}
+      document.body.removeChild(textarea);
+    }
+
     const demoCopyBtn = document.getElementById("demoCopyBtn");
     demoCopyBtn.addEventListener("click", () => {
-      navigator.clipboard?.writeText("Opponent#1234").catch(() => {});
+      copyText("Opponent#1234");
       demoCopyBtn.textContent = "已复制 ✓";
       setTimeout(() => { demoCopyBtn.textContent = "复制"; }, 1400);
+    });
+
+    document.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const text = btn.getAttribute("data-copy");
+        const defaultLabel = btn.getAttribute("data-label") || "复制";
+        if (!text) return;
+        copyText(text);
+        btn.textContent = "已复制 ✓";
+        setTimeout(() => { btn.textContent = defaultLabel; }, 1400);
+      });
     });
   </script>
 </body>
