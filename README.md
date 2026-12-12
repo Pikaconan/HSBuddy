@@ -76,6 +76,8 @@ hsbuddy/
 │   │   ├── meta_browser.rs     # HSGuru 内嵌 WebView 与原生数据解码
 │   │   └── storage.rs          # SQLite 卡组/战绩/录像/设置持久化
 │   └── assets/                 # HSGuru 注入脚本与样式
+├── index.html                  # 主窗口 HTML 入口
+├── overlay.html                # 透明游戏浮窗 HTML 入口
 ├── hsbuddy.html                # 项目独立展示落地页
 ├── package.json
 └── vite.config.ts
