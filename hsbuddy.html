@@ -1,0 +1,1152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HSBuddy — 为炉石传说打造的现代轻量化记牌器</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --bg-elevated: #ffffff;
+      --bg-subtle: #ebebf0;
+      --nav-bg: rgba(251, 251, 253, 0.78);
+      --text-primary: #1d1d1f;
+      --text-secondary: #6e6e73;
+      --text-tertiary: #86868b;
+      --border: rgba(0, 0, 0, 0.08);
+      --border-strong: rgba(0, 0, 0, 0.14);
+      --accent: #0071e3;
+      --accent-hover: #0077ed;
+      --accent-warm: #f59e0b;
+      --shadow-card: 0 10px 36px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.04);
+      --shadow-hover: 0 20px 48px rgba(0, 0, 0, 0.09), 0 2px 6px rgba(0, 0, 0, 0.05);
+      --code-bg: #1d1d1f;
+      --code-text: #f5f5f7;
+      --pill-bg: rgba(0, 113, 227, 0.1);
+      --pill-text: #0066cc;
+      --hero-grad: radial-gradient(80% 60% at 50% 0%, rgba(0, 113, 227, 0.11), transparent 70%),
+                   radial-gradient(60% 50% at 85% 20%, rgba(245, 158, 11, 0.10), transparent 65%);
+    }
+
+    html[data-theme="dark"] {
+      --bg: #000000;
+      --bg-elevated: #141416;
+      --bg-subtle: #1d1d21;
+      --nav-bg: rgba(18, 18, 20, 0.76);
+      --text-primary: #f5f5f7;
+      --text-secondary: #a1a1a6;
+      --text-tertiary: #6e6e73;
+      --border: rgba(255, 255, 255, 0.1);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --accent: #2997ff;
+      --accent-hover: #47a6ff;
+      --accent-warm: #fbbf24;
+      --shadow-card: 0 12px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      --shadow-hover: 0 22px 54px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+      --code-bg: #1d1d21;
+      --code-text: #e5e5ea;
+      --pill-bg: rgba(41, 151, 255, 0.16);
+      --pill-text: #64b5ff;
+      --hero-grad: radial-gradient(80% 60% at 50% 0%, rgba(41, 151, 255, 0.16), transparent 70%),
+                   radial-gradient(60% 50% at 85% 20%, rgba(245, 158, 11, 0.12), transparent 65%);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-top: 72px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+        "PingFang SC", "Microsoft YaHei UI", "Segoe UI", Roboto, sans-serif;
+      background-color: var(--bg);
+      color: var(--text-primary);
+      transition: background-color 0.3s ease, color 0.3s ease;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text-primary);
+      line-height: 1.55;
+      overflow-x: hidden;
+    }
+
+    /* Sticky Apple-style Navigation */
+    .navbar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      height: 54px;
+      background: var(--nav-bg);
+      backdrop-filter: saturate(180%) blur(20px);
+      -webkit-backdrop-filter: saturate(180%) blur(20px);
+      border-bottom: 1px solid var(--border);
+      transition: background-color 0.3s ease, border-color 0.3s ease;
+    }
+
+    .nav-inner {
+      max-width: 1120px;
+      height: 100%;
+      margin: 0 auto;
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--text-primary);
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+    }
+
+    .brand-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-size: 14px;
+      box-shadow: 0 4px 12px rgba(245, 158, 11, 0.35);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      list-style: none;
+    }
+
+    .nav-links a {
+      text-decoration: none;
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 500;
+      transition: color 0.2s ease;
+    }
+
+    .nav-links a:hover,
+    .nav-links a.active {
+      color: var(--text-primary);
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .theme-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: transform 0.15s ease, background-color 0.25s ease, border-color 0.25s ease;
+    }
+
+    .theme-toggle:hover {
+      border-color: var(--accent);
+    }
+
+    .theme-toggle:active {
+      transform: scale(0.96);
+    }
+
+    /* Layout Container */
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Hero Section */
+    .hero {
+      position: relative;
+      padding: 96px 0 72px;
+      text-align: center;
+      background-image: var(--hero-grad);
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      color: var(--pill-text);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      margin-bottom: 22px;
+    }
+
+    .hero h1 {
+      font-size: clamp(40px, 6vw, 68px);
+      font-weight: 700;
+      letter-spacing: -0.035em;
+      line-height: 1.08;
+      margin-bottom: 20px;
+    }
+
+    .hero-gradient-text {
+      background: linear-gradient(120deg, #0071e3 0%, #38bdf8 48%, #f59e0b 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+
+    .hero p {
+      max-width: 660px;
+      margin: 0 auto 36px;
+      font-size: clamp(16px, 2vw, 20px);
+      color: var(--text-secondary);
+      font-weight: 400;
+    }
+
+    .hero-cta {
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-bottom: 52px;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 13px 26px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #fff;
+      text-decoration: none;
+      font-size: 15px;
+      font-weight: 600;
+      transition: background-color 0.2s ease, transform 0.15s ease;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      transform: translateY(-1px);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 13px 26px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      border: 1px solid var(--border-strong);
+      text-decoration: none;
+      font-size: 15px;
+      font-weight: 600;
+      transition: border-color 0.2s ease, transform 0.15s ease;
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }
+
+    /* Key Specs Strip */
+    .specs-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+      max-width: 920px;
+      margin: 0 auto;
+    }
+
+    .spec-item {
+      padding: 20px 16px;
+      border-radius: 20px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-card);
+    }
+
+    .spec-value {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      color: var(--text-primary);
+    }
+
+    .spec-label {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    /* Section Header */
+    section {
+      padding: 76px 0;
+    }
+
+    .section-header {
+      margin-bottom: 40px;
+    }
+
+    .section-tag {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent);
+      margin-bottom: 8px;
+      letter-spacing: 0.02em;
+    }
+
+    .section-title {
+      font-size: clamp(28px, 4vw, 44px);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+      margin-bottom: 12px;
+    }
+
+    .section-desc {
+      max-width: 640px;
+      font-size: 17px;
+      color: var(--text-secondary);
+    }
+
+    /* Apple Bento Grid */
+    .bento-grid {
+      display: grid;
+      grid-template-columns: repeat(12, 1fr);
+      gap: 20px;
+    }
+
+    .card {
+      position: relative;
+      border-radius: 26px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      padding: 32px;
+      box-shadow: var(--shadow-card);
+      transition: transform 0.25s ease, box-shadow 0.25s ease, border-color 0.25s ease;
+      overflow: hidden;
+    }
+
+    .card:hover {
+      transform: translateY(-3px);
+      box-shadow: var(--shadow-hover);
+      border-color: var(--border-strong);
+    }
+
+    .col-12 { grid-column: span 12; }
+    .col-8 { grid-column: span 8; }
+    .col-7 { grid-column: span 7; }
+    .col-6 { grid-column: span 6; }
+    .col-5 { grid-column: span 5; }
+    .col-4 { grid-column: span 4; }
+
+    .card-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--accent);
+      margin-bottom: 12px;
+    }
+
+    .card h3 {
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      margin-bottom: 10px;
+      line-height: 1.25;
+    }
+
+    .card p {
+      font-size: 14.5px;
+      color: var(--text-secondary);
+      line-height: 1.65;
+    }
+
+    .feature-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 20px;
+    }
+
+    .pill {
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    /* Interactive HUD Showcase */
+    .hud-stage {
+      border-radius: 28px;
+      padding: 28px;
+      background: linear-gradient(145deg, #0b1020 0%, #151c32 55%, #0f172a 100%);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #f8fafc;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+    }
+
+    .hud-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+
+    .hud-tabs {
+      display: inline-flex;
+      padding: 4px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+
+    .hud-tab {
+      border: none;
+      background: transparent;
+      color: #cbd5e1;
+      padding: 6px 16px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .hud-tab.active {
+      background: #f59e0b;
+      color: #0f172a;
+    }
+
+    .hud-canvas {
+      display: grid;
+      grid-template-columns: 240px 1fr 240px;
+      gap: 20px;
+      align-items: start;
+    }
+
+    .hud-glass {
+      border-radius: 18px;
+      background: rgba(13, 17, 28, 0.78);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      overflow: hidden;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+
+    .hud-glass-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .hud-list {
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .hud-card-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 8px;
+      border-radius: 9px;
+      background: rgba(30, 41, 59, 0.7);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 11.5px;
+    }
+
+    .hud-card-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .mana {
+      width: 19px;
+      height: 19px;
+      border-radius: 5px;
+      background: rgba(56, 189, 248, 0.28);
+      color: #bae6fd;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .mana-rose {
+      background: rgba(244, 63, 94, 0.28);
+      color: #fecdd3;
+    }
+
+    .mana-emerald {
+      background: rgba(16, 185, 129, 0.28);
+      color: #a7f3d0;
+    }
+
+    .hud-center {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      min-height: 310px;
+    }
+
+    .timer-pill {
+      width: 240px;
+      padding: 10px 14px;
+    }
+
+    .timer-bar {
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      overflow: hidden;
+      margin-top: 8px;
+    }
+
+    .timer-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 0.35s ease, background 0.35s ease;
+    }
+
+    .atk-row {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .atk-box {
+      min-width: 120px;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .hand-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 8px 10px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .hand-chip {
+      padding: 3px 6px;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #e2e8f0;
+    }
+
+    .hand-chip.coin {
+      background: rgba(245, 158, 11, 0.22);
+      border-color: rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+    }
+
+    .hand-chip.gen {
+      background: rgba(168, 85, 247, 0.22);
+      border-color: rgba(168, 85, 247, 0.45);
+      color: #e9d5ff;
+    }
+
+    /* Architecture Flow */
+    .arch-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+    }
+
+    .arch-step {
+      padding: 24px;
+      border-radius: 22px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-card);
+    }
+
+    .arch-num {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+
+    .arch-step h4 {
+      font-size: 17px;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+
+    .arch-step p {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      line-height: 1.6;
+    }
+
+    /* Code Block */
+    .code-box {
+      margin-top: 16px;
+      padding: 16px 20px;
+      border-radius: 16px;
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      overflow-x: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .copy-cmd-btn {
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.08);
+      color: #f5f5f7;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.2s ease;
+    }
+
+    .copy-cmd-btn:hover {
+      background: rgba(255, 255, 255, 0.18);
+    }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      color: var(--text-tertiary);
+      font-size: 13px;
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    /* Responsive */
+    @media (max-width: 960px) {
+      .specs-strip { grid-template-columns: repeat(2, 1fr); }
+      .col-8, .col-7, .col-6, .col-5, .col-4 { grid-column: span 12; }
+      .hud-canvas { grid-template-columns: 1fr; }
+      .arch-grid { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Sticky Glassmorphic Navigation -->
+  <header class="navbar">
+    <div class="nav-inner">
+      <a href="#hero" class="brand">
+        <span class="brand-icon">🔥</span>
+        <span>HSBuddy</span>
+      </a>
+      <ul class="nav-links" id="navLinks">
+        <li><a href="#hero" class="active">概览</a></li>
+        <li><a href="#features">核心亮点</a></li>
+        <li><a href="#hud">浮窗交互</a></li>
+        <li><a href="#architecture">纯日志架构</a></li>
+        <li><a href="#stats">数据与回放</a></li>
+      </ul>
+      <div class="nav-actions">
+        <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换深色模式">
+          <span id="themeIcon">🌙</span>
+          <span id="themeText">深色模式</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Hero Section -->
+  <section class="hero" id="hero">
+    <div class="container">
+      <div class="eyebrow">Tauri v2 · Rust + React · 纯官方日志驱动</div>
+      <h1>
+        轻若无物，<br />
+        <span class="hero-gradient-text">洞悉每一回合胜机。</span>
+      </h1>
+      <p>
+        HSBuddy 是一款面向 Windows 炉石传说传统对战的现代化开源记牌器。
+        零内存读取、极致轻量化安装包、现代暗色毛玻璃浮窗，将对局信息清晰呈现在游戏边缘。
+      </p>
+      <div class="hero-cta">
+        <a href="#hud" class="btn-primary">探索浮窗 HUD</a>
+        <a href="#architecture" class="btn-secondary">了解技术架构</a>
+      </div>
+
+      <div class="specs-strip">
+        <div class="spec-item">
+          <div class="spec-value">4.2 MB</div>
+          <div class="spec-label">NSIS 轻量安装包</div>
+        </div>
+        <div class="spec-item">
+          <div class="spec-value">100%</div>
+          <div class="spec-label">纯官方日志 · 零内存读取</div>
+        </div>
+        <div class="spec-item">
+          <div class="spec-value">30 Hz</div>
+          <div class="spec-label">穿透态悬浮卡面预览</div>
+        </div>
+        <div class="spec-item">
+          <div class="spec-value">45/55/75s</div>
+          <div class="spec-label">换牌与动态回合精准计时</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Core Features Bento Grid -->
+  <section id="features">
+    <div class="container">
+      <div class="section-header">
+        <div class="section-tag">核心亮点</div>
+        <h2 class="section-title">为实战打磨的每一处细节。</h2>
+        <p class="section-desc">
+          从自动同步炉石套牌到精确处理对战开始时效果与换牌洗回，所有信息都以最克制的视觉方式呈现。
+        </p>
+      </div>
+
+      <div class="bento-grid">
+        <div class="card col-7">
+          <div class="card-badge">01 · 我方三段式追踪</div>
+          <h3>牌库、手牌、已打出，一览无余。</h3>
+          <p>
+            右侧浮窗采用「牌库剩余 → 我方手牌 → 我方已打出」三段式布局。支持抽 1 张 / 抽 2 张实时概率、疲劳计数与衍生牌星标；
+            精准区分「对战开始时」牌库展示效果（如穆格兹伊）与起手换牌洗回，绝不误扣剩余数量。
+          </p>
+          <div class="feature-pills">
+            <span class="pill">抽牌概率计算</span>
+            <span class="pill">衍生牌独立追踪</span>
+            <span class="pill">对战开始时防误扣</span>
+            <span class="pill">换牌洗回自动还原</span>
+          </div>
+        </div>
+
+        <div class="card col-5">
+          <div class="card-badge">02 · 对手深度透视</div>
+          <h3>手牌溯源与一键复制 ID。</h3>
+          <p>
+            左侧浮窗实时记录对手职业、已打出卡牌，以及每张手牌的获取回合（T）、起手留牌（M）、幸运币（C）与衍生来源（G）。
+            穿透模式下也可直接点击对手战网 ID 旁边的按钮一键复制。
+          </p>
+          <div class="feature-pills">
+            <span class="pill">职业四重实时识别</span>
+            <span class="pill">T/M/C/G 手牌标记</span>
+            <span class="pill">一键复制战网 ID</span>
+          </div>
+        </div>
+
+        <div class="card col-4">
+          <div class="card-badge">03 · 敌我场攻计算器</div>
+          <h3>斩杀线，一眼锁定。</h3>
+          <p>
+            独立可拖拽的敌我场攻浮窗，实时统计双方随从与英雄武器攻击力，自动计算风怒（×2）、超级风怒（×4）、冻结、休眠、无法攻击及本回合已攻击状态，我方回合清晰显示「可攻 / 总攻」。
+          </p>
+        </div>
+
+        <div class="card col-4">
+          <div class="card-badge">04 · 智能奥秘提示器</div>
+          <h3>随行动自动排除不可能奥秘。</h3>
+          <p>
+            对手挂上奥秘时自动展开对应职业奥秘池；当你施放法术、打出随从或攻击英雄未触发时自动灰显排除，并精准过滤任务、任务线、支线任务与咒符，彻底避免误报。
+          </p>
+        </div>
+
+        <div class="card col-4">
+          <div class="card-badge">05 · 换牌与动态计时器</div>
+          <h3>同步服务端真实回合时长。</h3>
+          <p>
+            将 75 秒换牌阶段与正式对局拆分显示；正式开局后直接同步日志中的 <code>TIMEOUT</code> 标签，精准适配第 1 回合 45s、第 2 回合 55s、第 3 回合起 75s 以及最后 15 秒烧绳警示。
+          </p>
+        </div>
+
+        <div class="card col-12">
+          <div class="card-badge">06 · 无感套牌同步与剪贴板识别</div>
+          <h3>打开炉石，你的全部套牌已就位。</h3>
+          <p>
+            实时监听炉石 <code>Decks.log</code>，进入选牌或编辑界面时自动读取全部套牌并按暴雪 Deck ID 与卡组代码双重去重入库；
+            点击「开始对战」或编辑保存后自动切换为当前追踪套牌，同时持久化记忆上次所用卡组，并支持官方 Deck String（含牛头人/奇利亚斯 Sideboard 扩展段）与剪贴板自动识别。
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive HUD Preview -->
+  <section id="hud">
+    <div class="container">
+      <div class="section-header">
+        <div class="section-tag">浮窗交互</div>
+        <h2 class="section-title">全程鼠标穿透，却依然随心操控。</h2>
+        <p class="section-desc">
+          通过 Win32 底层窗口跟随、前台焦点绑定、旁路滚轮监听与微热区技术，既绝不误触游戏操作，又支持悬停看卡图、滚轮翻页与一键复制 ID。
+        </p>
+      </div>
+
+      <div class="hud-stage">
+        <div class="hud-toolbar">
+          <div style="font-size: 13px; color: #94a3b8;">
+            交互演示 · 现代暗色毛玻璃 HUD（与实机浮窗一致）
+          </div>
+          <div class="hud-tabs">
+            <button class="hud-tab active" type="button" data-mode="playing">对局进行中</button>
+            <button class="hud-tab" type="button" data-mode="mulligan">换牌阶段 (75s)</button>
+            <button class="hud-tab" type="button" data-mode="rope">烧绳警示 (&le;15s)</button>
+          </div>
+        </div>
+
+        <div class="hud-canvas">
+          <!-- Left: Opponent -->
+          <div class="hud-glass">
+            <div class="hud-glass-head">
+              <span style="display:flex;align-items:center;gap:6px;">
+                <span>RexxarPro#9988</span>
+                <button id="demoCopyBtn" type="button" style="border:none;background:rgba(255,255,255,0.1);color:#fbbf24;border-radius:5px;padding:2px 6px;font-size:10px;cursor:pointer;">复制</button>
+              </span>
+              <span style="color:#4ade80;font-size:10px;">猎人</span>
+            </div>
+            <div class="hand-chips">
+              <span class="hand-chip">T1 · M</span>
+              <span class="hand-chip">T1 · M</span>
+              <span class="hand-chip coin">T1 · C</span>
+              <span class="hand-chip gen">T2 · G</span>
+              <span class="hand-chip">T3 · ·</span>
+            </div>
+            <div class="hud-list">
+              <div style="font-size:10px;color:#94a3b8;padding:0 4px;">已打出卡牌（支持滚轮下拉）</div>
+              <div class="hud-card-row">
+                <div class="hud-card-left"><span class="mana mana-rose">1</span><span>追踪术</span></div>
+                <span style="font-size:10px;color:#cbd5e1;">×1</span>
+              </div>
+              <div class="hud-card-row">
+                <div class="hud-card-left"><span class="mana mana-rose">2</span><span>爆炸陷阱</span></div>
+                <span style="font-size:10px;color:#cbd5e1;">×1</span>
+              </div>
+              <div class="hud-card-row">
+                <div class="hud-card-left"><span class="mana mana-rose">3</span><span>杀戮命令</span></div>
+                <span style="font-size:10px;color:#cbd5e1;">×1</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Center: Timer + Attack Calculators + Secret -->
+          <div class="hud-center">
+            <div class="hud-glass timer-pill">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;">
+                <span id="hudTimerLabel" style="color:#38bdf8;">⏱ 我方回合 · T3</span>
+                <span id="hudTimerText" style="color:#fbbf24;">62s / 75s</span>
+              </div>
+              <div class="timer-bar">
+                <div id="hudTimerFill" class="timer-fill" style="width:82%;background:linear-gradient(90deg,#38bdf8,#22d3ee);"></div>
+              </div>
+            </div>
+
+            <div class="atk-row">
+              <div class="hud-glass atk-box">
+                <span style="font-size:18px;">⚔️</span>
+                <div>
+                  <div style="font-size:10px;color:#94a3b8;">敌方场攻</div>
+                  <div style="font-size:18px;font-weight:800;color:#fda4af;">8</div>
+                </div>
+              </div>
+              <div class="hud-glass atk-box">
+                <span style="font-size:18px;">⚔️</span>
+                <div>
+                  <div style="font-size:10px;color:#94a3b8;">我方场攻</div>
+                  <div style="font-size:18px;font-weight:800;color:#fcd34d;">10 <span style="font-size:11px;color:#94a3b8;font-weight:500;">/ 14</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="hud-glass" style="width:240px;padding:10px 12px;">
+              <div style="font-size:11px;font-weight:700;color:#fcd34d;margin-bottom:6px;">🛡 对手奥秘推测 (猎人)</div>
+              <div style="display:flex;flex-direction:column;gap:4px;font-size:11px;">
+                <div style="display:flex;justify-content:space-between;color:#fef3c7;">
+                  <span>冰冻陷阱</span><span style="color:#38bdf8;font-size:10px;">可能</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;color:#64748b;text-decoration:line-through;">
+                  <span>豹子戏法</span><span style="color:#fb7185;font-size:10px;text-decoration:none;">施放法术排除</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;color:#64748b;text-decoration:line-through;">
+                  <span>狙击</span><span style="color:#fb7185;font-size:10px;text-decoration:none;">使用随从排除</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Player 3-section -->
+          <div class="hud-glass">
+            <div class="hud-glass-head">
+              <span>标准节奏法</span>
+              <span style="color:#38bdf8;font-size:10px;">法师</span>
+            </div>
+            <div class="hud-list">
+              <div style="font-size:10px;color:#94a3b8;padding:0 4px;">牌库剩余 (21)</div>
+              <div class="hud-card-row">
+                <div class="hud-card-left"><span class="mana">2</span><span>寒冰箭</span></div>
+                <span style="font-size:10px;color:#fcd34d;font-weight:700;">2</span>
+              </div>
+              <div class="hud-card-row">
+                <div class="hud-card-left"><span class="mana">6</span><span>穆格兹伊</span></div>
+                <span style="font-size:10px;color:#fcd34d;font-weight:700;">1</span>
+              </div>
+              <div style="font-size:10px;color:#7dd3fc;padding:4px 4px 0;border-top:1px solid rgba(255,255,255,0.08);margin-top:4px;">我方手牌 (4)</div>
+              <div class="hud-card-row" style="border-color:rgba(56,189,248,0.25);">
+                <div class="hud-card-left"><span class="mana">4</span><span>火球术 ✨</span></div>
+              </div>
+              <div style="font-size:10px;color:#6ee7b7;padding:4px 4px 0;border-top:1px solid rgba(255,255,255,0.08);margin-top:4px;">我方已打出 (3)</div>
+              <div class="hud-card-row">
+                <div class="hud-card-left"><span class="mana mana-emerald">1</span><span>法力浮龙</span></div>
+                <span style="font-size:10px;color:#cbd5e1;">×1</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Architecture Section -->
+  <section id="architecture">
+    <div class="container">
+      <div class="section-header">
+        <div class="section-tag">纯日志架构</div>
+        <h2 class="section-title">安全、稳定、原生性能。</h2>
+        <p class="section-desc">
+          全部对局与套牌能力基于炉石传说官方日志文件与 Rust 后端驱动，不读取游戏内存，版本更新无忧。
+        </p>
+      </div>
+
+      <div class="arch-grid">
+        <div class="arch-step">
+          <div class="arch-num">01 / 日志监听层</div>
+          <h4>自动定位安装目录与 NTFS 实时读取</h4>
+          <p>
+            通过运行中的炉石进程自动定位安装目录下的 <code>Power.log</code>、<code>Decks.log</code> 与 <code>LoadingScreen.log</code>；
+            绕过 Windows NTFS 文件长度缓存，支持对局中途随时接入并自动重建完整盘面。
+          </p>
+        </div>
+        <div class="arch-step">
+          <div class="arch-num">02 / Rust 状态机与引擎</div>
+          <h4>毫秒级实体对账与奥秘排除</h4>
+          <p>
+            纯 Rust 实现 <code>GameState.DebugPrintPower()</code> 词法与块解析、实体区域流转、场攻计算与奥秘排除引擎；
+            启动时异步后台加载 HearthstoneJSON 本地缓存，窗口瞬间弹出不卡顿。
+          </p>
+        </div>
+        <div class="arch-step">
+          <div class="arch-num">03 / Win32 浮窗集成</div>
+          <h4>前台绑定、旁路滚轮与自由布局</h4>
+          <p>
+            自动追踪 <code>UnityWndClass</code> 炉石窗口坐标与最小化/前台状态，切到其他软件自动隐藏；
+            解锁布局后可自由拖拽六大面板并按 <code>Esc</code> 一键恢复鼠标穿透，所有坐标与透明度自动持久化至 SQLite。
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Stats & Replay Section -->
+  <section id="stats">
+    <div class="container">
+      <div class="section-header">
+        <div class="section-tag">数据与回放</div>
+        <h2 class="section-title">战绩统计与离线回放，双管齐下。</h2>
+        <p class="section-desc">
+          每一场对局都会在本地 SQLite 中安全沉淀；内置 Power.log 回放调试台让你不开炉石也能复盘与验证状态机。
+        </p>
+      </div>
+
+      <div class="bento-grid">
+        <div class="card col-6">
+          <div class="card-badge">本地 SQLite 战绩看板</div>
+          <h3>综合胜率、先后手表现与职业对阵矩阵。</h3>
+          <p>
+            对局结束自动写入 <code>matches</code> 表，无需人工录入。主控台直观展示总胜率、先手胜率、后手硬币胜率、各卡组胜率以及对阵各职业的胜率矩阵，数据 100% 掌握在你自己本地硬盘。
+          </p>
+        </div>
+
+        <div class="card col-6">
+          <div class="card-badge">内置 Power.log 回放调试台</div>
+          <h3>1x – 50x 倍速与单步调试。</h3>
+          <p>
+            内置标准对战全流程样本与奥秘排除专项样本，也支持直接导入本机历史 <code>Power.log</code>。支持播放、暂停、单步推进与倍速控制，实时联动透明浮窗观察每一条事件的响应。
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>HSBuddy · 炉石传说现代化桌面记牌器（Tauri v2 · Rust · React · Tailwind CSS）</div>
+      <div>纯官方日志驱动 · 本地离线优先</div>
+    </div>
+  </footer>
+
+  <script>
+    // 1. Light / Dark theme toggle with persistence
+    const htmlEl = document.documentElement;
+    const themeToggle = document.getElementById("themeToggle");
+    const themeIcon = document.getElementById("themeIcon");
+    const themeText = document.getElementById("themeText");
+
+    function applyTheme(theme) {
+      if (theme === "dark") {
+        htmlEl.setAttribute("data-theme", "dark");
+        themeIcon.textContent = "☀️";
+        themeText.textContent = "浅色模式";
+      } else {
+        htmlEl.removeAttribute("data-theme");
+        themeIcon.textContent = "🌙";
+        themeText.textContent = "深色模式";
+      }
+      try { localStorage.setItem("hsbuddy-page-theme", theme); } catch {}
+    }
+
+    const savedTheme = (() => {
+      try { return localStorage.getItem("hsbuddy-page-theme"); } catch { return null; }
+    })();
+    if (savedTheme) {
+      applyTheme(savedTheme);
+    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      applyTheme("dark");
+    }
+
+    themeToggle.addEventListener("click", () => {
+      const isDark = htmlEl.getAttribute("data-theme") === "dark";
+      applyTheme(isDark ? "light" : "dark");
+    });
+
+    // 2. Active nav highlight on scroll
+    const navAnchors = Array.from(document.querySelectorAll("#navLinks a"));
+    const sections = navAnchors
+      .map((a) => document.querySelector(a.getAttribute("href")))
+      .filter(Boolean);
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            navAnchors.forEach((a) => {
+              a.classList.toggle("active", a.getAttribute("href") === `#${entry.target.id}`);
+            });
+          }
+        });
+      },
+      { rootMargin: "-35% 0px -55% 0px" }
+    );
+    sections.forEach((sec) => observer.observe(sec));
+
+    // 3. Interactive HUD preview state switcher
+    const hudModes = {
+      playing: {
+        label: "⏱ 我方回合 · T3",
+        labelColor: "#38bdf8",
+        text: "62s / 75s",
+        textColor: "#fbbf24",
+        width: "82%",
+        bar: "linear-gradient(90deg,#38bdf8,#22d3ee)",
+      },
+      mulligan: {
+        label: "⏱ 换牌阶段",
+        labelColor: "#c084fc",
+        text: "54s / 75s",
+        textColor: "#e9d5ff",
+        width: "72%",
+        bar: "linear-gradient(90deg,#a855f7,#e879f9)",
+      },
+      rope: {
+        label: "🔥 我方回合 · T1",
+        labelColor: "#fb7185",
+        text: "11s / 45s",
+        textColor: "#fb7185",
+        width: "24%",
+        bar: "linear-gradient(90deg,#f43f5e,#f59e0b)",
+      },
+    };
+
+    const hudTimerLabel = document.getElementById("hudTimerLabel");
+    const hudTimerText = document.getElementById("hudTimerText");
+    const hudTimerFill = document.getElementById("hudTimerFill");
+
+    document.querySelectorAll(".hud-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".hud-tab").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const cfg = hudModes[btn.dataset.mode];
+        if (!cfg) return;
+        hudTimerLabel.textContent = cfg.label;
+        hudTimerLabel.style.color = cfg.labelColor;
+        hudTimerText.textContent = cfg.text;
+        hudTimerText.style.color = cfg.textColor;
+        hudTimerFill.style.width = cfg.width;
+        hudTimerFill.style.background = cfg.bar;
+      });
+    });
+
+    // 4. Demo Copy Button
+    const demoCopyBtn = document.getElementById("demoCopyBtn");
+    demoCopyBtn.addEventListener("click", () => {
+      navigator.clipboard?.writeText("RexxarPro#9988").catch(() => {});
+      demoCopyBtn.textContent = "已复制 ✓";
+      setTimeout(() => { demoCopyBtn.textContent = "复制"; }, 1400);
+    });
+  </script>
+</body>
+</html>

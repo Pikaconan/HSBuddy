@@ -1,0 +1,629 @@
+export interface DeckCardEntry {
+  dbfId: number;
+  count: number;
+  sideboardOwner?: number | null;
+}
+
+export interface Deck {
+  id: string;
+  name: string;
+  heroClass: string;
+  format: number; // 1: Wild, 2: Standard
+  deckCode: string;
+  cards: DeckCardEntry[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CardInfo {
+  dbfId: number;
+  cardId: string;
+  name: string;
+  cost: number;
+  cardClass: string;
+  rarity: string;
+  cardType: string;
+  text: string;
+  attack?: number | null;
+  health?: number | null;
+  set: string;
+  mechanics: string[];
+  collectible: boolean;
+  spellSchool?: string | null;
+  races?: string[];
+  classes?: string[];
+  referencedTags?: string[];
+}
+
+export interface ResolvedDeckCard {
+  dbfId: number;
+  cardId: string;
+  name: string;
+  cost: number;
+  rarity: string;
+  cardClass: string;
+  count: number;
+  remaining: number;
+  generated: boolean;
+  text: string;
+  attack?: number | null;
+  health?: number | null;
+  spellSchool?: string | null;
+  races?: string[];
+  mechanics?: string[];
+}
+
+export interface DecodedDeckPreview {
+  format: number;
+  heroDbfId: number;
+  heroClass: string;
+  deckCode: string;
+  cards: DeckCardEntry[];
+  resolvedCards: ResolvedDeckCard[];
+  totalCards: number;
+  suggestedName: string;
+}
+
+export interface OpponentHandCard {
+  entityId: number;
+  zonePosition: number;
+  turnAcquired: number;
+  isMulligan: boolean;
+  isCoin: boolean;
+  isGenerated: boolean;
+  creatorName?: string | null;
+  creatorCardId?: string | null;
+  originKind?: string;
+  revealedCardId?: string | null;
+  revealedName?: string | null;
+  cost?: number | null;
+  baseCost?: number | null;
+  currentCost?: number | null;
+  buffAttack?: number;
+  buffHealth?: number;
+  enchantmentNames?: string[];
+  isBuffed?: boolean;
+}
+
+export interface DuplicateCardEntry {
+  cardId: string;
+  name: string;
+  count: number;
+  isGenerated: boolean;
+}
+
+export interface DeckStatusSummary {
+  isHighlanderDeck: boolean;
+  hasDuplicates: boolean;
+  duplicates: DuplicateCardEntry[];
+}
+
+export interface GraveyardSnapshot {
+  deadMinions: ResolvedDeckCard[];
+  castSpells: ResolvedDeckCard[];
+  discardedCards: ResolvedDeckCard[];
+  burnedCards: ResolvedDeckCard[];
+}
+
+export interface SideboardGroup {
+  ownerDbfId: number;
+  ownerCardId: string;
+  ownerName: string;
+  cards: ResolvedDeckCard[];
+}
+
+export interface MechanicCounter {
+  id: string;
+  label: string;
+  value: string;
+  subText?: string | null;
+  tone: "neutral" | "active" | "warning" | "emerald" | "purple" | string;
+  details: string[];
+}
+
+export interface DiscoverPoolPreview {
+  sourceCardId: string;
+  sourceName: string;
+  ruleLabel: string;
+  totalCount: number;
+  hitRatePercent: number;
+  isDiscover: boolean;
+  isStandardPool: boolean;
+  candidates: CardInfo[];
+}
+
+export interface SecretCandidate {
+  cardId: string;
+  dbfId: number;
+  name: string;
+  cost: number;
+  text: string;
+  excluded: boolean;
+  excludeReason?: string | null;
+}
+
+export interface ActiveSecretGroup {
+  entityId: number;
+  heroClass: string;
+  turnPlayed: number;
+  candidates: SecretCandidate[];
+}
+
+export interface GameStateSnapshot {
+  inGame: boolean;
+  scene: string;
+  phase: "IDLE" | "MULLIGAN" | "PLAYING";
+  gameFormat: string;
+  turn: number;
+  isPlayerTurn: boolean;
+  turnSecondsRemaining: number;
+  turnDuration: number;
+  playerName: string;
+  opponentName: string;
+  playerClass: string;
+  opponentClass: string;
+  activeDeckId?: string | null;
+  activeDeckName?: string | null;
+  suggestedDeckId?: string | null;
+  suggestedDeckName?: string | null;
+  playerDeck: ResolvedDeckCard[];
+  playerHand: ResolvedDeckCard[];
+  playerPlayed: ResolvedDeckCard[];
+  playerDeckCount: number;
+  playerHandCount: number;
+  playerFatigue: number;
+  drawProbOne: number;
+  drawProbTwo: number;
+  opponentPlayed: ResolvedDeckCard[];
+  opponentHand: OpponentHandCard[];
+  opponentDeckCount: number;
+  opponentFatigue: number;
+  playerBoardAttack: number;
+  playerReadyAttack: number;
+  opponentBoardAttack: number;
+  activeSecrets: ActiveSecretGroup[];
+  lastEvent: string;
+  deckStatus?: DeckStatusSummary;
+  playerDeckTop?: ResolvedDeckCard[];
+  playerDeckBottom?: ResolvedDeckCard[];
+  opponentDeckTop?: ResolvedDeckCard[];
+  playerGraveyard?: GraveyardSnapshot;
+  opponentGraveyard?: GraveyardSnapshot;
+  playerSideboards?: SideboardGroup[];
+  playerCounters?: MechanicCounter[];
+  opponentCounters?: MechanicCounter[];
+  activeDiscoverPool?: DiscoverPoolPreview | null;
+}
+
+export interface TurnMarker {
+  turn: number;
+  phase: "MULLIGAN" | "PLAYING" | string;
+  isPlayerTurn: boolean;
+  offsetSec: number;
+  label: string;
+}
+
+export interface RecordingInfo {
+  id: string;
+  matchId?: string | null;
+  filePath: string;
+  fileSizeBytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+  pinned: boolean;
+  compressed: boolean;
+  markers: TurnMarker[];
+  createdAt: number;
+}
+
+export interface RecorderStatus {
+  recording: boolean;
+  activeFile?: string | null;
+  elapsedSec: number;
+  hasAudio: boolean;
+  width: number;
+  height: number;
+  fps: number;
+  lastError?: string | null;
+  compressingId?: string | null;
+}
+
+export interface FpsMetrics {
+  monitoring: boolean;
+  recording: boolean;
+  gameFps: number;
+  low1Fps: number;
+  encodeFps: number;
+  droppedFrames: number;
+}
+
+export interface RecordingStorageSummary {
+  totalCount: number;
+  pinnedCount: number;
+  totalBytes: number;
+  effectiveDir: string;
+}
+
+export interface FfmpegDetectResult {
+  found: boolean;
+  resolvedPath?: string | null;
+  version?: string | null;
+}
+
+export interface MatchRecord {
+  id: string;
+  deckId?: string | null;
+  deckName?: string | null;
+  playerClass: string;
+  opponentClass: string;
+  opponentName?: string | null;
+  gameFormat: string;
+  result: "WIN" | "LOSS" | "TIE";
+  wentFirst: boolean;
+  turns: number;
+  durationSec: number;
+  playedAt: number;
+  recording?: RecordingInfo | null;
+}
+
+export interface ClassMatchupStat {
+  opponentClass: string;
+  wins: number;
+  losses: number;
+  ties: number;
+  winRate: number;
+}
+
+export interface DeckStatSummary {
+  deckId?: string | null;
+  deckName: string;
+  playerClass: string;
+  wins: number;
+  losses: number;
+  ties: number;
+  winRate: number;
+  avgDurationSec?: number;
+  totalDurationSec?: number;
+  avgTurns?: number;
+}
+
+export interface FormatStatSummary {
+  gameFormat: string;
+  wins: number;
+  losses: number;
+  ties: number;
+  winRate: number;
+  avgDurationSec?: number;
+  totalDurationSec?: number;
+  avgTurns?: number;
+}
+
+export interface DurationSummary {
+  totalDurationSec: number;
+  avgDurationSec: number;
+  avgWinDurationSec: number;
+  avgLossDurationSec: number;
+  avgTurns: number;
+  avgSecPerTurn: number;
+  fastestMatchSec: number;
+  longestMatchSec: number;
+}
+
+export interface SessionSummary {
+  todayGames: number;
+  todayWins: number;
+  todayLosses: number;
+  todayTies: number;
+  todayWinRate: number;
+  todayDurationSec: number;
+  todayAvgDurationSec: number;
+  todayTopDeckName?: string | null;
+  sessionGames: number;
+  sessionWins: number;
+  sessionLosses: number;
+  sessionTies: number;
+  sessionWinRate: number;
+  sessionDurationSec: number;
+  sessionStartedAt?: number | null;
+  currentStreak: number;
+  bestWinStreak: number;
+  worstLossStreak: number;
+}
+
+export interface DailyReportItem {
+  date: string;
+  totalGames: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  winRate: number;
+  totalDurationSec: number;
+  avgDurationSec: number;
+  topDeckName?: string | null;
+}
+
+export interface HourlyStatItem {
+  bucket: string;
+  totalGames: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+}
+
+export interface DailyReportOverview {
+  days: number;
+  gameFormat: string;
+  duration: DurationSummary;
+  session: SessionSummary;
+  daily: DailyReportItem[];
+  byTimeBucket: HourlyStatItem[];
+}
+
+export interface MatchStatsOverview {
+  totalGames: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  winRate: number;
+  firstWinRate: number;
+  coinWinRate: number;
+  byDeck: DeckStatSummary[];
+  byOpponentClass: ClassMatchupStat[];
+  byFormat: FormatStatSummary[];
+}
+
+export interface PanelPosition {
+  x: number;
+  y: number;
+}
+
+export interface OverlayLayout {
+  playerDeck: PanelPosition;
+  opponentPanel: PanelPosition;
+  secretPanel: PanelPosition;
+  turnTimer: PanelPosition;
+  playerAttack?: PanelPosition;
+  opponentAttack?: PanelPosition;
+  recordingIndicator?: PanelPosition;
+  fpsMonitor?: PanelPosition;
+  playerCounters?: PanelPosition;
+  opponentCounters?: PanelPosition;
+  discoverPool?: PanelPosition;
+}
+
+export type RecordingQuality = "ultra60" | "native60" | "1080p60";
+
+export type ThemeMode = "system" | "light" | "dark";
+export type OverlayThemeMode = "dark" | "light" | "follow";
+
+export interface AppSettings {
+  locale: string;
+  themeMode?: ThemeMode;
+  overlayTheme?: OverlayThemeMode;
+  overlayScale: number;
+  overlayOpacity: number;
+  overlayBlur: number;
+  overlayLocked: boolean;
+  clipboardWatch: boolean;
+  autoFollowHearthstone: boolean;
+  activeDeckId?: string | null;
+  recordingEnabled: boolean;
+  recordingPrompted?: boolean;
+  recordingQuality: RecordingQuality;
+  recordingMaxCount: number;
+  recordingDir: string;
+  ffmpegPath: string;
+  fpsMonitorEnabled: boolean;
+  fpsMonitorAlwaysVisible: boolean;
+  showOpponentHandDetails?: boolean;
+  showGraveyardTab?: boolean;
+  showDeckOrder?: boolean;
+  showHighlanderAlert?: boolean;
+  showCounters?: boolean;
+  showDiscoverPool?: boolean;
+  showRelatedCards?: boolean;
+  metaLastUrl?: string;
+  metaEnhancedStyle?: boolean;
+  metaTranslateZh?: boolean;
+  layout: OverlayLayout;
+}
+
+export interface MetaActionToast {
+  kind: "copy" | "import" | "error" | string;
+  title: string;
+  message: string;
+  deckId?: string | null;
+  deckName?: string | null;
+}
+
+export interface MetaBrowserStatus {
+  active: boolean;
+  visible: boolean;
+  currentUrl: string;
+  enhancedStyle: boolean;
+  translateZh: boolean;
+  enNameCount: number;
+  cfChallenge?: boolean;
+  extractedCount?: number;
+}
+
+export interface MetaDeckItem {
+  id: string;
+  deckCode: string;
+  nameZh: string;
+  rawName: string;
+  heroClass: string;
+  format: number; // 1: Wild, 2: Standard
+  winrate?: number | null;
+  games?: number | null;
+  avgTurns?: number | null;
+  dustCost: number;
+  deckUrl?: string | null;
+  totalCards: number;
+  manaCurve: number[];
+  cards: ResolvedDeckCard[];
+  sideboards?: SideboardGroup[];
+}
+
+export interface MetaDecksSnapshot {
+  sourceUrl: string;
+  cfChallenge: boolean;
+  updatedAt: number;
+  decks: MetaDeckItem[];
+}
+
+export interface MetaArchetypeItem {
+  id: string;
+  nameZh: string;
+  rawName: string;
+  heroClass: string;
+  format: number; // 1: Wild, 2: Standard
+  tier: string; // "T1" | "T2" | "T3" | "T4"
+  winrate?: number | null;
+  popularity?: number | null;
+  games?: number | null;
+  archetypeUrl?: string | null;
+}
+
+export interface MetaTierSnapshot {
+  sourceUrl: string;
+  format: number;
+  cfChallenge: boolean;
+  updatedAt: number;
+  archetypes: MetaArchetypeItem[];
+}
+
+export interface LogConfigStatus {
+  path: string;
+  exists: boolean;
+  configured: boolean;
+  missingSections: string[];
+  logsDir: string;
+  latestLogFile?: string | null;
+}
+
+export interface CursorPosEvent {
+  x: number;
+  y: number;
+  inside: boolean;
+}
+
+export interface MouseWheelEvent {
+  x: number;
+  y: number;
+  delta: number;
+}
+
+export interface CardDbStatus {
+  locale: string;
+  cardCount: number;
+  source: string;
+  cacheDir: string;
+}
+
+export const FORMAT_META: Record<
+  string,
+  { zh: string; badge: string; bar: string; accent: string }
+> = {
+  STANDARD: {
+    zh: "标准",
+    badge: "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30",
+    bar: "bg-sky-500 dark:bg-sky-400",
+    accent: "text-sky-700 dark:text-sky-300",
+  },
+  WILD: {
+    zh: "狂野",
+    badge: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
+    bar: "bg-amber-500 dark:bg-amber-400",
+    accent: "text-amber-700 dark:text-amber-300",
+  },
+  CASUAL: {
+    zh: "休闲",
+    badge: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
+    bar: "bg-emerald-500 dark:bg-emerald-400",
+    accent: "text-emerald-700 dark:text-emerald-300",
+  },
+  ARENA: {
+    zh: "竞技场",
+    badge: "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30",
+    bar: "bg-purple-500 dark:bg-purple-400",
+    accent: "text-purple-700 dark:text-purple-300",
+  },
+  TWIST: {
+    zh: "幻变",
+    badge: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30",
+    bar: "bg-indigo-500 dark:bg-indigo-400",
+    accent: "text-indigo-700 dark:text-indigo-300",
+  },
+  BRAWL: {
+    zh: "乱斗",
+    badge: "bg-pink-500/15 text-pink-700 dark:text-pink-300 border-pink-500/30",
+    bar: "bg-pink-500 dark:bg-pink-400",
+    accent: "text-pink-700 dark:text-pink-300",
+  },
+  FRIENDLY: {
+    zh: "好友",
+    badge: "bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/30",
+    bar: "bg-teal-500 dark:bg-teal-400",
+    accent: "text-teal-700 dark:text-teal-300",
+  },
+  PRACTICE: {
+    zh: "练习",
+    badge: "bg-zinc-500/15 text-zinc-700 dark:text-zinc-300 border-zinc-500/30",
+    bar: "bg-zinc-500 dark:bg-zinc-400",
+    accent: "text-zinc-700 dark:text-zinc-300",
+  },
+};
+
+export function formatMetaOf(gameFormat?: string | null) {
+  const key = (gameFormat || "STANDARD").toUpperCase();
+  return (
+    FORMAT_META[key] ?? {
+      zh: key,
+      badge: "bg-zinc-500/15 text-zinc-700 dark:text-zinc-300 border-zinc-500/30",
+      bar: "bg-zinc-500 dark:bg-zinc-400",
+      accent: "text-zinc-700 dark:text-zinc-300",
+    }
+  );
+}
+
+export const CLASS_META: Record<string, { zh: string; color: string; bg: string }> = {
+  MAGE: { zh: "法师", color: "#0ea5e9", bg: "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30" },
+  HUNTER: { zh: "猎人", color: "#22c55e", bg: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30" },
+  WARRIOR: { zh: "战士", color: "#ef4444", bg: "bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30" },
+  DRUID: { zh: "德鲁伊", color: "#f97316", bg: "bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/30" },
+  PALADIN: { zh: "圣骑士", color: "#eab308", bg: "bg-yellow-500/15 text-yellow-700 dark:text-yellow-300 border-yellow-500/30" },
+  PRIEST: { zh: "牧师", color: "#94a3b8", bg: "bg-zinc-500/15 text-zinc-700 dark:text-zinc-200 border-zinc-500/30" },
+  ROGUE: { zh: "潜行者", color: "#84cc16", bg: "bg-lime-500/15 text-lime-700 dark:text-lime-300 border-lime-500/30" },
+  SHAMAN: { zh: "萨满祭司", color: "#3b82f6", bg: "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30" },
+  WARLOCK: { zh: "术士", color: "#a855f7", bg: "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30" },
+  DEMONHUNTER: { zh: "恶魔猎手", color: "#14b8a6", bg: "bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/30" },
+  DEATHKNIGHT: { zh: "死亡骑士", color: "#06b6d4", bg: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30" },
+  NEUTRAL: { zh: "中立", color: "#86868b", bg: "bg-zinc-500/15 text-zinc-700 dark:text-zinc-300 border-zinc-500/30" },
+};
+
+export function rarityAccent(rarity: string): string {
+  switch (rarity?.toUpperCase()) {
+    case "LEGENDARY":
+      return "#f59e0b";
+    case "EPIC":
+      return "#a855f7";
+    case "RARE":
+      return "#3b82f6";
+    case "COMMON":
+      return "#cbd5e1";
+    default:
+      return "#64748b";
+  }
+}
+
+export function cardTileUrl(cardId: string): string {
+  return `https://art.hearthstonejson.com/v1/tiles/${cardId}.jpg`;
+}
+
+export function cardRenderUrl(cardId: string, locale = "zhCN"): string {
+  return `https://art.hearthstonejson.com/v1/render/latest/${locale}/256x/${cardId}.png`;
+}

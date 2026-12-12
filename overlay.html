@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN" class="bg-transparent" data-theme="dark" data-overlay-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HSBuddy Overlay</title>
+    <script>
+      (function () {
+        try {
+          var ov = localStorage.getItem("hsbuddy.overlayTheme") || "dark";
+          var main = localStorage.getItem("hsbuddy.themeMode") || "system";
+          var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var mainResolved = main === "light" ? "light" : main === "dark" ? "dark" : prefersDark ? "dark" : "light";
+          var resolved = ov === "light" ? "light" : ov === "dark" ? "dark" : mainResolved;
+          var root = document.documentElement;
+          root.setAttribute("data-theme", resolved);
+          root.setAttribute("data-overlay-theme", resolved);
+          if (resolved === "dark") root.classList.add("dark");
+          else root.classList.remove("dark");
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="bg-transparent overflow-hidden select-none m-0 p-0">
+    <div id="overlay-root"></div>
+    <script type="module" src="/src/overlay/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,27 @@
+# Dependencies & Frontend Build
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri Build Outputs
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Local Runtime Data & Logs
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.mp4
+
+# Environment & Secrets
+.env
+.env.*
+
+# Editor & OS Files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
