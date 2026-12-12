@@ -20,12 +20,12 @@
       --accent-warm: #f59e0b;
       --shadow-card: 0 10px 36px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.04);
       --shadow-hover: 0 20px 48px rgba(0, 0, 0, 0.09), 0 2px 6px rgba(0, 0, 0, 0.05);
-      --code-bg: #1d1d1f;
-      --code-text: #f5f5f7;
       --pill-bg: rgba(0, 113, 227, 0.1);
       --pill-text: #0066cc;
       --hero-grad: radial-gradient(80% 60% at 50% 0%, rgba(0, 113, 227, 0.11), transparent 70%),
-                   radial-gradient(60% 50% at 85% 20%, rgba(245, 158, 11, 0.10), transparent 65%);
+                   radial-gradient(60% 50% at 85% 20%, rgba(245, 158, 11, 0.09), transparent 65%);
+      --logo-bg: #1d1d1f;
+      --logo-fg: #f5f5f7;
     }
 
     html[data-theme="dark"] {
@@ -43,12 +43,12 @@
       --accent-warm: #fbbf24;
       --shadow-card: 0 12px 36px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
       --shadow-hover: 0 22px 54px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.09);
-      --code-bg: #1d1d21;
-      --code-text: #e5e5ea;
       --pill-bg: rgba(41, 151, 255, 0.16);
       --pill-text: #64b5ff;
       --hero-grad: radial-gradient(80% 60% at 50% 0%, rgba(41, 151, 255, 0.16), transparent 70%),
-                   radial-gradient(60% 50% at 85% 20%, rgba(245, 158, 11, 0.12), transparent 65%);
+                   radial-gradient(60% 50% at 85% 20%, rgba(245, 158, 11, 0.10), transparent 65%);
+      --logo-bg: #f5f5f7;
+      --logo-fg: #1d1d1f;
     }
 
     * {
@@ -73,6 +73,15 @@
       color: var(--text-primary);
       line-height: 1.55;
       overflow-x: hidden;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--bg-subtle);
+      color: var(--text-primary);
     }
 
     /* Sticky Apple-style Navigation */
@@ -114,13 +123,13 @@
       width: 28px;
       height: 28px;
       border-radius: 8px;
-      background: linear-gradient(135deg, #f59e0b 0%, #ea580c 100%);
+      background: var(--logo-bg);
+      color: var(--logo-fg);
       display: flex;
       align-items: center;
       justify-content: center;
-      color: #fff;
-      font-size: 14px;
-      box-shadow: 0 4px 12px rgba(245, 158, 11, 0.35);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+      transition: background-color 0.25s ease, color 0.25s ease;
     }
 
     .nav-links {
@@ -211,16 +220,16 @@
     }
 
     .hero-gradient-text {
-      background: linear-gradient(120deg, #0071e3 0%, #38bdf8 48%, #f59e0b 100%);
+      background: linear-gradient(120deg, #0071e3 0%, #38bdf8 52%, #f59e0b 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
       background-clip: text;
     }
 
     .hero p {
-      max-width: 660px;
+      max-width: 680px;
       margin: 0 auto 36px;
-      font-size: clamp(16px, 2vw, 20px);
+      font-size: clamp(16px, 2vw, 19.5px);
       color: var(--text-secondary);
       font-weight: 400;
     }
@@ -277,7 +286,7 @@
       display: grid;
       grid-template-columns: repeat(4, 1fr);
       gap: 16px;
-      max-width: 920px;
+      max-width: 960px;
       margin: 0 auto;
     }
 
@@ -290,7 +299,7 @@
     }
 
     .spec-value {
-      font-size: 26px;
+      font-size: 25px;
       font-weight: 700;
       letter-spacing: -0.03em;
       color: var(--text-primary);
@@ -328,7 +337,7 @@
     }
 
     .section-desc {
-      max-width: 640px;
+      max-width: 660px;
       font-size: 17px;
       color: var(--text-secondary);
     }
@@ -444,8 +453,8 @@
     }
 
     .hud-tab.active {
-      background: #f59e0b;
-      color: #0f172a;
+      background: #2997ff;
+      color: #ffffff;
     }
 
     .hud-canvas {
@@ -457,7 +466,7 @@
 
     .hud-glass {
       border-radius: 18px;
-      background: rgba(13, 17, 28, 0.78);
+      background: rgba(18, 18, 22, 0.82);
       backdrop-filter: blur(14px);
       border: 1px solid rgba(255, 255, 255, 0.12);
       overflow: hidden;
@@ -487,7 +496,7 @@
       justify-content: space-between;
       padding: 5px 8px;
       border-radius: 9px;
-      background: rgba(30, 41, 59, 0.7);
+      background: rgba(30, 41, 59, 0.65);
       border: 1px solid rgba(255, 255, 255, 0.08);
       font-size: 11.5px;
     }
@@ -528,13 +537,31 @@
       flex-direction: column;
       align-items: center;
       justify-content: space-between;
-      gap: 18px;
-      min-height: 310px;
+      gap: 14px;
+      min-height: 330px;
+    }
+
+    .hud-mini-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .hud-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
 
     .timer-pill {
-      width: 240px;
-      padding: 10px 14px;
+      width: 244px;
+      padding: 10px 12px;
     }
 
     .timer-bar {
@@ -542,7 +569,7 @@
       border-radius: 999px;
       background: rgba(255, 255, 255, 0.12);
       overflow: hidden;
-      margin-top: 8px;
+      margin-top: 7px;
     }
 
     .timer-fill {
@@ -551,19 +578,72 @@
       transition: width 0.35s ease, background 0.35s ease;
     }
 
+    .counter-cols {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 9px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+    }
+
+    .counter-col {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .counter-col-head {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 9.5px;
+      font-weight: 700;
+    }
+
+    .counter-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 3px 6px;
+      border-radius: 7px;
+      font-size: 10px;
+      font-weight: 600;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    .counter-row.purple {
+      border-color: rgba(168, 85, 247, 0.35);
+      background: rgba(168, 85, 247, 0.15);
+      color: #e9d5ff;
+    }
+
+    .counter-row.sky {
+      border-color: rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.14);
+      color: #bae6fd;
+    }
+
+    .counter-row.amber {
+      border-color: rgba(245, 158, 11, 0.38);
+      background: rgba(245, 158, 11, 0.14);
+      color: #fde68a;
+    }
+
     .atk-row {
       display: flex;
-      gap: 14px;
+      gap: 12px;
       flex-wrap: wrap;
       justify-content: center;
     }
 
     .atk-box {
-      min-width: 120px;
-      padding: 10px 14px;
+      min-width: 116px;
+      padding: 9px 13px;
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 9px;
     }
 
     .hand-chips {
@@ -630,38 +710,6 @@
       line-height: 1.6;
     }
 
-    /* Code Block */
-    .code-box {
-      margin-top: 16px;
-      padding: 16px 20px;
-      border-radius: 16px;
-      background: var(--code-bg);
-      color: var(--code-text);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 13px;
-      overflow-x: auto;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-
-    .copy-cmd-btn {
-      border: 1px solid rgba(255, 255, 255, 0.18);
-      background: rgba(255, 255, 255, 0.08);
-      color: #f5f5f7;
-      padding: 6px 12px;
-      border-radius: 8px;
-      font-size: 12px;
-      cursor: pointer;
-      flex-shrink: 0;
-      transition: background 0.2s ease;
-    }
-
-    .copy-cmd-btn:hover {
-      background: rgba(255, 255, 255, 0.18);
-    }
-
     /* Footer */
     footer {
       border-top: 1px solid var(--border);
@@ -676,6 +724,16 @@
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 12px;
+    }
+
+    .footer-inner a {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .footer-inner a:hover {
+      text-decoration: underline;
     }
 
     /* Responsive */
@@ -693,7 +751,13 @@
   <header class="navbar">
     <div class="nav-inner">
       <a href="#hero" class="brand">
-        <span class="brand-icon">🔥</span>
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <rect x="4" y="4.5" width="11.5" height="15" rx="2.6" stroke="currentColor" stroke-width="1.8" opacity="0.45" transform="rotate(-7 9.75 12)"/>
+            <rect x="8.5" y="4.5" width="11.5" height="15" rx="2.6" fill="currentColor"/>
+            <path d="M14.25 8.8L16.35 12L14.25 15.2L12.15 12L14.25 8.8Z" fill="var(--logo-bg)"/>
+          </svg>
+        </span>
         <span>HSBuddy</span>
       </a>
       <ul class="nav-links" id="navLinks">
@@ -701,7 +765,7 @@
         <li><a href="#features">核心亮点</a></li>
         <li><a href="#hud">浮窗交互</a></li>
         <li><a href="#architecture">纯日志架构</a></li>
-        <li><a href="#stats">数据与回放</a></li>
+        <li><a href="#stats">生态与复盘</a></li>
       </ul>
       <div class="nav-actions">
         <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换深色模式">
@@ -715,36 +779,36 @@
   <!-- Hero Section -->
   <section class="hero" id="hero">
     <div class="container">
-      <div class="eyebrow">Tauri v2 · Rust + React · 纯官方日志驱动</div>
+      <div class="eyebrow">Tauri v2 · Rust + React 19 · 纯官方日志驱动</div>
       <h1>
         轻若无物，<br />
         <span class="hero-gradient-text">洞悉每一回合胜机。</span>
       </h1>
       <p>
-        HSBuddy 是一款面向 Windows 炉石传说传统对战的现代化开源记牌器。
-        零内存读取、极致轻量化安装包、现代暗色毛玻璃浮窗，将对局信息清晰呈现在游戏边缘。
+        HSBuddy 是一款面向 Windows 平台《炉石传说》的现代开源记牌器。
+        零内存读取、不注入进程，集双向透明记牌、标准机制计数器、纯净对局录屏、帧率监测与驴子网中文环境卡组于一身。
       </p>
       <div class="hero-cta">
-        <a href="#hud" class="btn-primary">探索浮窗 HUD</a>
-        <a href="#architecture" class="btn-secondary">了解技术架构</a>
+        <a href="https://github.com/Pikaconan/HSBuddy/releases" target="_blank" rel="noopener noreferrer" class="btn-primary">下载 Windows 客户端</a>
+        <a href="#hud" class="btn-secondary">探索浮窗 HUD</a>
       </div>
 
       <div class="specs-strip">
         <div class="spec-item">
-          <div class="spec-value">4.2 MB</div>
-          <div class="spec-label">NSIS 轻量安装包</div>
+          <div class="spec-value">4.7 MB</div>
+          <div class="spec-label">NSIS 极致轻量安装包</div>
         </div>
         <div class="spec-item">
           <div class="spec-value">100%</div>
           <div class="spec-label">纯官方日志 · 零内存读取</div>
         </div>
         <div class="spec-item">
-          <div class="spec-value">30 Hz</div>
-          <div class="spec-label">穿透态悬浮卡面预览</div>
+          <div class="spec-value">60 fps</div>
+          <div class="spec-label">纯净窗口录屏与 1% Low 监测</div>
         </div>
         <div class="spec-item">
-          <div class="spec-value">45/55/75s</div>
-          <div class="spec-label">换牌与动态回合精准计时</div>
+          <div class="spec-value">浅 / 深</div>
+          <div class="spec-label">全局双主题 · 独立浮窗换肤</div>
         </div>
       </div>
     </div>
@@ -757,71 +821,92 @@
         <div class="section-tag">核心亮点</div>
         <h2 class="section-title">为实战打磨的每一处细节。</h2>
         <p class="section-desc">
-          从自动同步炉石套牌到精确处理对战开始时效果与换牌洗回，所有信息都以最克制的视觉方式呈现。
+          从牌库、坟场、探底与奥秘推测，到标准模式机制计数、纯净录屏复盘与原生中文环境排行，一切都以克制优雅的方式呈现。
         </p>
       </div>
 
       <div class="bento-grid">
         <div class="card col-7">
-          <div class="card-badge">01 · 我方三段式追踪</div>
-          <h3>牌库、手牌、已打出，一览无余。</h3>
+          <div class="card-badge">01 · 我方全景追踪与坟场秩序</div>
+          <h3>牌库、手牌、已打出与坟场，一览无余。</h3>
           <p>
-            右侧浮窗采用「牌库剩余 → 我方手牌 → 我方已打出」三段式布局。支持抽 1 张 / 抽 2 张实时概率、疲劳计数与衍生牌星标；
-            精准区分「对战开始时」牌库展示效果（如穆格兹伊）与起手换牌洗回，绝不误扣剩余数量。
+            右侧浮窗采用「剩余牌库 → 我方手牌 → 我方已打出」三段式布局，支持抽 1/2 张实时概率、衍生牌星标与牛头人/奇利亚斯备牌分组；
+            一键切换「坟场」标签查看阵亡随从、已施放法术、弃牌与爆牌记录，并记忆探底牌库顶/底秩序及宇宙卡组重复牌预警。
           </p>
           <div class="feature-pills">
             <span class="pill">抽牌概率计算</span>
-            <span class="pill">衍生牌独立追踪</span>
-            <span class="pill">对战开始时防误扣</span>
-            <span class="pill">换牌洗回自动还原</span>
+            <span class="pill">四分类坟场</span>
+            <span class="pill">探底牌库记忆</span>
+            <span class="pill">宇宙重复预警</span>
           </div>
         </div>
 
         <div class="card col-5">
           <div class="card-badge">02 · 对手深度透视</div>
-          <h3>手牌溯源与一键复制 ID。</h3>
+          <h3>手牌溯源、费用记忆与一键复制 ID。</h3>
           <p>
-            左侧浮窗实时记录对手职业、已打出卡牌，以及每张手牌的获取回合（T）、起手留牌（M）、幸运币（C）与衍生来源（G）。
-            穿透模式下也可直接点击对手战网 ID 旁边的按钮一键复制。
+            左侧浮窗实时识别对手职业与已打出卡牌，精准标注每张手牌的获取回合（T）、留牌（M）、硬币（C）、衍生来源（G）、回手、复制、费用变化与手牌 Buff；
+            穿透状态下也可直接点击对手战网 ID 旁按钮一键复制。
           </p>
           <div class="feature-pills">
-            <span class="pill">职业四重实时识别</span>
-            <span class="pill">T/M/C/G 手牌标记</span>
+            <span class="pill">手牌 Buff 与减费</span>
+            <span class="pill">衍生来源预览</span>
             <span class="pill">一键复制战网 ID</span>
           </div>
         </div>
 
-        <div class="card col-4">
-          <div class="card-badge">03 · 敌我场攻计算器</div>
-          <h3>斩杀线，一眼锁定。</h3>
+        <div class="card col-6">
+          <div class="card-badge">03 · 标准机制计数器 × 动态回合计时</div>
+          <h3>竖向双列整合，克苏恩、兆示与减费精准同步。</h3>
           <p>
-            独立可拖拽的敌我场攻浮窗，实时统计双方随从与英雄武器攻击力，自动计算风怒（×2）、超级风怒（×4）、冻结、休眠、无法攻击及本回合已攻击状态，我方回合清晰显示「可攻 / 总攻」。
+            将换牌（75s）与动态回合倒计时（45/55/75s 及烧绳警示）与机制计数器融为一体，按「我方 / 敌方」紧凑分列向下排布。
+            原生支持<strong>克苏恩 4 项技能及效果说明</strong>、<strong>兆示（含双倍/三倍战吼）</strong>、<strong>死亡之翼减费实时校准</strong>、<strong>灌注</strong>、<strong>延系提醒</strong>、<strong>亚煞极随从法力</strong>与<strong>疲劳伤害</strong>。
+          </p>
+          <div class="feature-pills">
+            <span class="pill">克苏恩 4 技能</span>
+            <span class="pill">兆示 &amp; 死亡之翼减费</span>
+            <span class="pill">灌注 / 延系 / 亚煞极</span>
+            <span class="pill">疲劳伤害预警</span>
+          </div>
+        </div>
+
+        <div class="card col-6">
+          <div class="card-badge">04 · 场攻计算、奥秘排除与发现池</div>
+          <h3>斩杀线、奥秘与发现命中率，一眼锁定。</h3>
+          <p>
+            独立敌我场攻浮窗自动核算风怒、休眠、冻结与可攻状态；奥秘提示器随实战动作自动灰显排除不可能奥秘并过滤任务/咒符；
+            触发发现抉择时自动展开当前职业与模式下的候选卡池与命中率估算，悬停卡牌同步预览衍生关联牌。
+          </p>
+          <div class="feature-pills">
+            <span class="pill">敌我实时场攻</span>
+            <span class="pill">奥秘动作排除</span>
+            <span class="pill">实时发现池预览</span>
+            <span class="pill">衍生关联牌提示</span>
+          </div>
+        </div>
+
+        <div class="card col-5">
+          <div class="card-badge">05 · 纯净录屏与游戏帧率监测</div>
+          <h3>只录游戏画面，不含记牌器浮窗。</h3>
+          <p>
+            基于 Windows Graphics Capture 与游戏进程独占音频捕获（WASAPI），支持极高画质、原生分辨率 60fps 与 1080p 60fps 三档画质，断线重连自动续录并打点回合时间轴；
+            内置实时游戏帧率与 1% Low 监测浮窗，默认关闭录屏并在首次启动弹窗提示 GPU 资源占用。
           </p>
         </div>
 
-        <div class="card col-4">
-          <div class="card-badge">04 · 智能奥秘提示器</div>
-          <h3>随行动自动排除不可能奥秘。</h3>
+        <div class="card col-7">
+          <div class="card-badge">06 · 驴子网原生中文卡组 &amp; 全局双主题</div>
+          <h3>热门构筑一键抄牌，浅色深色随心切换。</h3>
           <p>
-            对手挂上奥秘时自动展开对应职业奥秘池；当你施放法术、打出随从或攻击英雄未触发时自动灰显排除，并精准过滤任务、任务线、支线任务与咒符，彻底避免误报。
+            内置隔离式 HSGuru（驴子网）数据同步，呈现原生中文「热门卡组」与「环境排行」卡片，支持段位/时间/最低样本量筛选、一键复制代码或直接入库追踪；
+            主界面与 Windows 原生标题栏全面支持浅色、深色与随系统自动切换，首次启动提供 HearthstoneJSON 全量卡牌库下载与录屏两步引导。
           </p>
-        </div>
-
-        <div class="card col-4">
-          <div class="card-badge">05 · 换牌与动态计时器</div>
-          <h3>同步服务端真实回合时长。</h3>
-          <p>
-            将 75 秒换牌阶段与正式对局拆分显示；正式开局后直接同步日志中的 <code>TIMEOUT</code> 标签，精准适配第 1 回合 45s、第 2 回合 55s、第 3 回合起 75s 以及最后 15 秒烧绳警示。
-          </p>
-        </div>
-
-        <div class="card col-12">
-          <div class="card-badge">06 · 无感套牌同步与剪贴板识别</div>
-          <h3>打开炉石，你的全部套牌已就位。</h3>
-          <p>
-            实时监听炉石 <code>Decks.log</code>，进入选牌或编辑界面时自动读取全部套牌并按暴雪 Deck ID 与卡组代码双重去重入库；
-            点击「开始对战」或编辑保存后自动切换为当前追踪套牌，同时持久化记忆上次所用卡组，并支持官方 Deck String（含牛头人/奇利亚斯 Sideboard 扩展段）与剪贴板自动识别。
-          </p>
+          <div class="feature-pills">
+            <span class="pill">HSGuru 原生中文卡片</span>
+            <span class="pill">Decks.log 无感同步</span>
+            <span class="pill">两步首次启动引导</span>
+            <span class="pill">独立浮窗主题</span>
+          </div>
         </div>
       </div>
     </div>
@@ -834,7 +919,7 @@
         <div class="section-tag">浮窗交互</div>
         <h2 class="section-title">全程鼠标穿透，却依然随心操控。</h2>
         <p class="section-desc">
-          通过 Win32 底层窗口跟随、前台焦点绑定、旁路滚轮监听与微热区技术，既绝不误触游戏操作，又支持悬停看卡图、滚轮翻页与一键复制 ID。
+          通过 Win32 底层窗口跟随、前台焦点绑定、旁路滚轮监听与微热区技术，绝不误触游戏操作；仅在炉石运行时可解锁拖拽并自动切至游戏界面，彻底告别窗口遮挡。
         </p>
       </div>
 
@@ -855,7 +940,7 @@
           <div class="hud-glass">
             <div class="hud-glass-head">
               <span style="display:flex;align-items:center;gap:6px;">
-                <span>RexxarPro#9988</span>
+                <span>Opponent#1234</span>
                 <button id="demoCopyBtn" type="button" style="border:none;background:rgba(255,255,255,0.1);color:#fbbf24;border-radius:5px;padding:2px 6px;font-size:10px;cursor:pointer;">复制</button>
               </span>
               <span style="color:#4ade80;font-size:10px;">猎人</span>
@@ -865,10 +950,10 @@
               <span class="hand-chip">T1 · M</span>
               <span class="hand-chip coin">T1 · C</span>
               <span class="hand-chip gen">T2 · G</span>
-              <span class="hand-chip">T3 · ·</span>
+              <span class="hand-chip">T4 · 抽</span>
             </div>
             <div class="hud-list">
-              <div style="font-size:10px;color:#94a3b8;padding:0 4px;">已打出卡牌（支持滚轮下拉）</div>
+              <div style="font-size:10px;color:#94a3b8;padding:0 4px;">已打出卡牌（滚轮可翻页）</div>
               <div class="hud-card-row">
                 <div class="hud-card-left"><span class="mana mana-rose">1</span><span>追踪术</span></div>
                 <span style="font-size:10px;color:#cbd5e1;">×1</span>
@@ -884,28 +969,57 @@
             </div>
           </div>
 
-          <!-- Center: Timer + Attack Calculators + Secret -->
+          <!-- Center: FPS/REC + Integrated Timer & Vertical Counters + Attack + Secret -->
           <div class="hud-center">
+            <div class="hud-mini-strip">
+              <div class="hud-glass hud-status-pill">
+                <span style="color:#34d399;">●</span>
+                <span style="color:#94a3b8;">游戏</span>
+                <strong style="color:#6ee7b7;">60</strong>
+                <span style="color:#64748b;">fps</span>
+                <span style="color:#334155;">|</span>
+                <span style="color:#94a3b8;">1%低</span>
+                <strong style="color:#7dd3fc;">56</strong>
+              </div>
+              <div class="hud-glass hud-status-pill">
+                <span style="color:#fb7185;">●</span>
+                <strong style="color:#fda4af;">REC</strong>
+                <span>04:18</span>
+              </div>
+            </div>
+
             <div class="hud-glass timer-pill">
               <div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;">
-                <span id="hudTimerLabel" style="color:#38bdf8;">⏱ 我方回合 · T3</span>
+                <span id="hudTimerLabel" style="color:#38bdf8;">⏱ 我方回合 · T4</span>
                 <span id="hudTimerText" style="color:#fbbf24;">62s / 75s</span>
               </div>
               <div class="timer-bar">
                 <div id="hudTimerFill" class="timer-fill" style="width:82%;background:linear-gradient(90deg,#38bdf8,#22d3ee);"></div>
               </div>
+              <div class="counter-cols">
+                <div class="counter-col">
+                  <div class="counter-col-head" style="color:#7dd3fc;"><span>●</span><span>我方</span></div>
+                  <div class="counter-row purple"><span>克苏恩</span><span>2/4 怒·域</span></div>
+                  <div class="counter-row sky"><span>兆示</span><span>3次 1阶</span></div>
+                  <div class="counter-row amber"><span>死亡之翼</span><span>-5费</span></div>
+                </div>
+                <div class="counter-col">
+                  <div class="counter-col-head" style="color:#fda4af;"><span>●</span><span>敌方</span></div>
+                  <div class="counter-row sky"><span>兆示</span><span>1次 1/2</span></div>
+                </div>
+              </div>
             </div>
 
             <div class="atk-row">
               <div class="hud-glass atk-box">
-                <span style="font-size:18px;">⚔️</span>
+                <span style="font-size:17px;">⚔️</span>
                 <div>
                   <div style="font-size:10px;color:#94a3b8;">敌方场攻</div>
                   <div style="font-size:18px;font-weight:800;color:#fda4af;">8</div>
                 </div>
               </div>
               <div class="hud-glass atk-box">
-                <span style="font-size:18px;">⚔️</span>
+                <span style="font-size:17px;">⚔️</span>
                 <div>
                   <div style="font-size:10px;color:#94a3b8;">我方场攻</div>
                   <div style="font-size:18px;font-weight:800;color:#fcd34d;">10 <span style="font-size:11px;color:#94a3b8;font-weight:500;">/ 14</span></div>
@@ -913,7 +1027,7 @@
               </div>
             </div>
 
-            <div class="hud-glass" style="width:240px;padding:10px 12px;">
+            <div class="hud-glass" style="width:244px;padding:10px 12px;">
               <div style="font-size:11px;font-weight:700;color:#fcd34d;margin-bottom:6px;">🛡 对手奥秘推测 (猎人)</div>
               <div style="display:flex;flex-direction:column;gap:4px;font-size:11px;">
                 <div style="display:flex;justify-content:space-between;color:#fef3c7;">
@@ -932,26 +1046,27 @@
           <!-- Right: Player 3-section -->
           <div class="hud-glass">
             <div class="hud-glass-head">
-              <span>标准节奏法</span>
-              <span style="color:#38bdf8;font-size:10px;">法师</span>
+              <span>标准克苏恩德</span>
+              <span style="color:#fbbf24;font-size:10px;">德鲁伊</span>
             </div>
             <div class="hud-list">
-              <div style="font-size:10px;color:#94a3b8;padding:0 4px;">牌库剩余 (21)</div>
+              <div style="font-size:10px;color:#94a3b8;padding:0 4px;">牌库剩余 (19) · 坟场 (4)</div>
               <div class="hud-card-row">
-                <div class="hud-card-left"><span class="mana">2</span><span>寒冰箭</span></div>
-                <span style="font-size:10px;color:#fcd34d;font-weight:700;">2</span>
-              </div>
-              <div class="hud-card-row">
-                <div class="hud-card-left"><span class="mana">6</span><span>穆格兹伊</span></div>
+                <div class="hud-card-left"><span class="mana">4</span><span>奥术封印</span></div>
                 <span style="font-size:10px;color:#fcd34d;font-weight:700;">1</span>
               </div>
-              <div style="font-size:10px;color:#7dd3fc;padding:4px 4px 0;border-top:1px solid rgba(255,255,255,0.08);margin-top:4px;">我方手牌 (4)</div>
-              <div class="hud-card-row" style="border-color:rgba(56,189,248,0.25);">
-                <div class="hud-card-left"><span class="mana">4</span><span>火球术 ✨</span></div>
-              </div>
-              <div style="font-size:10px;color:#6ee7b7;padding:4px 4px 0;border-top:1px solid rgba(255,255,255,0.08);margin-top:4px;">我方已打出 (3)</div>
               <div class="hud-card-row">
-                <div class="hud-card-left"><span class="mana mana-emerald">1</span><span>法力浮龙</span></div>
+                <div class="hud-card-left"><span class="mana">6</span><span>奥卓克希昂</span></div>
+                <span style="font-size:10px;color:#fcd34d;font-weight:700;">1</span>
+              </div>
+              <div style="font-size:10px;color:#7dd3fc;padding:4px 4px 0;border-top:1px solid rgba(255,255,255,0.08);margin-top:4px;">我方手牌 (5)</div>
+              <div class="hud-card-row" style="border-color:rgba(56,189,248,0.25);">
+                <div class="hud-card-left"><span class="mana">5</span><span>灭世者死亡之翼</span></div>
+                <span style="font-size:10px;color:#7dd3fc;font-weight:700;">-5</span>
+              </div>
+              <div style="font-size:10px;color:#6ee7b7;padding:4px 4px 0;border-top:1px solid rgba(255,255,255,0.08);margin-top:4px;">我方已打出 (4)</div>
+              <div class="hud-card-row">
+                <div class="hud-card-left"><span class="mana mana-emerald">4</span><span>奥术封印 ✨</span></div>
                 <span style="font-size:10px;color:#cbd5e1;">×1</span>
               </div>
             </div>
@@ -968,64 +1083,72 @@
         <div class="section-tag">纯日志架构</div>
         <h2 class="section-title">安全、稳定、原生性能。</h2>
         <p class="section-desc">
-          全部对局与套牌能力基于炉石传说官方日志文件与 Rust 后端驱动，不读取游戏内存，版本更新无忧。
+          全部对局追踪与录屏能力由 Rust 原生后端与 Windows 系统接口驱动，绝不读取游戏内存，版本更新无忧。
         </p>
       </div>
 
       <div class="arch-grid">
         <div class="arch-step">
-          <div class="arch-num">01 / 日志监听层</div>
-          <h4>自动定位安装目录与 NTFS 实时读取</h4>
+          <div class="arch-num">01 / 日志监听与断线保护</div>
+          <h4>精准锁定当前会话与无缝重连</h4>
           <p>
-            通过运行中的炉石进程自动定位安装目录下的 <code>Power.log</code>、<code>Decks.log</code> 与 <code>LoadingScreen.log</code>；
-            绕过 Windows NTFS 文件长度缓存，支持对局中途随时接入并自动重建完整盘面。
+            自动定位运行中炉石目录下的最新会话日志（<code>Power.log</code>、<code>Decks.log</code>、<code>LoadingScreen.log</code>），避免误读旧会话残留；
+            对局中断线重连自动延续同一场录屏与战绩记录，不丢身份与对局时长。
           </p>
         </div>
         <div class="arch-step">
-          <div class="arch-num">02 / Rust 状态机与引擎</div>
-          <h4>毫秒级实体对账与奥秘排除</h4>
+          <div class="arch-num">02 / Rust 状态机与多引擎</div>
+          <h4>毫秒级实体对账与机制计算</h4>
           <p>
-            纯 Rust 实现 <code>GameState.DebugPrintPower()</code> 词法与块解析、实体区域流转、场攻计算与奥秘排除引擎；
-            启动时异步后台加载 HearthstoneJSON 本地缓存，窗口瞬间弹出不卡顿。
+            纯 Rust 实现 <code>GameState</code> 块级解析、标准机制计数器、奥秘排除与发现池推理；
+            后台异步加载 HearthstoneJSON 本地全量缓存与中英官方词典，窗口秒开不卡顿。
           </p>
         </div>
         <div class="arch-step">
-          <div class="arch-num">03 / Win32 浮窗集成</div>
-          <h4>前台绑定、旁路滚轮与自由布局</h4>
+          <div class="arch-num">03 / Win32 浮窗与 WGC 录屏</div>
+          <h4>前台绑定、自动切屏与纯净捕获</h4>
           <p>
-            自动追踪 <code>UnityWndClass</code> 炉石窗口坐标与最小化/前台状态，切到其他软件自动隐藏；
-            解锁布局后可自由拖拽六大面板并按 <code>Esc</code> 一键恢复鼠标穿透，所有坐标与透明度自动持久化至 SQLite。
+            自动追踪 <code>UnityWndClass</code> 炉石窗口坐标与最小化状态；解锁拖拽时自动还原并前置游戏窗口，按 <code>Esc</code> 即刻锁定交回焦点；
+            WGC + WASAPI 直接捕获游戏渲染帧与进程音频，天然排除浮窗且带无帧自愈保护。
           </p>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- Stats & Replay Section -->
+  <!-- Stats, Replay & Meta Section -->
   <section id="stats">
     <div class="container">
       <div class="section-header">
-        <div class="section-tag">数据与回放</div>
-        <h2 class="section-title">战绩统计与离线回放，双管齐下。</h2>
+        <div class="section-tag">生态与复盘</div>
+        <h2 class="section-title">战绩统计、视频回放与环境排行，一站闭环。</h2>
         <p class="section-desc">
-          每一场对局都会在本地 SQLite 中安全沉淀；内置 Power.log 回放调试台让你不开炉石也能复盘与验证状态机。
+          所有对局数据、录像与卡组 100% 保存在本地，兼顾赛前抄牌、赛中辅助与赛后复盘。
         </p>
       </div>
 
       <div class="bento-grid">
-        <div class="card col-6">
-          <div class="card-badge">本地 SQLite 战绩看板</div>
-          <h3>综合胜率、先后手表现与职业对阵矩阵。</h3>
+        <div class="card col-4">
+          <div class="card-badge">多维度 SQLite 战绩看板</div>
+          <h3>标准 / 狂野 / 休闲精准分流。</h3>
           <p>
-            对局结束自动写入 <code>matches</code> 表，无需人工录入。主控台直观展示总胜率、先手胜率、后手硬币胜率、各卡组胜率以及对阵各职业的胜率矩阵，数据 100% 掌握在你自己本地硬盘。
+            对局结束自动落库，按模式筛选总胜率、先后手胜率、各卡组与各职业对阵矩阵，并生成每日战绩趋势日报、当前连续时段统计与连胜/连败记录。
           </p>
         </div>
 
-        <div class="card col-6">
-          <div class="card-badge">内置 Power.log 回放调试台</div>
-          <h3>1x – 50x 倍速与单步调试。</h3>
+        <div class="card col-4">
+          <div class="card-badge">时间轴视频回放与压缩</div>
+          <h3>按回合精准跳转复盘。</h3>
           <p>
-            内置标准对战全流程样本与奥秘排除专项样本，也支持直接导入本机历史 <code>Power.log</code>。支持播放、暂停、单步推进与倍速控制，实时联动透明浮窗观察每一条事件的响应。
+            内置 HTML5 播放器配合自动打点的换牌、各回合与断线重连节点，一键定位关键回合；支持星标收藏防清理、按局数循环保留以及 FFmpeg 二次高压缩。
+          </p>
+        </div>
+
+        <div class="card col-4">
+          <div class="card-badge">HSGuru 原生中文环境排行</div>
+          <h3>真实胜率与出场率直达。</h3>
+          <p>
+            不造假梯队，直接还原驴子网各分段热门卡组与环境原型排行，支持最低样本场次过滤、按胜率/出场率/场次排序及一键复制入库。
           </p>
         </div>
       </div>
@@ -1034,8 +1157,11 @@
 
   <footer>
     <div class="container footer-inner">
-      <div>HSBuddy · 炉石传说现代化桌面记牌器（Tauri v2 · Rust · React · Tailwind CSS）</div>
-      <div>纯官方日志驱动 · 本地离线优先</div>
+      <div>HSBuddy · 炉石传说现代化桌面记牌器（Tauri v2 · Rust · React 19 · Tailwind CSS v4）</div>
+      <div>
+        纯官方日志驱动 · 本地离线优先 ·
+        <a href="https://github.com/Pikaconan/HSBuddy" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+      </div>
     </div>
   </footer>
 
@@ -1096,7 +1222,7 @@
     // 3. Interactive HUD preview state switcher
     const hudModes = {
       playing: {
-        label: "⏱ 我方回合 · T3",
+        label: "⏱ 我方回合 · T4",
         labelColor: "#38bdf8",
         text: "62s / 75s",
         textColor: "#fbbf24",
@@ -1143,7 +1269,7 @@
     // 4. Demo Copy Button
     const demoCopyBtn = document.getElementById("demoCopyBtn");
     demoCopyBtn.addEventListener("click", () => {
-      navigator.clipboard?.writeText("RexxarPro#9988").catch(() => {});
+      navigator.clipboard?.writeText("Opponent#1234").catch(() => {});
       demoCopyBtn.textContent = "已复制 ✓";
       setTimeout(() => { demoCopyBtn.textContent = "复制"; }, 1400);
     });
