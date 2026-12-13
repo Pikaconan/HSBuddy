@@ -575,7 +575,7 @@
     }
   }
 
-  // ==================== 4. Dual Deck Action Buttons Injection ====================
+  // ==================== 4. Structured DOM Extractors (Decks, Meta Tier List & Card Stats) ====================
   const DECK_CODE_RE = /AAE[A-Za-z0-9+/=_-]{20,}/;
 
   function extractDeckCodeFromString(str) {
@@ -590,145 +590,256 @@
     return null;
   }
 
-  function guessDeckName(container) {
-    if (!container) return "";
-    const selectors = [
-      "h1",
-      "h2",
-      "h3",
-      "h4",
-      "[class*='deck-name']",
-      "[class*='archetype']",
-      "[class*='title']",
-      "a[href*='/deck/']",
-      "a[href*='/decks']",
-    ];
-    for (const sel of selectors) {
-      const el = container.querySelector(sel);
-      if (el && !el.closest(".hsbuddy-no-translate")) {
-        const txt = (el.textContent || "").trim().replace(/\s+/g, " ");
-        if (txt && txt.length >= 2 && txt.length <= 48 && !DECK_CODE_RE.test(txt)) {
-          return txt;
-        }
-      }
-    }
-    return "";
-  }
-
-  function triggerAction(kind, code, name, btn) {
-    const url =
-      `hsbuddy-action://${kind}?code=${encodeURIComponent(code)}` +
-      (name ? `&name=${encodeURIComponent(name)}` : "");
-    window.location.href = url;
-    if (btn) {
-      const orig = btn.dataset.origLabel || btn.textContent;
-      btn.dataset.origLabel = orig;
-      btn.textContent = kind === "copy" ? "已复制 ✓" : "已入库 ✓";
-      btn.classList.add("hsbuddy-btn-done");
-      setTimeout(() => {
-        btn.textContent = orig;
-        btn.classList.remove("hsbuddy-btn-done");
-      }, 1800);
-    }
-  }
-
-  function createActionGroup(code, container) {
-    const wrap = document.createElement("span");
-    wrap.className = "hsbuddy-deck-actions hsbuddy-no-translate";
-
-    const btnCopy = document.createElement("button");
-    btnCopy.type = "button";
-    btnCopy.className = "hsbuddy-action-btn hsbuddy-btn-copy";
-    btnCopy.textContent = "复制代码";
-    btnCopy.title = "复制卡组代码到剪贴板（游戏内直接粘贴）";
-    btnCopy.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const name = guessDeckName(container);
-      triggerAction("copy", code, name, btnCopy);
-    });
-
-    const btnImport = document.createElement("button");
-    btnImport.type = "button";
-    btnImport.className = "hsbuddy-action-btn hsbuddy-btn-import";
-    btnImport.textContent = "导入卡组库";
-    btnImport.title = "静默导入到 HSBuddy 卡组库，不打断浏览";
-    btnImport.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const name = guessDeckName(container);
-      triggerAction("import", code, name, btnImport);
-    });
-
-    wrap.appendChild(btnCopy);
-    wrap.appendChild(btnImport);
-    return wrap;
-  }
-
-  function injectDeckButtons() {
-    if (isCloudflareChallenge() || !document.body) return;
-
-    // Strategy A: Elements explicitly carrying clipboard / deck code attributes
-    const attrEls = document.querySelectorAll(
-      "[data-clipboard-text], [data-deck-code], [data-code]"
-    );
-    attrEls.forEach((el) => {
-      if (el.dataset.hsbuddyBound === "1") return;
-      const raw =
-        el.getAttribute("data-clipboard-text") ||
-        el.getAttribute("data-deck-code") ||
-        el.getAttribute("data-code");
-      const code = extractDeckCodeFromString(raw);
-      if (!code) return;
-      el.dataset.hsbuddyBound = "1";
-      const container = el.closest("tr, article, li, .deck, .card, div") || el.parentElement;
-      if (container && container.querySelector(".hsbuddy-deck-actions")) return;
-      const bar = createActionGroup(code, container);
-      el.insertAdjacentElement("afterend", bar);
-    });
-
-    // Strategy B: Links pointing to /deck/<AAE...> or ?deck_code=AAE...
-    const links = document.querySelectorAll("a[href*='/deck/'], a[href*='deck_code=']");
-    links.forEach((a) => {
-      if (a.dataset.hsbuddyBound === "1") return;
-      const code = extractDeckCodeFromString(a.getAttribute("href") || "");
-      if (!code) return;
-      a.dataset.hsbuddyBound = "1";
-      const container =
-        a.closest("tr, article, li, [class*='deck'], [class*='card']") || a.parentElement;
-      if (!container || container.querySelector(".hsbuddy-deck-actions")) return;
-      const bar = createActionGroup(code, container);
-      // Prefer placing next to existing copy button if one exists inside the card
-      const existingCopy = Array.from(container.querySelectorAll("button")).find((b) =>
-        /copy|复制/i.test((b.textContent || "") + " " + (b.getAttribute("aria-label") || ""))
-      );
-      if (existingCopy) {
-        existingCopy.insertAdjacentElement("afterend", bar);
-      } else {
-        a.insertAdjacentElement("afterend", bar);
-      }
-    });
-
-    // Strategy C: Current page URL itself is a single deck detail page (/deck/AAE...)
-    const pageCode = extractDeckCodeFromString(location.href);
-    if (pageCode && !document.querySelector(".hsbuddy-deck-actions")) {
-      const anchor =
-        document.querySelector("h1, h2, [class*='deck-header'], main") || document.body;
-      if (anchor) {
-        const bar = createActionGroup(pageCode, document.body);
-        if (anchor === document.body) {
-          document.body.prepend(bar);
-        } else {
-          anchor.insertAdjacentElement("afterend", bar);
-        }
-      }
-    }
-  }
-
-  // ==================== 4.5 Structured DOM Extractors (Decks & Meta Tier List) ====================
   let lastSnapshotKey = "";
   let lastMetaTierKey = "";
   let lastCfState = null;
+
+  function extractNumericDeckId(str) {
+    if (!str) return null;
+    try {
+      const m1 = str.match(/\/deck\/(\d{4,12})\b/i);
+      if (m1) return m1[1];
+      const m2 = str.match(/[?&](?:deck_id|highlight_deck)=(\d{4,12})\b/i);
+      if (m2) return m2[1];
+    } catch (_) {}
+    return null;
+  }
+
+  function isCardStatsPage() {
+    const p = (location.pathname || "").toLowerCase();
+    return /^\/card-stats(\/|$)/.test(p);
+  }
+
+  function parseCardStatsMetricCell(td) {
+    if (!td) return { val: null, count: 0 };
+    let val = null;
+    let count = 0;
+    try {
+      const tagEl = td.querySelector(".tag");
+      if (tagEl) {
+        const tm = (tagEl.textContent || "").trim().match(/([+-]?\d+(?:\.\d+)?)/);
+        if (tm) {
+          const v = parseFloat(tm[1]);
+          if (Number.isFinite(v)) val = v;
+        }
+      }
+      const cntEl = td.querySelector(".tw-text-xs, .text-xs");
+      if (cntEl) {
+        const cm = (cntEl.textContent || "").trim().match(/([\d,]+)/);
+        if (cm) {
+          const c = parseInt(cm[1].replace(/,/g, ""), 10);
+          if (Number.isFinite(c) && c >= 0) count = c;
+        }
+      }
+      if (val === null) {
+        const raw = (td.textContent || "").replace(/\s+/g, " ").trim();
+        const nums = raw.match(/[+-]?\d+(?:\.\d+)?/g);
+        if (nums && nums.length > 0) {
+          const v = parseFloat(nums[0]);
+          if (Number.isFinite(v)) val = v;
+          if (count === 0 && nums.length > 1) {
+            const c = parseInt(nums[1].replace(/,/g, ""), 10);
+            if (Number.isFinite(c) && c >= 0) count = c;
+          }
+        }
+      }
+    } catch (_) {}
+    return { val, count };
+  }
+
+  function isCloudflareDocument(doc, rawHtml) {
+    try {
+      if (
+        doc &&
+        doc.querySelector &&
+        doc.querySelector(
+          "#challenge-running, #challenge-stage, #challenge-form, #cf-wrapper, #turnstile-wrapper"
+        )
+      ) {
+        return true;
+      }
+      const title = ((doc && doc.title) || "").toLowerCase();
+      if (
+        title.includes("just a moment") ||
+        title.includes("attention required") ||
+        title.includes("checking your browser") ||
+        title.includes("请稍候")
+      ) {
+        return true;
+      }
+      if (rawHtml && rawHtml.includes("/cdn-cgi/challenge-platform") && !doc.querySelector("table")) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function parseCardStatsDoc(doc, sourceUrl) {
+    if (!doc) return null;
+    const urlObj = new URL(sourceUrl, location.origin);
+    const deckId = urlObj.searchParams.get("deck_id") || null;
+    let archetype = urlObj.searchParams.get("archetype") || null;
+    const fmtRaw = parseInt(urlObj.searchParams.get("format") || "2", 10);
+    const format = fmtRaw === 1 ? 1 : 2;
+    const coinParam = (urlObj.searchParams.get("player_has_coin") || "").toLowerCase();
+    const coinMode = coinParam === "no" ? "first" : coinParam === "yes" ? "coin" : "all";
+    const oppClass = (urlObj.searchParams.get("opponent_class") || "ALL").toUpperCase();
+    const rankBracket = (urlObj.searchParams.get("rank") || "diamond_to_legend").toLowerCase();
+
+    // Auto-discover archetype name from the page's archetype link if deck_id page
+    if (!archetype) {
+      const archLink = doc.querySelector("a[href*='/card-stats?'][href*='archetype=']");
+      if (archLink) {
+        try {
+          const au = new URL(archLink.getAttribute("href") || "", location.origin);
+          const aVal = au.searchParams.get("archetype");
+          if (aVal) archetype = aVal.trim();
+        } catch (_) {}
+      }
+    }
+
+    const tables = Array.from(doc.querySelectorAll("table"));
+    let targetTable = null;
+    let mullIdx = 1;
+    let drawnIdx = 2;
+    let notDrawnIdx = 3;
+    let keptIdx = 4;
+
+    for (const tbl of tables) {
+      const ths = Array.from(tbl.querySelectorAll("thead th, tr:first-child th"));
+      if (ths.length < 2) continue;
+      const lowerHeaders = ths.map((th) =>
+        getOriginalInnerText(th).toLowerCase().replace(/\s+/g, " ").trim()
+      );
+      const mIdx = lowerHeaders.findIndex((h) => h.includes("mulligan"));
+      if (mIdx >= 0 || tbl.querySelector("a[href*='/card/']")) {
+        targetTable = tbl;
+        if (mIdx >= 0) mullIdx = mIdx;
+        const dIdx = lowerHeaders.findIndex((h) => h.includes("drawn") && !h.includes("not"));
+        if (dIdx >= 0) drawnIdx = dIdx;
+        const ndIdx = lowerHeaders.findIndex((h) => h.includes("not") && h.includes("drawn"));
+        if (ndIdx >= 0) notDrawnIdx = ndIdx;
+        const kIdx = lowerHeaders.findIndex((h) => h.includes("kept"));
+        if (kIdx >= 0) keptIdx = kIdx;
+        break;
+      }
+    }
+
+    if (!targetTable) return null;
+
+    const cards = [];
+    const seenDbf = new Set();
+    const rows = Array.from(targetTable.querySelectorAll("tbody tr, tr"));
+    for (const tr of rows) {
+      if (tr.closest("thead")) continue;
+      const tds = Array.from(tr.querySelectorAll("td"));
+      if (tds.length < 2) continue;
+
+      let dbf = 0;
+      const cardLink = tr.querySelector("a[href*='/card/']");
+      if (cardLink) {
+        const hm = (cardLink.getAttribute("href") || "").match(/\/card\/(\d+)/);
+        if (hm) dbf = parseInt(hm[1], 10);
+      }
+      if (!dbf) {
+        const cardNode = tr.querySelector("[class*='card-']");
+        if (cardNode && typeof cardNode.className === "string") {
+          const cm = cardNode.className.match(/\bcard-(\d+)\b/);
+          if (cm) dbf = parseInt(cm[1], 10);
+        }
+      }
+      if (!dbf || seenDbf.has(dbf)) continue;
+      seenDbf.add(dbf);
+
+      const mull = parseCardStatsMetricCell(tds[mullIdx]);
+      const drawn = parseCardStatsMetricCell(tds[drawnIdx]);
+      const notDrawn = parseCardStatsMetricCell(tds[notDrawnIdx]);
+      const kept = parseCardStatsMetricCell(tds[keptIdx]);
+
+      cards.push({
+        d: dbf,
+        m: mull.val,
+        ms: mull.count,
+        r: drawn.val,
+        rs: drawn.count,
+        n: notDrawn.val,
+        ns: notDrawn.count,
+        k: kept.val,
+        ks: kept.count,
+      });
+    }
+
+    return {
+      u: urlObj.toString(),
+      did: deckId,
+      arch: archetype,
+      fmt: format,
+      rk: rankBracket,
+      cm: coinMode,
+      opp: oppClass,
+      cards,
+    };
+  }
+
+  let lastCardStatsKey = "";
+  function emitMulliganPayload(payload, reqId) {
+    try {
+      const body = Object.assign({}, payload, reqId ? { reqId } : {});
+      const encoded = utf8ToBase64Url(JSON.stringify(body));
+      window.location.href = "hsbuddy-action://mulligan-snapshot?d=" + encoded;
+    } catch (_) {}
+  }
+
+  function extractAndEmitCardStats(force) {
+    if (isCloudflareChallenge() || !document.body || !isCardStatsPage()) return;
+    const parsed = parseCardStatsDoc(document, location.href);
+    if (!parsed || parsed.cards.length === 0) return;
+    const digest = computeSnapshotDigest(parsed.u, parsed.cards);
+    if (!force && digest === lastCardStatsKey) return;
+    lastCardStatsKey = digest;
+    emitMulliganPayload(parsed, null);
+  }
+
+  async function fetchCardStatsInSession(reqId, targetUrl) {
+    try {
+      const urlObj = new URL(targetUrl, location.origin);
+      const resp = await fetch(urlObj.toString(), {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "text/html,application/xhtml+xml" },
+      });
+      const text = await resp.text();
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(text, "text/html");
+      if (!resp.ok || isCloudflareDocument(doc, text)) {
+        const isCf = resp.status === 403 || resp.status === 503 || isCloudflareDocument(doc, text);
+        window.location.href =
+          "hsbuddy-action://mulligan-error?reqId=" +
+          encodeURIComponent(reqId) +
+          "&cf=" +
+          (isCf ? "1" : "0") +
+          "&msg=" +
+          encodeURIComponent(isCf ? "需要先在环境卡组页完成 Cloudflare 验证" : "HTTP " + resp.status);
+        return;
+      }
+      const parsed = parseCardStatsDoc(doc, urlObj.toString());
+      if (!parsed || parsed.cards.length === 0) {
+        window.location.href =
+          "hsbuddy-action://mulligan-error?reqId=" +
+          encodeURIComponent(reqId) +
+          "&cf=0&msg=" +
+          encodeURIComponent("该筛选条件下暂无单卡留牌样本数据");
+        return;
+      }
+      emitMulliganPayload(parsed, reqId);
+    } catch (err) {
+      window.location.href =
+        "hsbuddy-action://mulligan-error?reqId=" +
+        encodeURIComponent(reqId) +
+        "&cf=0&msg=" +
+        encodeURIComponent(String(err || "fetch failed"));
+    }
+  }
 
   function isMetaTierPage() {
     const p = (location.pathname || "").toLowerCase();
@@ -778,7 +889,8 @@
     if (!el) return "";
     let out = "";
     try {
-      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const ownerDoc = el.ownerDocument || document;
+      const walker = ownerDoc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       let node;
       while ((node = walker.nextNode())) {
         if (node.parentElement && node.parentElement.closest(".hsbuddy-no-translate")) continue;
@@ -926,6 +1038,7 @@
       const container = findSingleDeckContainer(el, code);
       const stats = parseStatsFromContainer(container);
       let deckUrl = null;
+      let numericDeckId = extractNumericDeckId(href);
       if (href && href.includes("/deck/")) {
         try {
           deckUrl = new URL(href, location.origin).toString();
@@ -933,9 +1046,17 @@
       } else {
         const deckLink = container.querySelector("a[href*='/deck/']");
         if (deckLink) {
+          const dlHref = deckLink.getAttribute("href") || "";
+          if (!numericDeckId) numericDeckId = extractNumericDeckId(dlHref);
           try {
-            deckUrl = new URL(deckLink.getAttribute("href"), location.origin).toString();
+            deckUrl = new URL(dlHref, location.origin).toString();
           } catch (_) {}
+        }
+      }
+      if (!numericDeckId) {
+        const statsLink = container.querySelector("a[href*='card-stats'], a[href*='deck_id='], a[href*='/deck/']");
+        if (statsLink) {
+          numericDeckId = extractNumericDeckId(statsLink.getAttribute("href") || "");
         }
       }
 
@@ -947,6 +1068,7 @@
         t: stats.turns,
         d: stats.dust,
         u: deckUrl,
+        id: numericDeckId || null,
       });
     });
 
@@ -962,26 +1084,86 @@
         t: stats.turns,
         d: stats.dust,
         u: location.href,
+        id: extractNumericDeckId(location.href),
       });
     }
 
     const items = Array.from(byCode.values());
     if (items.length === 0 && !force) return;
 
-    const payload = JSON.stringify({ u: location.href, items });
-    const key = location.href + "|" + items.length + "|" + (items[0] ? items[0].c : "") + "|" + (items[items.length - 1] ? items[items.length - 1].c : "");
-    if (!force && key === lastSnapshotKey) return;
-    lastSnapshotKey = key;
+    // C6: Full business-field content digest so middle-row winrate/games changes are never skipped
+    const digest = computeSnapshotDigest(location.href, items);
+    if (!force && digest === lastSnapshotKey) return;
+    lastSnapshotKey = digest;
 
+    emitChunkedPayload("snapshot", location.href, items, digest);
+  }
+
+  let chunkEmitTimers = [];
+  function computeSnapshotDigest(url, items) {
+    const canonical = JSON.stringify({ u: url, items });
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < canonical.length; i++) {
+      const ch = canonical.charCodeAt(i);
+      h1 ^= ch;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= ch + (i & 255);
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    return (
+      items.length +
+      ":" +
+      (h1 >>> 0).toString(16) +
+      "_" +
+      (h2 >>> 0).toString(16)
+    );
+  }
+
+  function emitChunkedPayload(actionName, url, items, digest) {
     try {
-      const encoded = utf8ToBase64Url(payload);
-      // Keep URL safely under WebView2 limit (~32KB)
-      if (encoded.length < 28000) {
-        window.location.href = "hsbuddy-action://snapshot?d=" + encoded;
-      } else {
-        const trimmed = JSON.stringify({ u: location.href, items: items.slice(0, 20) });
-        window.location.href = "hsbuddy-action://snapshot?d=" + utf8ToBase64Url(trimmed);
+      chunkEmitTimers.forEach((t) => clearTimeout(t));
+      chunkEmitTimers = [];
+
+      const MAX_B64_LEN = 24000;
+      const single = utf8ToBase64Url(JSON.stringify({ u: url, cid: digest, idx: 0, tot: 1, items }));
+      if (single.length <= MAX_B64_LEN || items.length <= 1) {
+        window.location.href = "hsbuddy-action://" + actionName + "?d=" + single;
+        return;
       }
+
+      // Split into safe chunks under WebView2 URL length limit without silently dropping tail items
+      const chunks = [];
+      let cur = [];
+      for (let i = 0; i < items.length; i++) {
+        cur.push(items[i]);
+        const probe = utf8ToBase64Url(
+          JSON.stringify({ u: url, cid: digest, idx: chunks.length, tot: 99, items: cur })
+        );
+        if (probe.length > MAX_B64_LEN && cur.length > 1) {
+          cur.pop();
+          chunks.push(cur);
+          cur = [items[i]];
+        }
+      }
+      if (cur.length > 0) chunks.push(cur);
+
+      const tot = chunks.length;
+      chunks.forEach((chunk, idx) => {
+        const send = () => {
+          try {
+            const enc = utf8ToBase64Url(
+              JSON.stringify({ u: url, cid: digest, idx, tot, items: chunk })
+            );
+            window.location.href = "hsbuddy-action://" + actionName + "?d=" + enc;
+          } catch (_) {}
+        };
+        if (idx === 0) {
+          send();
+        } else {
+          chunkEmitTimers.push(setTimeout(send, idx * 35));
+        }
+      });
     } catch (_) {}
   }
 
@@ -1433,27 +1615,11 @@
     const items = Array.from(byName.values());
     if (items.length === 0 && !force) return;
 
-    const payload = JSON.stringify({ u: location.href, items });
-    const key =
-      location.href +
-      "|" +
-      items.length +
-      "|" +
-      (items[0] ? items[0].n + ":" + items[0].w : "") +
-      "|" +
-      (items[items.length - 1] ? items[items.length - 1].n : "");
-    if (!force && key === lastMetaTierKey) return;
-    lastMetaTierKey = key;
+    const digest = computeSnapshotDigest(location.href, items);
+    if (!force && digest === lastMetaTierKey) return;
+    lastMetaTierKey = digest;
 
-    try {
-      const encoded = utf8ToBase64Url(payload);
-      if (encoded.length < 28000) {
-        window.location.href = "hsbuddy-action://meta-snapshot?d=" + encoded;
-      } else {
-        const trimmed = JSON.stringify({ u: location.href, items: items.slice(0, 35) });
-        window.location.href = "hsbuddy-action://meta-snapshot?d=" + utf8ToBase64Url(trimmed);
-      }
-    } catch (_) {}
+    emitChunkedPayload("meta-snapshot", location.href, items, digest);
   }
 
   // ==================== 5. Orchestrator & Observer ====================
@@ -1465,7 +1631,9 @@
     if (extractTimer) clearTimeout(extractTimer);
     extractTimer = setTimeout(() => {
       extractTimer = null;
-      if (isMetaTierPage()) {
+      if (isCardStatsPage()) {
+        extractAndEmitCardStats(Boolean(force));
+      } else if (isMetaTierPage()) {
         extractAndEmitMetaTiers(Boolean(force));
       } else {
         extractAndEmitSnapshot(Boolean(force));
@@ -1483,7 +1651,6 @@
     if (cfg.translateZh) {
       applyTranslations(document.body);
     }
-    injectDeckButtons();
     scheduleExtract(false);
   }
 
@@ -1524,7 +1691,6 @@
         } else {
           restoreOriginalText();
         }
-        injectDeckButtons();
       },
       setCardDict(dict) {
         if (dict && typeof dict === "object") {
@@ -1537,6 +1703,9 @@
       },
       extractNow() {
         scheduleExtract(true);
+      },
+      fetchCardStats(reqId, targetUrl) {
+        fetchCardStatsInSession(reqId, targetUrl);
       },
     };
 

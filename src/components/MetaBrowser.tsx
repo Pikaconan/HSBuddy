@@ -42,6 +42,7 @@ import {
 
 interface Props {
   settings: AppSettings | null;
+  inGame?: boolean;
   onSettingsChanged: (s: AppSettings) => void;
   onDecksChanged: () => void;
   onActiveDeckChanged: () => void;
@@ -60,6 +61,16 @@ function isHsguruDecksUrl(url?: string | null): boolean {
   try {
     const parsed = new URL(url);
     return parsed.pathname.toLowerCase().startsWith("/decks");
+  } catch {
+    return false;
+  }
+}
+
+function isHsguruMetaUrl(url?: string | null): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return /^\/(meta|archetypes?)(\/|$)/i.test(parsed.pathname);
   } catch {
     return false;
   }
@@ -85,6 +96,7 @@ function buildHsguruUrl(
 
 export const MetaBrowser: React.FC<Props> = ({
   settings,
+  inGame = false,
   onSettingsChanged,
   onDecksChanged,
   onActiveDeckChanged,
@@ -119,6 +131,13 @@ export const MetaBrowser: React.FC<Props> = ({
   const [toast, setToast] = useState<MetaActionToast | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const webEntryUrlRef = useRef<string | null>(null);
+  const webNavigatedRef = useRef(false);
+  const viewModeRef = useRef<"native" | "web">("native");
+
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+  }, [viewMode]);
 
   const enhancedStyle = settings?.metaEnhancedStyle ?? true;
   const translateZh = settings?.metaTranslateZh ?? true;
@@ -245,6 +264,17 @@ export const MetaBrowser: React.FC<Props> = ({
         setCfChallenge(false);
         setLoadingTiers(false);
       }),
+      events.onMetaUrlChanged((nextUrl) => {
+        setStatus((prev) => (prev ? { ...prev, currentUrl: nextUrl } : prev));
+        if (
+          viewModeRef.current === "web" &&
+          webEntryUrlRef.current &&
+          nextUrl &&
+          nextUrl !== webEntryUrlRef.current
+        ) {
+          webNavigatedRef.current = true;
+        }
+      }),
       events.onMetaCfState((active) => {
         setCfChallenge(active);
         if (active) {
@@ -315,6 +345,8 @@ export const MetaBrowser: React.FC<Props> = ({
             nextPeriod,
             archetypeOverride?.rawName ?? null
           );
+    webEntryUrlRef.current = url;
+    webNavigatedRef.current = false;
     try {
       const st = await api.metaBrowserNavigate(url);
       setStatus(st);
@@ -326,6 +358,60 @@ export const MetaBrowser: React.FC<Props> = ({
       setErrorMsg(String(e));
       setLoadingDecks(false);
       setLoadingTiers(false);
+    }
+  };
+
+  const handleEnterWebMode = async () => {
+    webNavigatedRef.current = false;
+    try {
+      const st = await api.metaBrowserStatus();
+      setStatus(st);
+      webEntryUrlRef.current = st.currentUrl || status?.currentUrl || null;
+    } catch {
+      webEntryUrlRef.current = status?.currentUrl || null;
+    }
+    setViewMode("web");
+  };
+
+  const handleReturnToNative = async () => {
+    const wasInWeb = viewMode === "web";
+    setViewMode("native");
+
+    if (wasInWeb && !cfChallenge && !released) {
+      let liveUrl = status?.currentUrl || "";
+      try {
+        const st = await api.metaBrowserStatus();
+        setStatus(st);
+        if (st.currentUrl) liveUrl = st.currentUrl;
+      } catch {
+        // Fallback to cached status URL
+      }
+
+      const matchesCurrentTab =
+        subTab === "meta" ? isHsguruMetaUrl(liveUrl) : isHsguruDecksUrl(liveUrl);
+      const urlChangedInWeb =
+        webNavigatedRef.current ||
+        (Boolean(webEntryUrlRef.current) && Boolean(liveUrl) && liveUrl !== webEntryUrlRef.current);
+
+      webNavigatedRef.current = false;
+      if (!matchesCurrentTab || urlChangedInWeb) {
+        await navigateWithFilters(
+          subTab,
+          formatParam,
+          rankParam,
+          periodParam,
+          subTab === "decks" ? activeArchetypeFilter : null
+        );
+        return;
+      }
+    }
+
+    if (
+      !cfChallenge &&
+      ((subTab === "decks" && decks.length === 0) ||
+        (subTab === "meta" && archetypes.length === 0))
+    ) {
+      api.metaBrowserEvalAction("extract").catch(() => {});
     }
   };
 
@@ -634,16 +720,7 @@ export const MetaBrowser: React.FC<Props> = ({
           <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
             <button
               type="button"
-              onClick={() => {
-                setViewMode("native");
-                if (
-                  !cfChallenge &&
-                  ((subTab === "decks" && decks.length === 0) ||
-                    (subTab === "meta" && archetypes.length === 0))
-                ) {
-                  api.metaBrowserEvalAction("extract").catch(() => {});
-                }
-              }}
+              onClick={handleReturnToNative}
               className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-all ${
                 !showWebView
                   ? "bg-[var(--bg-elevated)] text-[var(--accent-text)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
@@ -655,7 +732,7 @@ export const MetaBrowser: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              onClick={() => setViewMode("web")}
+              onClick={handleEnterWebMode}
               className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-all ${
                 showWebView
                   ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
@@ -972,7 +1049,7 @@ export const MetaBrowser: React.FC<Props> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="搜中文或英文原型名（如：虫族死骑、星灵法、宇宙）..."
+                placeholder="搜中文或英文原型名..."
                 className="apple-input w-full rounded-xl bg-[var(--bg-elevated)] pl-9 pr-8 py-2 text-xs"
               />
               {searchQuery && (
@@ -1239,7 +1316,7 @@ export const MetaBrowser: React.FC<Props> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="搜中文卡组名或包含单卡（如：雷诺、奇利亚斯、火球术）..."
+                  placeholder="搜中文卡组名或包含单卡..."
                   className="apple-input w-full rounded-xl bg-[var(--bg-elevated)] pl-9 pr-8 py-2 text-xs"
                 />
                 {searchQuery && (
@@ -1522,9 +1599,14 @@ export const MetaBrowser: React.FC<Props> = ({
 
                           <button
                             type="button"
+                            disabled={inGame}
                             onClick={() => handleImportDeck(deck, true)}
-                            className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition"
-                            title="静默导入并立即设为当前记牌器追踪卡组"
+                            className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                            title={
+                              inGame
+                                ? "对局进行中不可切换追踪卡组（可使用左侧「导入卡组库」）"
+                                : "静默导入并立即设为当前记牌器追踪卡组"
+                            }
                           >
                             <Target className="h-3.5 w-3.5" />
                             导入并追踪

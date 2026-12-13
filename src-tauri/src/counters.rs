@@ -1294,6 +1294,8 @@ mod tests {
             }],
             created_at: 0,
             updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
         };
 
         // 4. With Y'Shaarj in live deck & empty deck (fatigue = 2 -> next draw -3)

@@ -174,6 +174,25 @@ fn extract_entity_id(raw: &str) -> Option<i32> {
 }
 
 /// Parse a single line from Hearthstone `Power.log`.
+/// Parse Hearthstone log line wall-clock prefix (`D HH:MM:SS.fffffff ...`) into seconds since midnight.
+pub fn parse_log_timestamp_secs(line: &str) -> Option<f64> {
+    let trimmed = line.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 10 || bytes[1] != b' ' {
+        return None;
+    }
+    let rest = &trimmed[2..];
+    let ts_token = rest.split_whitespace().next()?;
+    let mut parts = ts_token.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(0.0..24.0).contains(&h) || !(0.0..60.0).contains(&m) || !(0.0..60.0).contains(&s) {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
 pub fn parse_power_line(line: &str) -> Option<PowerEvent> {
     // Handle PlayerName, GameType & FormatType from GameState.DebugPrintGame()
     if line.contains("GameState.DebugPrintGame()") {

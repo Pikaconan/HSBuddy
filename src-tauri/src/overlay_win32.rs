@@ -15,17 +15,20 @@ mod imp {
     use std::sync::mpsc::Sender;
     use std::sync::OnceLock;
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+        RECT, WPARAM,
+    };
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, CallNextHookEx, DispatchMessageW, FindWindowW, GetClientRect,
         GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsIconic,
         SetForegroundWindow, SetWindowsHookExW, ShowWindow, TranslateMessage, HHOOK, MSG,
-        MSLLHOOKSTRUCT, SW_RESTORE, WH_MOUSE_LL, WM_MOUSEWHEEL,
+        MSLLHOOKSTRUCT, SW_RESTORE, SW_SHOW, WH_MOUSE_LL, WM_MOUSEWHEEL,
     };
 
     static WHEEL_TX: OnceLock<std::sync::Mutex<Option<Sender<(i32, i32, i32)>>>> = OnceLock::new();
@@ -186,6 +189,62 @@ mod imp {
             None
         }
     }
+
+    pub struct SingleInstanceGuard(HANDLE);
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn focus_existing_hsbuddy_window() {
+        let titles = ["HSBuddy — 炉石传说记牌器", "HSBuddy"];
+        for title in titles {
+            let title_w = to_wide(title);
+            if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) } {
+                if !hwnd.0.is_null() {
+                    unsafe {
+                        if IsIconic(hwnd).as_bool() {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        } else {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                        }
+                        let _ = BringWindowToTop(hwnd);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn acquire_single_instance_named(mutex_name: &str) -> Option<SingleInstanceGuard> {
+        let name_w = to_wide(mutex_name);
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(name_w.as_ptr())) }.ok()?;
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if already_exists {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+
+    /// Acquire the global HSBuddy single-instance lock.
+    /// If another instance is already running, brings its main window to the foreground and returns `None`.
+    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        let guard = acquire_single_instance_named("Local\\HSBuddy_SingleInstance_Mutex_v1");
+        if guard.is_none() {
+            focus_existing_hsbuddy_window();
+        }
+        guard
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -193,6 +252,18 @@ mod imp {
     use super::WindowRect;
     use std::path::PathBuf;
     use std::sync::mpsc::Sender;
+
+    pub struct SingleInstanceGuard;
+
+    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
+
+    pub fn acquire_single_instance_named(_mutex_name: &str) -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
+
+    pub fn focus_existing_hsbuddy_window() {}
 
     pub fn start_mouse_wheel_observer(_tx: Sender<(i32, i32, i32)>) {}
 
@@ -222,6 +293,34 @@ mod imp {
 }
 
 pub use imp::{
-    find_hearthstone_hwnd_and_pid, find_hearthstone_install_dir, find_hearthstone_window,
+    acquire_single_instance, acquire_single_instance_named, find_hearthstone_hwnd_and_pid,
+    find_hearthstone_install_dir, find_hearthstone_window, focus_existing_hsbuddy_window,
     focus_hearthstone_window, get_cursor_pos, is_window_foreground, start_mouse_wheel_observer,
+    SingleInstanceGuard,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_single_instance_mutex_blocks_second_and_releases_on_drop() {
+        let name = format!("Local\\HSBuddy_Test_Mutex_{}", uuid::Uuid::new_v4());
+        let first = acquire_single_instance_named(&name);
+        assert!(first.is_some(), "First acquisition must succeed");
+
+        let second = acquire_single_instance_named(&name);
+        assert!(
+            second.is_none(),
+            "Second acquisition while first is alive must be blocked"
+        );
+
+        drop(first);
+
+        let third = acquire_single_instance_named(&name);
+        assert!(
+            third.is_some(),
+            "Acquisition after releasing first guard must succeed"
+        );
+    }
+}

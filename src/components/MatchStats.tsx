@@ -1,8 +1,11 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Award,
   BarChart3,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Copy,
   Film,
@@ -24,9 +27,11 @@ import {
   formatMetaOf,
   type DailyReportItem,
   type DailyReportOverview,
+  type MatchPageResult,
   type MatchRecord,
   type MatchStatsOverview,
   type RecorderStatus,
+  type RecordingListItem,
   type RecordingStorageSummary,
 } from "../types/tracker";
 import { ReplayVideoModal, formatBytes, formatTime } from "./ReplayVideoModal";
@@ -34,6 +39,8 @@ import { ReplayVideoModal, formatBytes, formatTime } from "./ReplayVideoModal";
 type FormatFilter = "ALL" | "STANDARD" | "WILD" | "CASUAL" | "OTHER";
 type DateRangeFilter = "ALL" | "TODAY" | "7D";
 type ResultFilter = "ALL" | "WIN" | "LOSS";
+type StatsSubTab = "overview" | "matches" | "recordings";
+type RecordingFilter = "ALL" | "PINNED" | "UNLINKED";
 
 interface Props {
   stats: MatchStatsOverview | null;
@@ -81,9 +88,72 @@ export const MatchStats: React.FC<Props> = ({
   const [dateRangeFilter, setDateRangeFilter] = useState<DateRangeFilter>("ALL");
   const [deckFilter, setDeckFilter] = useState<string>("ALL");
   const [resultFilter, setResultFilter] = useState<ResultFilter>("ALL");
+  const [page, setPage] = useState<number>(1);
+  const [matchPage, setMatchPage] = useState<MatchPageResult | null>(null);
+  const [loadingPage, setLoadingPage] = useState(false);
+
+  const [subTab, setSubTab] = useState<StatsSubTab>("overview");
+  const [recordingFilter, setRecordingFilter] = useState<RecordingFilter>("ALL");
+  const [allRecordings, setAllRecordings] = useState<RecordingListItem[]>([]);
+  const [loadingRecordings, setLoadingRecordings] = useState(false);
+  const [pendingDeleteMatch, setPendingDeleteMatch] = useState<MatchRecord | null>(null);
+  const [confirmPinnedDelete, setConfirmPinnedDelete] = useState(false);
+  const [deletingBusy, setDeletingBusy] = useState(false);
 
   const [activeReplayMatch, setActiveReplayMatch] = useState<MatchRecord | null>(null);
   const [rowMessage, setRowMessage] = useState<string | null>(null);
+
+  const fetchMatchPage = useCallback(async () => {
+    setLoadingPage(true);
+    try {
+      const now = new Date();
+      const todayStartSec = Math.floor(
+        new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000
+      );
+      const sinceTs =
+        dateRangeFilter === "TODAY"
+          ? todayStartSec
+          : dateRangeFilter === "7D"
+            ? todayStartSec - 6 * 86400
+            : null;
+      const res = await api.queryMatches({
+        gameFormat: formatFilter === "ALL" ? null : formatFilter,
+        deckId: deckFilter === "ALL" ? null : deckFilter,
+        result: resultFilter === "ALL" ? null : resultFilter,
+        sinceTs,
+        page,
+        pageSize: 25,
+      });
+      setMatchPage(res);
+      if (res.page !== page) {
+        setPage(res.page);
+      }
+    } catch (e) {
+      console.error("Failed to query matches:", e);
+    } finally {
+      setLoadingPage(false);
+    }
+  }, [formatFilter, dateRangeFilter, deckFilter, resultFilter, page]);
+
+  const fetchAllRecordings = useCallback(async () => {
+    setLoadingRecordings(true);
+    try {
+      const list = await api.listRecordingsWithMatch();
+      setAllRecordings(list);
+    } catch (e) {
+      console.error("Failed to list recordings:", e);
+    } finally {
+      setLoadingRecordings(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchMatchPage();
+  }, [fetchMatchPage, allStats, matches]);
+
+  useEffect(() => {
+    void fetchAllRecordings();
+  }, [fetchAllRecordings, allStats, matches, storageSummary]);
 
   useEffect(() => {
     let active = true;
@@ -144,46 +214,25 @@ export const MatchStats: React.FC<Props> = ({
     return { map, total, otherGames };
   }, [allStats]);
 
-  const formatFilteredMatches = useMemo(() => {
-    if (formatFilter === "ALL") return matches;
-    if (formatFilter === "OTHER") {
-      return matches.filter((m) => {
-        const f = (m.gameFormat || "STANDARD").toUpperCase();
-        return f !== "STANDARD" && f !== "WILD" && f !== "CASUAL";
-      });
+  const pagedMatches = matchPage?.items ?? [];
+  const totalFilteredCount = matchPage?.totalCount ?? 0;
+  const totalPages = matchPage?.totalPages ?? 1;
+  const deckOptions = matchPage?.deckOptions ?? [];
+
+  const filteredRecordings = useMemo(() => {
+    if (recordingFilter === "PINNED") {
+      return allRecordings.filter((r) => r.recording.pinned);
     }
-    return matches.filter(
-      (m) => (m.gameFormat || "STANDARD").toUpperCase() === formatFilter
-    );
-  }, [matches, formatFilter]);
-
-  const availableDeckNames = useMemo(() => {
-    const set = new Set<string>();
-    for (const m of formatFilteredMatches) {
-      const name = m.deckName || (CLASS_META[m.playerClass]?.zh ?? m.playerClass);
-      if (name) set.add(name);
+    if (recordingFilter === "UNLINKED") {
+      return allRecordings.filter((r) => !r.recording.matchId || !r.matchResult);
     }
-    return Array.from(set).sort();
-  }, [formatFilteredMatches]);
+    return allRecordings;
+  }, [allRecordings, recordingFilter]);
 
-  const filteredMatches = useMemo(() => {
-    const now = new Date();
-    const todayStartSec = Math.floor(
-      new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000
-    );
-    const sevenDaysAgoSec = todayStartSec - 6 * 86400;
-
-    return formatFilteredMatches.filter((m) => {
-      if (dateRangeFilter === "TODAY" && m.playedAt < todayStartSec) return false;
-      if (dateRangeFilter === "7D" && m.playedAt < sevenDaysAgoSec) return false;
-      if (resultFilter !== "ALL" && m.result !== resultFilter) return false;
-      if (deckFilter !== "ALL") {
-        const name = m.deckName || (CLASS_META[m.playerClass]?.zh ?? m.playerClass);
-        if (name !== deckFilter) return false;
-      }
-      return true;
-    });
-  }, [formatFilteredMatches, dateRangeFilter, deckFilter, resultFilter]);
+  const unlinkedRecCount = useMemo(
+    () => allRecordings.filter((r) => !r.recording.matchId || !r.matchResult).length,
+    [allRecordings]
+  );
 
   const filterTabs: { id: FormatFilter; label: string; count: number }[] = useMemo(() => {
     const base: { id: FormatFilter; label: string; count: number }[] = [
@@ -231,15 +280,73 @@ export const MatchStats: React.FC<Props> = ({
     }
   };
 
-  const handleDelete = async (id: string) => {
-    await api.deleteMatch(id);
-    onRefresh();
+  const handleRequestDeleteMatch = async (m: MatchRecord) => {
+    if (m.recording) {
+      setConfirmPinnedDelete(false);
+      setPendingDeleteMatch(m);
+      return;
+    }
+    try {
+      await api.deleteMatch(m.id, false);
+      onRefresh();
+    } catch (e) {
+      setRowMessage(`删除战绩失败：${String(e)}`);
+    }
+  };
+
+  const handleConfirmDeleteMatch = async (deleteRec: boolean) => {
+    if (!pendingDeleteMatch) return;
+    setDeletingBusy(true);
+    try {
+      await api.deleteMatch(pendingDeleteMatch.id, deleteRec);
+      setPendingDeleteMatch(null);
+      setConfirmPinnedDelete(false);
+      onRefresh();
+      await Promise.all([fetchMatchPage(), fetchAllRecordings()]);
+    } catch (e) {
+      setRowMessage(`删除失败：${String(e)}`);
+    } finally {
+      setDeletingBusy(false);
+    }
+  };
+
+  const handleDeleteStandaloneRecording = async (item: RecordingListItem) => {
+    if (item.recording.pinned) {
+      setRowMessage("该录像已收藏锁定，请先取消收藏后再删除");
+      return;
+    }
+    try {
+      await api.deleteRecording(item.recording.id);
+      onRefresh();
+      await Promise.all([fetchMatchPage(), fetchAllRecordings()]);
+    } catch (e) {
+      setRowMessage(`删除录像失败：${String(e)}`);
+    }
+  };
+
+  const handlePlayRecordingItem = (item: RecordingListItem) => {
+    const syntheticMatch: MatchRecord = {
+      id: item.recording.matchId ?? `unlinked-${item.recording.id}`,
+      deckName: item.deckName ?? "未绑定对局",
+      playerClass: item.playerClass ?? "NEUTRAL",
+      opponentClass: item.opponentClass ?? "NEUTRAL",
+      opponentName: item.opponentName ?? null,
+      gameFormat: item.gameFormat ?? "STANDARD",
+      result: (item.matchResult as "WIN" | "LOSS" | "TIE") || "TIE",
+      wentFirst: true,
+      turns: 0,
+      durationSec: Math.round(item.recording.durationSec),
+      playedAt: item.playedAt ?? item.recording.createdAt,
+      recording: item.recording,
+    };
+    setActiveReplayMatch(syntheticMatch);
   };
 
   const handleTogglePin = async (recordingId: string, currentPinned: boolean) => {
     try {
       await api.toggleRecordingPin(recordingId, !currentPinned);
       onRefresh();
+      await Promise.all([fetchMatchPage(), fetchAllRecordings()]);
     } catch (e) {
       setRowMessage(`切换收藏状态失败：${String(e)}`);
     }
@@ -251,6 +358,7 @@ export const MatchStats: React.FC<Props> = ({
       const updated = await api.compressRecording(recordingId);
       setRowMessage(`压缩完成，当前体积 ${formatBytes(updated.fileSizeBytes)}`);
       onRefresh();
+      await Promise.all([fetchMatchPage(), fetchAllRecordings()]);
     } catch (e) {
       setRowMessage(`压缩失败：${String(e)}`);
     }
@@ -261,50 +369,166 @@ export const MatchStats: React.FC<Props> = ({
   const dailySeries = dailyReport?.daily ?? [];
   const maxDailyGames = Math.max(1, ...dailySeries.map((d) => d.totalGames));
 
+  const hasActiveMatchFilters =
+    dateRangeFilter !== "ALL" ||
+    resultFilter !== "ALL" ||
+    deckFilter !== "ALL" ||
+    formatFilter !== "ALL";
+
+  const handleResetMatchFilters = () => {
+    setFormatFilter("ALL");
+    setDateRangeFilter("ALL");
+    setResultFilter("ALL");
+    setDeckFilter("ALL");
+    setPage(1);
+  };
+
   return (
-    <div className="space-y-5">
-      {/* Mode Filter Bar */}
+    <div className="space-y-4">
+      {/* Top Sub-Tab Bar: Overview / Match Records / Recordings */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)] p-1">
-          {filterTabs.map((t) => {
-            const active = formatFilter === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => {
-                  setFormatFilter(t.id);
-                  setDeckFilter("ALL");
-                }}
-                className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-all ${
-                  active
-                    ? "apple-btn-primary font-semibold shadow-xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <span>{t.label}</span>
-                <span
-                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono ${
-                    active
-                      ? "bg-white/20 text-white"
-                      : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {t.count}
-                </span>
-              </button>
-            );
-          })}
+          <button
+            type="button"
+            onClick={() => setSubTab("overview")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all ${
+              subTab === "overview"
+                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <BarChart3 className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>战绩总览</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("matches")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all ${
+              subTab === "matches"
+                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Swords className="h-3.5 w-3.5 text-rose-500" />
+            <span>对局记录</span>
+            <span
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-secondary)] ${
+                subTab === "matches" ? "bg-[var(--bg-subtle)]" : "bg-[var(--bg-elevated)]"
+              }`}
+            >
+              {totalFilteredCount}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("recordings")}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all ${
+              subTab === "recordings"
+                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Film className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span>录像管理</span>
+            <span
+              className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-secondary)] ${
+                subTab === "recordings" ? "bg-[var(--bg-subtle)]" : "bg-[var(--bg-elevated)]"
+              }`}
+            >
+              {allRecordings.length}
+            </span>
+            {unlinkedRecCount > 0 && (
+              <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+                {unlinkedRecCount} 未绑定
+              </span>
+            )}
+          </button>
         </div>
 
-        {formatFilter !== "ALL" && (
-          <span className="text-xs text-[var(--text-secondary)]">
-            当前筛选：
-            <strong className="text-[var(--accent-text)]">{activeFormatLabel}</strong>
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          {recorderStatus?.recording && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/12 px-2.5 py-1 font-medium text-rose-700 dark:text-rose-200">
+              <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+              正在录制 {formatTime(recorderStatus.elapsedSec)} · {recorderStatus.width}×
+              {recorderStatus.height} {recorderStatus.fps}fps
+              {recorderStatus.codec
+                ? ` · ${recorderStatus.codec === "hevc" ? "HEVC" : "H.264"}`
+                : ""}
+              {recorderStatus.zeroCopy ? " · GPU零拷贝" : ""}
+              {recorderStatus.hasAudio ? " · 含音效" : ""}
+            </span>
+          )}
+          {subTab !== "overview" && storageSummary && (
+            <span className="apple-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[var(--text-secondary)]">
+              <Film className="h-3 w-3 text-[var(--accent)]" />
+              录像 {storageSummary.totalCount} 局（自动保留最近 {maxRecordingCount} 局
+              {storageSummary.pinnedCount > 0 ? `，含 ${storageSummary.pinnedCount} 收藏` : ""}）·{" "}
+              <strong className="text-[var(--text-primary)]">
+                {formatBytes(storageSummary.totalBytes)}
+              </strong>
+            </span>
+          )}
+          {subTab !== "overview" && (
+            <button
+              type="button"
+              onClick={() => api.openRecordingsRoot()}
+              className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1"
+              title="打开录像存放目录"
+            >
+              <FolderOpen className="h-3 w-3" /> 录像目录
+            </button>
+          )}
+        </div>
       </div>
 
+      {/* Mode Filter Bar (shared by Overview & Match Records) */}
+      {(subTab === "overview" || subTab === "matches") && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)] p-1">
+            {filterTabs.map((t) => {
+              const active = formatFilter === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setFormatFilter(t.id);
+                    setDeckFilter("ALL");
+                    setPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-all ${
+                    active
+                      ? "apple-btn-primary font-semibold shadow-xs"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <span>{t.label}</span>
+                  <span
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono ${
+                      active
+                        ? "bg-white/20 text-white"
+                        : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {t.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {formatFilter !== "ALL" && (
+            <span className="text-xs text-[var(--text-secondary)]">
+              当前筛选：
+              <strong className="text-[var(--accent-text)]">{activeFormatLabel}</strong>
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Sub-Tab 1: Overview */}
+      {subTab === "overview" && (
+        <div className="space-y-5">
       {/* Phase 5.2: Today & Current Session Summary Banner */}
       {sess && (
         <div className="apple-card rounded-2xl border-[var(--accent-border)] bg-[var(--bg-elevated)] px-4 py-3.5">
@@ -740,7 +964,11 @@ export const MatchStats: React.FC<Props> = ({
                 <button
                   key={fmtKey}
                   type="button"
-                  onClick={() => setFormatFilter(fmtKey)}
+                  onClick={() => {
+                    setFormatFilter(fmtKey);
+                    setDeckFilter("ALL");
+                    setPage(1);
+                  }}
                   className="apple-subtle rounded-xl p-3 text-left transition hover:border-[var(--border-strong)]"
                 >
                   <div className="flex items-center justify-between">
@@ -870,287 +1098,635 @@ export const MatchStats: React.FC<Props> = ({
           )}
         </div>
       </div>
-
-      {/* Recent Match History */}
-      <div className="apple-card rounded-2xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-            <Swords className="h-4 w-4 text-rose-500" />
-            近期对局记录 ({filteredMatches.length})
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 text-[11px]">
-            {recorderStatus?.recording && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/12 px-2.5 py-1 font-medium text-rose-700 dark:text-rose-200">
-                <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
-                正在录制 {formatTime(recorderStatus.elapsedSec)} · {recorderStatus.width}×
-                {recorderStatus.height} {recorderStatus.fps}fps
-                {recorderStatus.hasAudio ? " · 含音效" : ""}
-              </span>
-            )}
-            {storageSummary && (
-              <span className="apple-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[var(--text-secondary)]">
-                <Film className="h-3 w-3 text-[var(--accent)]" />
-                录像 {storageSummary.totalCount} 局（自动保留最近 {maxRecordingCount} 局
-                {storageSummary.pinnedCount > 0 ? `，含 ${storageSummary.pinnedCount} 收藏` : ""}）·{" "}
-                <strong className="text-[var(--text-primary)]">
-                  {formatBytes(storageSummary.totalBytes)}
-                </strong>
-              </span>
-            )}
-            <button
-              onClick={() => api.openRecordingsRoot()}
-              className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1"
-              title="打开录像存放目录"
-            >
-              <FolderOpen className="h-3 w-3" /> 录像目录
-            </button>
-          </div>
         </div>
+      )}
 
-        {/* Phase 5.2: Lightweight Table Filters (Date Range / Deck / Result) */}
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
-            {(
-              [
-                { id: "ALL", label: "全部时间" },
-                { id: "TODAY", label: "今日" },
-                { id: "7D", label: "近7天" },
-              ] as const
-            ).map((opt) => (
+      {/* Sub-Tab 2: Full-History Match Records (C3) */}
+      {subTab === "matches" && (
+        <div className="apple-card rounded-2xl p-4 space-y-3">
+          {rowMessage && (
+            <div className="flex items-center justify-between rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--accent-text)]">
+              <span>{rowMessage}</span>
               <button
-                key={opt.id}
                 type="button"
-                onClick={() => setDateRangeFilter(opt.id)}
-                className={`rounded-lg px-2 py-1 transition-all ${
-                  dateRangeFilter === opt.id
-                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
+                onClick={() => setRowMessage(null)}
+                className="text-[11px] hover:underline"
               >
-                {opt.label}
+                关闭
               </button>
-            ))}
+            </div>
+          )}
+
+          {/* Backend Full-History Table Filters (Date Range / Deck ID / Result) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
+                {(
+                  [
+                    { id: "ALL", label: "全部时间" },
+                    { id: "TODAY", label: "今日" },
+                    { id: "7D", label: "近7天" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setDateRangeFilter(opt.id);
+                      setPage(1);
+                    }}
+                    className={`rounded-lg px-2 py-1 transition-all ${
+                      dateRangeFilter === opt.id
+                        ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
+                {(
+                  [
+                    { id: "ALL", label: "全部结果" },
+                    { id: "WIN", label: "胜" },
+                    { id: "LOSS", label: "负" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setResultFilter(opt.id);
+                      setPage(1);
+                    }}
+                    className={`rounded-lg px-2 py-1 transition-all ${
+                      resultFilter === opt.id
+                        ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {deckOptions.length > 0 && (
+                <select
+                  value={deckFilter}
+                  onChange={(e) => {
+                    setDeckFilter(e.target.value);
+                    setPage(1);
+                  }}
+                  className="apple-input rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px]"
+                >
+                  <option value="ALL">全部卡组</option>
+                  {deckOptions.map((opt) => {
+                    const clsZh = CLASS_META[opt.playerClass]?.zh ?? opt.playerClass;
+                    const display =
+                      opt.label === opt.playerClass ? `${clsZh} (未绑定)` : opt.label;
+                    return (
+                      <option key={opt.key} value={opt.key}>
+                        {display} ({opt.count})
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
+
+              {hasActiveMatchFilters && (
+                <button
+                  type="button"
+                  onClick={handleResetMatchFilters}
+                  className="rounded-lg px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition"
+                >
+                  重置筛选
+                </button>
+              )}
+            </div>
+
+            {loadingPage && (
+              <span className="inline-flex items-center gap-1 text-[var(--text-tertiary)]">
+                <RefreshCw className="h-3 w-3 animate-spin" /> 查询中...
+              </span>
+            )}
           </div>
 
-          <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
-            {(
-              [
-                { id: "ALL", label: "全部结果" },
-                { id: "WIN", label: "胜" },
-                { id: "LOSS", label: "负" },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setResultFilter(opt.id)}
-                className={`rounded-lg px-2 py-1 transition-all ${
-                  resultFilter === opt.id
-                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          {pagedMatches.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-3 py-14 text-center">
+              <div className="rounded-2xl bg-[var(--bg-subtle)] p-3 text-[var(--text-tertiary)]">
+                <Swords className="h-5 w-5" />
+              </div>
+              <p className="text-xs text-[var(--text-tertiary)]">
+                当前筛选条件下暂无对局记录
+              </p>
+              {hasActiveMatchFilters && (
+                <button
+                  type="button"
+                  onClick={handleResetMatchFilters}
+                  className="apple-btn-secondary rounded-xl px-3 py-1.5 text-xs font-medium"
+                >
+                  查看全部对局
+                </button>
+              )}
+            </div>
+          ) : (
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-[var(--border)] text-[11px] text-[var(--text-secondary)]">
+                      <tr>
+                        <th className="py-2 pr-3">结果</th>
+                        <th className="py-2 pr-3">模式</th>
+                        <th className="py-2 pr-3">我方卡组 / 职业</th>
+                        <th className="py-2 pr-3">对手职业 / ID</th>
+                        <th className="py-2 pr-3">先后手</th>
+                        <th className="py-2 pr-3">回合</th>
+                        <th className="py-2 pr-3">耗时</th>
+                        <th className="py-2 pr-3">时间</th>
+                        <th className="py-2 pr-3">录像回放</th>
+                        <th className="py-2 text-right">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border)]">
+                      {pagedMatches.map((m) => {
+                        const pCls = CLASS_META[m.playerClass] ?? CLASS_META.NEUTRAL;
+                        const oCls = CLASS_META[m.opponentClass] ?? CLASS_META.NEUTRAL;
+                        const fMeta = formatMetaOf(m.gameFormat);
+                        const rec = m.recording;
+                        const isRowCompressing = rec && recorderStatus?.compressingId === rec.id;
+                        return (
+                          <tr key={m.id} className="hover:bg-[var(--bg-hover)] transition-colors">
+                            <td className="py-2.5 pr-3">
+                              <span
+                                className={`inline-block rounded-md px-2 py-0.5 text-[11px] font-bold ${
+                                  m.result === "WIN"
+                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                    : m.result === "LOSS"
+                                      ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                      : "bg-zinc-500/15 text-zinc-600 dark:text-zinc-300"
+                                }`}
+                              >
+                                {m.result === "WIN" ? "胜" : m.result === "LOSS" ? "负" : "平"}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-3">
+                              <span
+                                className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${fMeta.badge}`}
+                              >
+                                {fMeta.zh}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-3">
+                              <span className="font-medium text-[var(--text-primary)]">
+                                {m.deckName || pCls.zh}
+                              </span>
+                              <span
+                                className="ml-1.5 text-[11px] font-medium"
+                                style={{ color: pCls.color }}
+                              >
+                                {pCls.zh}
+                              </span>
+                            </td>
+                            <td className="py-2.5 pr-3">
+                              <span style={{ color: oCls.color }} className="font-medium">
+                                {oCls.zh}
+                              </span>
+                              {m.opponentName && (
+                                <span className="ml-1.5 text-[var(--text-secondary)]">
+                                  {m.opponentName}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 pr-3 text-[var(--text-secondary)]">
+                              {m.wentFirst ? "先手" : "后手"}
+                            </td>
+                            <td className="py-2.5 pr-3 text-[var(--text-secondary)]">
+                              {m.turns} 回合
+                            </td>
+                            <td className="py-2.5 pr-3 font-mono text-[var(--text-secondary)]">
+                              {formatDurationMMSS(m.durationSec)}
+                            </td>
+                            <td className="py-2.5 pr-3 text-[var(--text-tertiary)]">
+                              {new Date(m.playedAt * 1000).toLocaleString("zh-CN", {
+                                month: "2-digit",
+                                day: "2-digit",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
+                            </td>
+                            <td className="py-2.5 pr-3">
+                              {rec ? (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    onClick={() => setActiveReplayMatch(m)}
+                                    className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] px-2 py-1 text-[11px] font-semibold text-[var(--accent-text)] hover:brightness-105 transition"
+                                  >
+                                    <Play className="h-3 w-3 fill-current" /> 回放
+                                  </button>
+                                  <span className="text-[11px] text-[var(--text-secondary)]">
+                                    {formatBytes(rec.fileSizeBytes)}
+                                  </span>
+                                  {rec.compressed && (
+                                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                      已压
+                                    </span>
+                                  )}
+                                  <button
+                                    onClick={() => handleTogglePin(rec.id, rec.pinned)}
+                                    className={`rounded p-1 transition ${
+                                      rec.pinned
+                                        ? "text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                                        : "text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                    }`}
+                                    title={rec.pinned ? "已收藏（豁免自动清理）" : "收藏锁定该录像"}
+                                  >
+                                    {rec.pinned ? (
+                                      <Pin className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <PinOff className="h-3.5 w-3.5" />
+                                    )}
+                                  </button>
+                                  <button
+                                    disabled={Boolean(recorderStatus?.compressingId)}
+                                    onClick={() => handleCompressRow(rec.id)}
+                                    className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] disabled:opacity-40 transition"
+                                    title="使用本机 FFmpeg 手动压缩体积"
+                                  >
+                                    {isRowCompressing ? (
+                                      <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                                    ) : (
+                                      <Minimize2 className="h-3.5 w-3.5" />
+                                    )}
+                                  </button>
+                                  <button
+                                    onClick={() => api.openRecordingFolder(rec.id)}
+                                    className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition"
+                                    title="打开 MP4 所在位置"
+                                  >
+                                    <FolderOpen className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-[var(--text-tertiary)]">-</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 text-right">
+                              <button
+                                onClick={() => handleRequestDeleteMatch(m)}
+                                className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-rose-500/12 hover:text-rose-500 transition"
+                                title="删除战绩记录"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
 
-          {availableDeckNames.length > 0 && (
-            <select
-              value={deckFilter}
-              onChange={(e) => setDeckFilter(e.target.value)}
-              className="apple-input rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px]"
-            >
-              <option value="ALL">全部卡组</option>
-              {availableDeckNames.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
+                {/* Pagination Bar */}
+                {totalPages > 1 && (
+                  <div className="flex items-center justify-between border-t border-[var(--border)] pt-3 text-xs text-[var(--text-secondary)]">
+                    <span>
+                      共 <strong className="text-[var(--text-primary)]">{totalFilteredCount}</strong>{" "}
+                      条记录 · 第{" "}
+                      <strong className="text-[var(--text-primary)]">{page}</strong> / {totalPages}{" "}
+                      页
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={page <= 1 || loadingPage}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                        className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 disabled:opacity-40"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" /> 上一页
+                      </button>
+                      <button
+                        type="button"
+                        disabled={page >= totalPages || loadingPage}
+                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                        className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 disabled:opacity-40"
+                      >
+                        下一页 <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
           )}
         </div>
+      )}
 
-        {rowMessage && (
-          <div className="flex items-center justify-between rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--accent-text)]">
-            <span>{rowMessage}</span>
-            <button
-              onClick={() => setRowMessage(null)}
-              className="text-[11px] hover:underline"
-            >
-              关闭
-            </button>
+      {/* Sub-Tab 3: Standalone Recording Manager (B4) */}
+      {subTab === "recordings" && (
+        <div className="apple-card rounded-2xl p-4 space-y-3">
+          {rowMessage && (
+            <div className="flex items-center justify-between rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-2 text-xs text-[var(--accent-text)]">
+              <span>{rowMessage}</span>
+              <button
+                type="button"
+                onClick={() => setRowMessage(null)}
+                className="text-[11px] hover:underline"
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="inline-flex rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
+              {(
+                [
+                  { id: "ALL", label: `全部录像 (${allRecordings.length})` },
+                  {
+                    id: "PINNED",
+                    label: `已收藏 (${allRecordings.filter((r) => r.recording.pinned).length})`,
+                  },
+                  { id: "UNLINKED", label: `未绑定对局 (${unlinkedRecCount})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setRecordingFilter(opt.id)}
+                  className={`rounded-lg px-2.5 py-1 transition-all ${
+                    recordingFilter === opt.id
+                      ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            {loadingRecordings && (
+              <span className="inline-flex items-center gap-1 text-[var(--text-tertiary)]">
+                <RefreshCw className="h-3 w-3 animate-spin" /> 加载中...
+              </span>
+            )}
           </div>
-        )}
 
-        {filteredMatches.length === 0 ? (
-          <p className="py-6 text-center text-xs text-[var(--text-tertiary)]">
-            当前筛选条件下暂无对局记录
-          </p>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-[var(--border)] text-[11px] text-[var(--text-secondary)]">
-                <tr>
-                  <th className="py-2 pr-3">结果</th>
-                  <th className="py-2 pr-3">模式</th>
-                  <th className="py-2 pr-3">我方卡组 / 职业</th>
-                  <th className="py-2 pr-3">对手职业 / ID</th>
-                  <th className="py-2 pr-3">先后手</th>
-                  <th className="py-2 pr-3">回合</th>
-                  <th className="py-2 pr-3">耗时</th>
-                  <th className="py-2 pr-3">时间</th>
-                  <th className="py-2 pr-3">录像回放</th>
-                  <th className="py-2 text-right">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border)]">
-                {filteredMatches.map((m) => {
-                  const pCls = CLASS_META[m.playerClass] ?? CLASS_META.NEUTRAL;
-                  const oCls = CLASS_META[m.opponentClass] ?? CLASS_META.NEUTRAL;
-                  const fMeta = formatMetaOf(m.gameFormat);
-                  const rec = m.recording;
-                  const isRowCompressing = rec && recorderStatus?.compressingId === rec.id;
-                  return (
-                    <tr key={m.id} className="hover:bg-[var(--bg-hover)] transition-colors">
-                      <td className="py-2.5 pr-3">
-                        <span
-                          className={`inline-block rounded-md px-2 py-0.5 text-[11px] font-bold ${
-                            m.result === "WIN"
-                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                              : m.result === "LOSS"
-                                ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                                : "bg-zinc-500/15 text-zinc-600 dark:text-zinc-300"
-                          }`}
-                        >
-                          {m.result === "WIN" ? "胜" : m.result === "LOSS" ? "负" : "平"}
-                        </span>
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <span
-                          className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${fMeta.badge}`}
-                        >
-                          {fMeta.zh}
-                        </span>
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <span className="font-medium text-[var(--text-primary)]">
-                          {m.deckName || pCls.zh}
-                        </span>
-                        <span className="ml-1.5 text-[11px] font-medium" style={{ color: pCls.color }}>
-                          {pCls.zh}
-                        </span>
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        <span style={{ color: oCls.color }} className="font-medium">
-                          {oCls.zh}
-                        </span>
-                        {m.opponentName && (
-                          <span className="ml-1.5 text-[var(--text-secondary)]">
-                            {m.opponentName}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 pr-3 text-[var(--text-secondary)]">
-                        {m.wentFirst ? "先手" : "后手"}
-                      </td>
-                      <td className="py-2.5 pr-3 text-[var(--text-secondary)]">{m.turns} 回合</td>
-                      <td className="py-2.5 pr-3 font-mono text-[var(--text-secondary)]">
-                        {formatDurationMMSS(m.durationSec)}
-                      </td>
-                      <td className="py-2.5 pr-3 text-[var(--text-tertiary)]">
-                        {new Date(m.playedAt * 1000).toLocaleString("zh-CN", {
-                          month: "2-digit",
-                          day: "2-digit",
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                      </td>
-                      <td className="py-2.5 pr-3">
-                        {rec ? (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <button
-                              onClick={() => setActiveReplayMatch(m)}
-                              className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] px-2 py-1 text-[11px] font-semibold text-[var(--accent-text)] hover:brightness-105 transition"
-                            >
-                              <Play className="h-3 w-3 fill-current" /> 回放
-                            </button>
-                            <span className="text-[11px] text-[var(--text-secondary)]">
+          {filteredRecordings.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-3 py-14 text-center">
+              <div className="rounded-2xl bg-[var(--bg-subtle)] p-3 text-[var(--text-tertiary)]">
+                <Film className="h-5 w-5" />
+              </div>
+              <p className="text-xs text-[var(--text-tertiary)]">
+                当前分类下暂无录像文件
+              </p>
+              {recordingFilter !== "ALL" && (
+                <button
+                  type="button"
+                  onClick={() => setRecordingFilter("ALL")}
+                  className="apple-btn-secondary rounded-xl px-3 py-1.5 text-xs font-medium"
+                >
+                  查看全部录像
+                </button>
+              )}
+            </div>
+          ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[var(--border)] text-[11px] text-[var(--text-secondary)]">
+                    <tr>
+                      <th className="py-2 pr-3">关联状态</th>
+                      <th className="py-2 pr-3">对局信息</th>
+                      <th className="py-2 pr-3">时长 / 规格</th>
+                      <th className="py-2 pr-3">体积</th>
+                      <th className="py-2 pr-3">录制时间</th>
+                      <th className="py-2 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border)]">
+                    {filteredRecordings.map((item) => {
+                      const rec = item.recording;
+                      const isLinked = Boolean(rec.matchId && item.matchResult);
+                      const isRowCompressing = recorderStatus?.compressingId === rec.id;
+                      const oCls = item.opponentClass
+                        ? CLASS_META[item.opponentClass] ?? CLASS_META.NEUTRAL
+                        : null;
+                      return (
+                        <tr key={rec.id} className="hover:bg-[var(--bg-hover)] transition-colors">
+                          <td className="py-2.5 pr-3">
+                            {isLinked ? (
+                              <span
+                                className={`inline-block rounded-md px-2 py-0.5 text-[10px] font-bold ${
+                                  item.matchResult === "WIN"
+                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                    : item.matchResult === "LOSS"
+                                      ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                      : "bg-zinc-500/15 text-zinc-600 dark:text-zinc-300"
+                                }`}
+                              >
+                                {item.matchResult === "WIN"
+                                  ? "已绑定 · 胜"
+                                  : item.matchResult === "LOSS"
+                                    ? "已绑定 · 负"
+                                    : "已绑定 · 平"}
+                              </span>
+                            ) : (
+                              <span className="inline-block rounded-md bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                                未绑定对局
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            {isLinked ? (
+                              <span className="text-[var(--text-primary)]">
+                                {item.deckName ||
+                                  (item.playerClass ? CLASS_META[item.playerClass]?.zh : "对局")}
+                                {oCls && (
+                                  <span className="ml-1.5 text-[var(--text-secondary)]">
+                                    vs {oCls.zh}
+                                    {item.opponentName ? ` (${item.opponentName})` : ""}
+                                  </span>
+                                )}
+                              </span>
+                            ) : (
+                              <span className="text-[var(--text-tertiary)] truncate max-w-[240px] inline-block align-bottom">
+                                {rec.filePath.split(/[\\/]/).pop()}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 pr-3 font-mono text-[var(--text-secondary)]">
+                            {formatTime(rec.durationSec)} · {rec.width}×{rec.height} {rec.fps}fps
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <span className="text-[var(--text-primary)] font-medium">
                               {formatBytes(rec.fileSizeBytes)}
                             </span>
                             {rec.compressed && (
-                              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                              <span className="ml-1.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
                                 已压
                               </span>
                             )}
-                            <button
-                              onClick={() => handleTogglePin(rec.id, rec.pinned)}
-                              className={`rounded p-1 transition ${
-                                rec.pinned
-                                  ? "text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-                                  : "text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                              }`}
-                              title={rec.pinned ? "已收藏（豁免自动清理）" : "收藏锁定该录像"}
-                            >
-                              {rec.pinned ? (
-                                <Pin className="h-3.5 w-3.5" />
-                              ) : (
-                                <PinOff className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                            <button
-                              disabled={Boolean(recorderStatus?.compressingId)}
-                              onClick={() => handleCompressRow(rec.id)}
-                              className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] disabled:opacity-40 transition"
-                              title="使用本机 FFmpeg 手动压缩体积"
-                            >
-                              {isRowCompressing ? (
-                                <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                              ) : (
-                                <Minimize2 className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                            <button
-                              onClick={() => api.openRecordingFolder(rec.id)}
-                              className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition"
-                              title="打开 MP4 所在位置"
-                            >
-                              <FolderOpen className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        ) : (
-                          <span className="text-[var(--text-tertiary)]">-</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 text-right">
-                        <button
-                          onClick={() => handleDelete(m.id)}
-                          className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-rose-500/12 hover:text-rose-500 transition"
-                          title="删除战绩记录"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                          </td>
+                          <td className="py-2.5 pr-3 text-[var(--text-tertiary)]">
+                            {new Date(rec.createdAt * 1000).toLocaleString("zh-CN", {
+                              month: "2-digit",
+                              day: "2-digit",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </td>
+                          <td className="py-2.5 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                onClick={() => handlePlayRecordingItem(item)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] px-2 py-1 text-[11px] font-semibold text-[var(--accent-text)] hover:brightness-105 transition"
+                              >
+                                <Play className="h-3 w-3 fill-current" /> 播放
+                              </button>
+                              <button
+                                onClick={() => handleTogglePin(rec.id, rec.pinned)}
+                                className={`rounded p-1 transition ${
+                                  rec.pinned
+                                    ? "text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                                    : "text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                }`}
+                                title={rec.pinned ? "取消收藏锁定" : "收藏锁定（豁免自动清理）"}
+                              >
+                                {rec.pinned ? (
+                                  <Pin className="h-3.5 w-3.5" />
+                                ) : (
+                                  <PinOff className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                              <button
+                                disabled={Boolean(recorderStatus?.compressingId)}
+                                onClick={() => handleCompressRow(rec.id)}
+                                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] disabled:opacity-40 transition"
+                                title="使用 FFmpeg 压缩"
+                              >
+                                {isRowCompressing ? (
+                                  <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                                ) : (
+                                  <Minimize2 className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+                              <button
+                                onClick={() => api.openRecordingFolder(rec.id)}
+                                className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition"
+                                title="打开所在文件夹"
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                disabled={rec.pinned || isRowCompressing}
+                                onClick={() => handleDeleteStandaloneRecording(item)}
+                                className="rounded p-1 text-[var(--text-tertiary)] hover:bg-rose-500/12 hover:text-rose-500 disabled:opacity-35 disabled:cursor-not-allowed transition"
+                                title={
+                                  rec.pinned
+                                    ? "已收藏录像不可直接删除，请先取消收藏"
+                                    : "永久删除该录像文件"
+                                }
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+        </div>
+      )}
+
+      {/* Delete Match With Recording Confirmation Modal (B4) */}
+      {pendingDeleteMatch && pendingDeleteMatch.recording && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
+          <div className="apple-card w-full max-w-md rounded-2xl p-5 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="rounded-xl bg-amber-500/15 p-2 text-amber-500 shrink-0">
+                <AlertTriangle className="h-5 w-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <h3 className="text-sm font-bold text-[var(--text-primary)]">
+                  该局包含关联录像，是否一并删除？
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                  录像文件大小{" "}
+                  <strong className="text-[var(--text-primary)]">
+                    {formatBytes(pendingDeleteMatch.recording.fileSizeBytes)}
+                  </strong>
+                  （时长 {formatTime(pendingDeleteMatch.recording.durationSec)}）。
+                  如果选择保留录像，该文件将保留在磁盘中，可在「录像管理 → 未绑定对局」随时查看或播放。
+                </p>
+              </div>
+            </div>
+
+            {pendingDeleteMatch.recording.pinned && (
+              <label className="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmPinnedDelete}
+                  onChange={(e) => setConfirmPinnedDelete(e.target.checked)}
+                  className="rounded"
+                />
+                <span>该录像已标记为「收藏」，我确认要永久删除该收藏录像文件</span>
+              </label>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingBusy}
+                onClick={() => {
+                  setPendingDeleteMatch(null);
+                  setConfirmPinnedDelete(false);
+                }}
+                className="apple-btn-secondary rounded-xl px-3.5 py-2 text-xs font-medium"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={deletingBusy}
+                onClick={() => void handleConfirmDeleteMatch(false)}
+                className="apple-btn-primary rounded-xl px-3.5 py-2 text-xs font-semibold"
+              >
+                仅删战绩（保留录像）
+              </button>
+              <button
+                type="button"
+                disabled={
+                  deletingBusy ||
+                  (pendingDeleteMatch.recording.pinned && !confirmPinnedDelete)
+                }
+                onClick={() => void handleConfirmDeleteMatch(true)}
+                className="rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed transition"
+              >
+                一并删除录像
+              </button>
+            </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {activeReplayMatch && activeReplayMatch.recording && (
         <ReplayVideoModal
           match={activeReplayMatch}
           recording={
-            matches.find((x) => x.id === activeReplayMatch.id)?.recording ??
+            allRecordings.find((x) => x.recording.id === activeReplayMatch.recording?.id)
+              ?.recording ??
+            pagedMatches.find((x) => x.id === activeReplayMatch.id)?.recording ??
             activeReplayMatch.recording
           }
           compressingId={recorderStatus?.compressingId}
           onClose={() => setActiveReplayMatch(null)}
-          onUpdated={onRefresh}
+          onUpdated={() => {
+            onRefresh();
+            void fetchMatchPage();
+            void fetchAllRecordings();
+          }}
         />
       )}
     </div>

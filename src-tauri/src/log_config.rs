@@ -92,19 +92,25 @@ pub fn check_log_config() -> LogConfigStatus {
     }
 }
 
-/// Safely backup existing `log.config` (if present) and merge required Hearthstone logging sections.
-pub fn ensure_log_config() -> Result<LogConfigStatus, String> {
-    let path = log_config_path();
+/// Safely backup existing `log.config` (if present) and merge required Hearthstone logging sections
+/// at `path`. Refuses to overwrite if an existing file cannot be read (e.g. non-UTF-8 / locked) or backed up.
+pub fn ensure_log_config_at(path: &std::path::Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建炉石配置目录: {}", e))?;
     }
 
     let mut sections = if path.exists() {
+        let existing = fs::read_to_string(path).map_err(|e| {
+            format!(
+                "无法读取现有 log.config（可能编码非 UTF-8 或权限不足），已中止写入以避免破坏原配置: {}",
+                e
+            )
+        })?;
         let backup_path = path.with_extension("config.hsbuddy.bak");
         if !backup_path.exists() {
-            let _ = fs::copy(&path, &backup_path);
+            fs::copy(path, &backup_path)
+                .map_err(|e| format!("备份现有 log.config 失败，已中止写入: {}", e))?;
         }
-        let existing = fs::read_to_string(&path).unwrap_or_default();
         parse_ini(&existing)
     } else {
         BTreeMap::new()
@@ -122,8 +128,36 @@ pub fn ensure_log_config() -> Result<LogConfigStatus, String> {
     }
 
     let serialized = serialize_ini(&sections);
-    fs::write(&path, serialized).map_err(|e| format!("写入 log.config 失败: {}", e))?;
+    // Validate roundtrip before replacing the live config file
+    let reparsed = parse_ini(&serialized);
+    for &sec in REQUIRED_SECTIONS {
+        if !reparsed.contains_key(sec) {
+            return Err(format!("生成的 log.config 校验失败，缺少节 [{}]", sec));
+        }
+    }
 
+    let tmp_path = path.with_extension("config.hsbuddy.tmp");
+    fs::write(&tmp_path, &serialized).map_err(|e| format!("写入临时 log.config 失败: {}", e))?;
+    // On Windows fs::rename fails when destination exists; copy-then-remove keeps write atomic-safe
+    // while preserving the existing backup in case of failure.
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        if let Err(copy_err) = fs::copy(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "替换 log.config 失败: {} / {}",
+                rename_err, copy_err
+            ));
+        }
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    Ok(())
+}
+
+/// Safely backup existing `log.config` (if present) and merge required Hearthstone logging sections.
+pub fn ensure_log_config() -> Result<LogConfigStatus, String> {
+    let path = log_config_path();
+    ensure_log_config_at(&path)?;
     Ok(check_log_config())
 }
 
@@ -142,5 +176,30 @@ mod tests {
         assert!(out.contains("[Zone]"));
         assert!(out.contains("[Power]"));
         assert!(out.contains("Verbose=true"));
+    }
+
+    #[test]
+    fn test_ensure_log_config_at_refuses_invalid_utf8_and_preserves_custom_sections() {
+        let dir = std::env::temp_dir().join(format!("hsbuddy-logcfg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("log.config");
+
+        // 1. Non-UTF8 existing file -> MUST fail without overwriting original bytes
+        let invalid_bytes = vec![0xFF, 0xFE, 0x00, 0x61];
+        fs::write(&cfg, &invalid_bytes).unwrap();
+        assert!(ensure_log_config_at(&cfg).is_err());
+        assert_eq!(fs::read(&cfg).unwrap(), invalid_bytes);
+
+        // 2. Valid UTF-8 file with custom section -> merges required sections and writes backup
+        fs::write(&cfg, "[CustomSection]\nFoo=Bar\n").unwrap();
+        ensure_log_config_at(&cfg).unwrap();
+        let updated = fs::read_to_string(&cfg).unwrap();
+        assert!(updated.contains("[CustomSection]"));
+        assert!(updated.contains("Foo=Bar"));
+        assert!(updated.contains("[Power]"));
+        assert!(updated.contains("Verbose=true"));
+        assert!(cfg.with_extension("config.hsbuddy.bak").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

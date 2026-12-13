@@ -1,14 +1,19 @@
 use crate::card_db::CardDb;
 use crate::models::{ActiveSecretGroup, SecretCandidate};
+use std::collections::HashMap;
 
 #[derive(Debug, Default)]
 pub struct SecretEngine {
     pub active: Vec<ActiveSecretGroup>,
+    spell_school_filters: HashMap<i32, String>,
+    explicit_class_filters: HashMap<i32, String>,
 }
 
 impl SecretEngine {
     pub fn reset(&mut self) {
         self.active.clear();
+        self.spell_school_filters.clear();
+        self.explicit_class_filters.clear();
     }
 
     pub fn add_secret(
@@ -19,10 +24,59 @@ impl SecretEngine {
         standard_only: bool,
         card_db: &CardDb,
     ) {
+        self.add_secret_filtered(
+            entity_id,
+            Some(hero_class),
+            None,
+            turn_played,
+            standard_only,
+            card_db,
+        );
+    }
+
+    /// Add an opponent secret with optional explicit class and spell-school constraints
+    /// (e.g. Fyrakk the Blazing -> `spell_school = Some("FIRE")` -> only Explosive Trap in Standard).
+    pub fn add_secret_filtered(
+        &mut self,
+        entity_id: i32,
+        hero_class: Option<&str>,
+        spell_school: Option<&str>,
+        turn_played: i32,
+        standard_only: bool,
+        card_db: &CardDb,
+    ) {
         if self.active.iter().any(|s| s.entity_id == entity_id) {
+            self.refine_secret(entity_id, hero_class, spell_school, standard_only, card_db);
             return;
         }
-        let pool = card_db.all_secrets_for_class(hero_class, standard_only);
+        if let Some(sch) = spell_school {
+            self.spell_school_filters
+                .insert(entity_id, sch.to_uppercase());
+        }
+        if let Some(cls) = hero_class {
+            self.explicit_class_filters
+                .insert(entity_id, cls.to_uppercase());
+        }
+
+        let mut pool = card_db.all_secrets_filtered(hero_class, spell_school, standard_only);
+        // Fallback if explicit class + spell_school yielded empty (e.g. class defaulted to opponent's non-Fire hero class)
+        if pool.is_empty() && spell_school.is_some() && hero_class.is_some() {
+            pool = card_db.all_secrets_filtered(None, spell_school, standard_only);
+        }
+
+        let display_class = if let Some(first) = pool.first() {
+            if pool
+                .iter()
+                .all(|c| c.card_class.eq_ignore_ascii_case(&first.card_class))
+            {
+                first.card_class.to_uppercase()
+            } else {
+                hero_class.unwrap_or("NEUTRAL").to_uppercase()
+            }
+        } else {
+            hero_class.unwrap_or("NEUTRAL").to_uppercase()
+        };
+
         let candidates = pool
             .into_iter()
             .map(|c| SecretCandidate {
@@ -38,14 +92,89 @@ impl SecretEngine {
 
         self.active.push(ActiveSecretGroup {
             entity_id,
-            hero_class: hero_class.to_uppercase(),
+            hero_class: display_class,
             turn_played,
             candidates,
         });
     }
 
+    /// Refine an already-active secret when its `CLASS` or `CREATOR` (e.g. Fyrakk) tag arrives
+    /// after `ZONE=SECRET` in the same `FULL_ENTITY` block.
+    pub fn refine_secret(
+        &mut self,
+        entity_id: i32,
+        hero_class: Option<&str>,
+        spell_school: Option<&str>,
+        standard_only: bool,
+        card_db: &CardDb,
+    ) {
+        let Some(group) = self.active.iter_mut().find(|s| s.entity_id == entity_id) else {
+            return;
+        };
+        if let Some(sch) = spell_school {
+            self.spell_school_filters
+                .insert(entity_id, sch.to_uppercase());
+        }
+        if let Some(cls) = hero_class {
+            self.explicit_class_filters
+                .insert(entity_id, cls.to_uppercase());
+        }
+
+        let eff_school = self.spell_school_filters.get(&entity_id).map(|s| s.as_str());
+        let eff_class = self
+            .explicit_class_filters
+            .get(&entity_id)
+            .map(|s| s.as_str());
+
+        let mut pool = card_db.all_secrets_filtered(eff_class, eff_school, standard_only);
+        if pool.is_empty() && eff_school.is_some() && eff_class.is_some() {
+            pool = card_db.all_secrets_filtered(None, eff_school, standard_only);
+        }
+        if pool.is_empty() {
+            return;
+        }
+
+        let prev_exclusions: HashMap<String, (bool, Option<String>)> = group
+            .candidates
+            .iter()
+            .map(|c| (c.card_id.clone(), (c.excluded, c.exclude_reason.clone())))
+            .collect();
+
+        if let Some(first) = pool.first() {
+            if pool
+                .iter()
+                .all(|c| c.card_class.eq_ignore_ascii_case(&first.card_class))
+            {
+                group.hero_class = first.card_class.to_uppercase();
+            } else if let Some(cls) = eff_class {
+                group.hero_class = cls.to_uppercase();
+            }
+        }
+
+        group.candidates = pool
+            .into_iter()
+            .map(|c| {
+                let (excluded, exclude_reason) = prev_exclusions
+                    .get(&c.card_id)
+                    .cloned()
+                    .unwrap_or((false, None));
+                SecretCandidate {
+                    card_id: c.card_id,
+                    dbf_id: c.dbf_id,
+                    name: c.name,
+                    cost: c.cost,
+                    text: c.text,
+                    excluded,
+                    exclude_reason,
+                }
+            })
+            .collect();
+    }
+
     pub fn remove_secret(&mut self, entity_id: i32) {
         self.active.retain(|s| s.entity_id != entity_id);
+        self.spell_school_filters.remove(&entity_id);
+        self.explicit_class_filters.remove(&entity_id);
     }
 
     fn exclude_cards(&mut self, card_ids: &[&str], reason: &str) {

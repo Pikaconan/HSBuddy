@@ -843,7 +843,7 @@
       </h1>
       <p>
         HSBuddy 是一款面向 Windows 平台《炉石传说》的现代开源记牌器。
-        零内存读取、不注入进程，集双向透明记牌、标准机制计数器、纯净对局录屏、帧率监测与驴子网中文环境卡组于一身。
+        零内存读取、不注入进程，集双向透明记牌、起手留牌建议、标准机制计数器、GPU 零拷贝录屏、三源最新资讯、驴子网环境卡组与战网双号切换于一身。
       </p>
       <div class="hero-cta">
         <a href="https://github.com/Pikaconan/HSBuddy/releases" target="_blank" rel="noopener noreferrer" class="btn-primary">下载 Windows 客户端</a>
@@ -852,7 +852,7 @@
 
       <div class="specs-strip">
         <div class="spec-item">
-          <div class="spec-value">4.7 MB</div>
+          <div class="spec-value">5.1 MB</div>
           <div class="spec-label">NSIS 极致轻量安装包</div>
         </div>
         <div class="spec-item">
@@ -860,8 +860,8 @@
           <div class="spec-label">纯官方日志 · 零内存读取</div>
         </div>
         <div class="spec-item">
-          <div class="spec-value">60 fps</div>
-          <div class="spec-label">纯净窗口录屏与 1% Low 监测</div>
+          <div class="spec-value">H.264/265</div>
+          <div class="spec-label">GPU 零拷贝 60fps 纯净录屏</div>
         </div>
         <div class="spec-item">
           <div class="spec-value">浅 / 深</div>
@@ -878,7 +878,7 @@
         <div class="section-tag">核心亮点</div>
         <h2 class="section-title">为实战打磨的每一处细节。</h2>
         <p class="section-desc">
-          从牌库、坟场、探底与奥秘推测，到标准模式机制计数、纯净录屏复盘与原生中文环境排行，一切都以克制优雅的方式呈现。
+          从牌库、坟场、对手已知牌库与起手留牌建议，到标准机制计数、GPU 零拷贝录屏、三源资讯与战网双号切换，一切都以克制优雅的方式呈现。
         </p>
       </div>
 
@@ -888,32 +888,47 @@
           <h3>牌库、手牌、已打出与坟场，一览无余。</h3>
           <p>
             右侧浮窗采用「剩余牌库 → 我方手牌 → 我方已打出」三段式布局，支持抽 1/2 张实时概率、衍生牌星标与牛头人/奇利亚斯备牌分组；
-            一键切换「坟场」标签查看阵亡随从、已施放法术、弃牌与爆牌记录，并记忆探底牌库顶/底秩序及宇宙卡组重复牌预警。
+            一键切换「坟场」标签查看阵亡随从、已施放法术、弃牌与爆牌记录，精准记忆探底及「波涛形塑」等牌库顶/底秩序，并提供宇宙卡组重复牌预警。
           </p>
           <div class="feature-pills">
             <span class="pill">抽牌概率计算</span>
             <span class="pill">四分类坟场</span>
-            <span class="pill">探底牌库记忆</span>
+            <span class="pill">探底与置底记忆</span>
             <span class="pill">宇宙重复预警</span>
           </div>
         </div>
 
         <div class="card col-5">
-          <div class="card-badge">02 · 对手深度透视</div>
-          <h3>手牌溯源、费用记忆与一键复制 ID。</h3>
+          <div class="card-badge">02 · 对手深度透视与已知牌库</div>
+          <h3>手牌溯源、已知牌库与一键复制 ID。</h3>
           <p>
-            左侧浮窗实时识别对手职业与已打出卡牌，精准标注每张手牌的获取回合（T）、留牌（M）、硬币（C）、衍生来源（G）、回手、复制、费用变化与手牌 Buff；
+            左侧浮窗实时识别对手职业、手牌获取回合（T）、留牌（M）、硬币（C）、衍生来源（G）、回手、复制与费用/Buff 变化，并将对局开始时效果牌归入独立「对手牌库（已知）」栏，打出后自动联动移除；
             穿透状态下也可直接点击对手战网 ID 旁按钮一键复制。
           </p>
           <div class="feature-pills">
+            <span class="pill">对手已知牌库</span>
             <span class="pill">手牌 Buff 与减费</span>
-            <span class="pill">衍生来源预览</span>
             <span class="pill">一键复制战网 ID</span>
           </div>
         </div>
 
         <div class="card col-6">
-          <div class="card-badge">03 · 标准机制计数器 × 动态回合计时</div>
+          <div class="card-badge">03 · 起手留牌建议（HSGuru 实时联动）</div>
+          <h3>换牌阶段 0ms 弹出，分段数据随心切换。</h3>
+          <p>
+            对局选牌（Mulligan）阶段自动弹出紧凑型「起手留牌建议」浮窗，直观呈现每张手牌的<strong>起手胜率影响</strong>与<strong>主动留牌影响</strong>（含样本局数），并在后台静默拉取当前对阵职业细分数据；
+            样本稀疏时智能回退原型/全职业统计，卡组库与浮窗均支持一键切换 7 档天梯分段。
+          </p>
+          <div class="feature-pills">
+            <span class="pill">对局 0ms 缓存秒显</span>
+            <span class="pill">7 档分段实时筛选</span>
+            <span class="pill">样本量智能兜底</span>
+            <span class="pill">对阵职业细分</span>
+          </div>
+        </div>
+
+        <div class="card col-6">
+          <div class="card-badge">04 · 标准机制计数器 × 动态回合计时</div>
           <h3>竖向双列整合，克苏恩、兆示与减费精准同步。</h3>
           <p>
             将换牌（75s）与动态回合倒计时（45/55/75s 及烧绳警示）与机制计数器融为一体，按「我方 / 敌方」紧凑分列向下排布。
@@ -928,41 +943,32 @@
         </div>
 
         <div class="card col-6">
-          <div class="card-badge">04 · 场攻计算、奥秘排除与发现池</div>
+          <div class="card-badge">05 · 场攻计算、奥秘排除与发现池</div>
           <h3>斩杀线、奥秘与发现命中率，一眼锁定。</h3>
           <p>
-            独立敌我场攻浮窗自动核算风怒、休眠、冻结与可攻状态；奥秘提示器随实战动作自动灰显排除不可能奥秘并过滤任务/咒符；
+            独立敌我场攻浮窗精准核算嘲讽、风怒、休眠、冻结、发射台与可攻状态；奥秘提示器随实战动作与特定施法范围（如「火光之龙菲莱克」火焰法术）自动排除不可能奥秘；
             触发发现抉择时自动展开当前职业与模式下的候选卡池与命中率估算，悬停卡牌同步预览衍生关联牌。
           </p>
           <div class="feature-pills">
             <span class="pill">敌我实时场攻</span>
-            <span class="pill">奥秘动作排除</span>
+            <span class="pill">奥秘精准排除</span>
             <span class="pill">实时发现池预览</span>
             <span class="pill">衍生关联牌提示</span>
           </div>
         </div>
 
-        <div class="card col-5">
-          <div class="card-badge">05 · 纯净录屏与游戏帧率监测</div>
-          <h3>只录游戏画面，不含记牌器浮窗。</h3>
+        <div class="card col-6">
+          <div class="card-badge">06 · GPU 零拷贝纯净录屏与帧率监测</div>
+          <h3>H.264 / HEVC 硬件直出，只录游戏画面。</h3>
           <p>
-            基于 Windows Graphics Capture 与游戏进程独占音频捕获（WASAPI），支持极高画质、原生分辨率 60fps 与 1080p 60fps 三档画质，断线重连自动续录并打点回合时间轴；
-            内置实时游戏帧率与 1% Low 监测浮窗，默认关闭录屏并在首次启动弹窗提示 GPU 资源占用。
-          </p>
-        </div>
-
-        <div class="card col-7">
-          <div class="card-badge">06 · 驴子网原生中文卡组 &amp; 全局双主题</div>
-          <h3>热门构筑一键抄牌，浅色深色随心切换。</h3>
-          <p>
-            内置隔离式 HSGuru（驴子网）数据同步，呈现原生中文「热门卡组」与「环境排行」卡片，支持段位/时间/最低样本量筛选、一键复制代码或直接入库追踪；
-            主界面与 Windows 原生标题栏全面支持浅色、深色与随系统自动切换，首次启动提供 HearthstoneJSON 全量卡牌库下载与录屏两步引导。
+            基于 Windows Graphics Capture + D3D11/DXGI GPU 零拷贝硬件编码与进程独占音频（WASAPI），大幅降低 CPU 压力且录制画面天然不含记牌器浮窗；
+            支持三档画质与 <strong>H.264 / HEVC (H.265)</strong> 编码切换，断线重连自动续录并打点回合时间轴，内置实时游戏帧率与 1% Low 监测浮窗。
           </p>
           <div class="feature-pills">
-            <span class="pill">HSGuru 原生中文卡片</span>
-            <span class="pill">Decks.log 无感同步</span>
-            <span class="pill">两步首次启动引导</span>
-            <span class="pill">独立浮窗主题</span>
+            <span class="pill">DXGI GPU 零拷贝</span>
+            <span class="pill">HEVC (H.265) 省空间</span>
+            <span class="pill">WASAPI 独占游戏音</span>
+            <span class="pill">1% Low 帧率监测</span>
           </div>
         </div>
       </div>
@@ -1177,35 +1183,51 @@
   <section id="stats">
     <div class="container">
       <div class="section-header">
-        <div class="section-tag">生态与复盘</div>
-        <h2 class="section-title">战绩统计、视频回放与环境排行，一站闭环。</h2>
+        <div class="section-tag">生态与工具</div>
+        <h2 class="section-title">抄牌、看资讯、切账号与复盘，一站闭环。</h2>
         <p class="section-desc">
-          所有对局数据、录像与卡组 100% 保存在本地，兼顾赛前抄牌、赛中辅助与赛后复盘。
+          所有对局数据、录像、卡组与配置 100% 保存在本地，绿色单文件零注册表写入，兼顾赛前备战、赛中辅助与赛后复盘。
         </p>
       </div>
 
       <div class="bento-grid">
         <div class="card col-4">
-          <div class="card-badge">多维度 SQLite 战绩看板</div>
-          <h3>标准 / 狂野 / 休闲精准分流。</h3>
+          <div class="card-badge">多维度 SQLite 战绩与录像管理</div>
+          <h3>全量筛选分页，按回合精准复盘。</h3>
           <p>
-            对局结束自动落库，按模式筛选总胜率、先后手胜率、各卡组与各职业对阵矩阵，并生成每日战绩趋势日报、当前连续时段统计与连胜/连败记录。
-          </p>
-        </div>
-
-        <div class="card col-4">
-          <div class="card-badge">时间轴视频回放与压缩</div>
-          <h3>按回合精准跳转复盘。</h3>
-          <p>
-            内置 HTML5 播放器配合自动打点的换牌、各回合与断线重连节点，一键定位关键回合；支持星标收藏防清理、按局数循环保留以及 FFmpeg 二次高压缩。
+            按标准 / 狂野 / 休闲模式统计总胜率、先后手胜率、各卡组与各职业对阵矩阵及每日趋势日报；内置独立录像管理与时间轴 HTML5 回放，支持收藏锁定与 FFmpeg 二次压缩。
           </p>
         </div>
 
         <div class="card col-4">
           <div class="card-badge">HSGuru 原生中文环境排行</div>
-          <h3>真实胜率与出场率直达。</h3>
+          <h3>真实胜率直达，卡组库悬停预览。</h3>
           <p>
-            不造假梯队，直接还原驴子网各分段热门卡组与环境原型排行，支持最低样本场次过滤、按胜率/出场率/场次排序及一键复制入库。
+            直接还原驴子网各分段热门卡组与环境排行，支持最低样本过滤与一键复制入库；卡组库内悬停即可预览卡牌立绘效果，并支持代码一键复制与对局中防误切保护。
+          </p>
+        </div>
+
+        <div class="card col-4">
+          <div class="card-badge">三源最新资讯 · 零内存列表</div>
+          <h3>官网、营地与网易大神长文聚合。</h3>
+          <p>
+            纯 HTTP 直连炉石国服官网公告、旅法师营地炉石板块与网易大神「长文推荐」，仅看列表 0 额外浏览器占用；点开文章按需复用共享阅读器，离开或对局 2 分钟自动释放内存。
+          </p>
+        </div>
+
+        <div class="card col-6">
+          <div class="card-badge">战网个人双号快速切换</div>
+          <h3>不存密码、自动备份，国服外服省心切。</h3>
+          <p>
+            仅安全读写战网官方 <code>Battle.net.config</code>（首次修改自动备份为 <code>.hsbuddy.bak</code>），为防滥用限存 2 个个人自有账号，支持同邮箱国服与国际服分别保存、邮箱脱敏展示、炉石运行中安全提醒与一键登录新账号。
+          </p>
+        </div>
+
+        <div class="card col-6">
+          <div class="card-badge">全局双主题 · 单实例 · 绿色免安装</div>
+          <h3>开箱即用，卸载不留残留。</h3>
+          <p>
+            支持浅色 / 深色 / 随系统自动换肤与两步首次启动引导；单实例互斥防止多开冲突，内置自动轮转运行日志；提供 NSIS/MSI 安装包与绿色单文件版，不写注册表、不在 exe 目录产生杂项文件。
           </p>
         </div>
       </div>

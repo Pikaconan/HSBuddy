@@ -155,13 +155,116 @@ pub fn find_latest_power_log() -> (PathBuf, Option<PathBuf>) {
     }
 }
 
+const TAIL_FINGERPRINT_LEN: usize = 32;
+
+fn capture_tail_fingerprint(path: &Path, offset: u64) -> Vec<u8> {
+    if offset == 0 {
+        return Vec::new();
+    }
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let take = (offset as usize).min(TAIL_FINGERPRINT_LEN);
+    let start = offset - take as u64;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; take];
+    if file.read_exact(&mut buf).is_ok() {
+        buf
+    } else {
+        Vec::new()
+    }
+}
+
+fn update_tail_fingerprint(fp: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    if bytes.len() >= TAIL_FINGERPRINT_LEN {
+        fp.clear();
+        fp.extend_from_slice(&bytes[bytes.len() - TAIL_FINGERPRINT_LEN..]);
+    } else {
+        fp.extend_from_slice(bytes);
+        if fp.len() > TAIL_FINGERPRINT_LEN {
+            let excess = fp.len() - TAIL_FINGERPRINT_LEN;
+            fp.drain(0..excess);
+        }
+    }
+}
+
+/// Incrementally reads complete `\n`-terminated lines from `path`, detecting both
+/// in-place truncation (`end_pos < offset`) and equal-or-longer in-place replacement
+/// (via a 32-byte boundary fingerprint). Transient 0-byte `end_pos` reads do NOT reset
+/// `offset` so NTFS glitches never cause full-match replays.
+fn read_tail_lines(
+    path: &Path,
+    offset: &mut u64,
+    tail_fingerprint: &mut Vec<u8>,
+) -> (Vec<String>, bool) {
+    let Ok(mut file) = File::open(path) else {
+        return (Vec::new(), false);
+    };
+
+    let end_pos = file.seek(SeekFrom::End(0)).unwrap_or(0);
+    if end_pos == 0 {
+        return (Vec::new(), false);
+    }
+
+    let mut was_reset = false;
+    if *offset > 0 && end_pos < *offset {
+        was_reset = true;
+    } else if *offset > 0 && !tail_fingerprint.is_empty() {
+        let fp_len = tail_fingerprint.len() as u64;
+        if *offset >= fp_len && file.seek(SeekFrom::Start(*offset - fp_len)).is_ok() {
+            let mut check = vec![0u8; tail_fingerprint.len()];
+            if file.read_exact(&mut check).is_err() || check != *tail_fingerprint {
+                was_reset = true;
+            }
+        } else {
+            was_reset = true;
+        }
+    }
+
+    if was_reset {
+        *offset = 0;
+        tail_fingerprint.clear();
+    }
+
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        *offset = 0;
+        tail_fingerprint.clear();
+        was_reset = true;
+        let _ = file.seek(SeekFrom::Start(0));
+    }
+
+    let mut reader = BufReader::new(file);
+    let mut lines = Vec::new();
+    let mut buf = String::new();
+    while let Ok(bytes_read) = reader.read_line(&mut buf) {
+        if bytes_read == 0 {
+            break;
+        }
+        // Wait for complete newline-terminated lines so partial writes aren't misparsed
+        if !buf.ends_with('\n') {
+            break;
+        }
+        *offset += bytes_read as u64;
+        update_tail_fingerprint(tail_fingerprint, buf.as_bytes());
+        lines.push(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+        buf.clear();
+    }
+    (lines, was_reset)
+}
+
 /// Incremental file tailer that follows `Power.log` strictly inside the newest Hearthstone session directory,
-/// handles session rollover, avoids stale NTFS `metadata().len()`, and only catches up mid-game when
-/// Hearthstone is live and currently in `GAMEPLAY`.
+/// handles session rollover, detects in-place truncation/replacement without stale NTFS `metadata().len()`,
+/// and only catches up mid-game when Hearthstone is live and currently in `GAMEPLAY`.
 pub struct PowerLogTailer {
     current_session_dir: Option<PathBuf>,
     current_path: Option<PathBuf>,
     offset: u64,
+    tail_fingerprint: Vec<u8>,
 }
 
 impl Default for PowerLogTailer {
@@ -170,6 +273,7 @@ impl Default for PowerLogTailer {
             current_session_dir: None,
             current_path: None,
             offset: 0,
+            tail_fingerprint: Vec::new(),
         }
     }
 }
@@ -180,19 +284,24 @@ impl PowerLogTailer {
         let Some(session_dir) = latest_session else {
             return Vec::new();
         };
+        self.poll_new_lines_in(&session_dir)
+    }
 
+    pub fn poll_new_lines_in(&mut self, session_dir: &Path) -> Vec<String> {
         let power_path = session_dir.join("Power.log");
 
         // Detect session directory rollover (Hearthstone restarted -> new Hearthstone_YYYY_MM_DD_... folder)
-        if self.current_session_dir.as_ref() != Some(&session_dir) {
-            self.current_session_dir = Some(session_dir.clone());
+        if self.current_session_dir.as_deref() != Some(session_dir) {
+            self.current_session_dir = Some(session_dir.to_path_buf());
             if power_path.exists() {
                 self.current_path = Some(power_path.clone());
                 self.offset = Self::compute_initial_offset(&power_path);
+                self.tail_fingerprint = capture_tail_fingerprint(&power_path, self.offset);
             } else {
                 // Brand-new session has not created Power.log yet: never fall back to an older dead session!
                 self.current_path = None;
                 self.offset = 0;
+                self.tail_fingerprint.clear();
                 return Vec::new();
             }
         } else if self.current_path.is_none() {
@@ -200,6 +309,7 @@ impl PowerLogTailer {
             if power_path.exists() {
                 self.current_path = Some(power_path.clone());
                 self.offset = 0;
+                self.tail_fingerprint.clear();
             } else {
                 return Vec::new();
             }
@@ -254,31 +364,7 @@ impl PowerLogTailer {
     }
 
     fn read_from_offset(&mut self, path: &Path) -> Vec<String> {
-        let Ok(mut file) = File::open(path) else {
-            return Vec::new();
-        };
-        // Seek directly to `self.offset` without checking `metadata().len()` because NTFS
-        // often reports stale `0` length while Hearthstone holds the file open for writing.
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            self.offset = 0;
-            let _ = file.seek(SeekFrom::Start(0));
-        }
-
-        let mut reader = BufReader::new(file);
-        let mut lines = Vec::new();
-        let mut buf = String::new();
-        while let Ok(bytes_read) = reader.read_line(&mut buf) {
-            if bytes_read == 0 {
-                break;
-            }
-            // Wait for complete newline-terminated lines so partial writes aren't misparsed
-            if !buf.ends_with('\n') {
-                break;
-            }
-            self.offset += bytes_read as u64;
-            lines.push(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
-            buf.clear();
-        }
+        let (lines, _) = read_tail_lines(path, &mut self.offset, &mut self.tail_fingerprint);
         lines
     }
 }
@@ -289,14 +375,19 @@ pub struct DecksLogEntry {
     pub name: String,
     pub deck_code: String,
     pub is_selected: bool,
+    /// True for newly appended live log lines; false during initial startup backfill of historical lines.
+    pub is_live_event: bool,
 }
 
 /// Tailer for Hearthstone `Decks.log`:
 /// - On `Deck Contents Received:` / `Finished Editing Deck:`, reads all decks & deduplicates them.
-/// - On `Finding Game With Deck:` (or `Selected`), marks that deck as `is_selected = true` so HSBuddy auto-activates it.
+/// - On `Finding Game With Deck:` (or `Selected`), marks that deck as `is_selected = true` so HSBuddy auto-activates it
+///   ONLY when the event occurs live (never overwriting user selection from historical startup replay).
 pub struct DecksLogTailer {
     current_path: Option<PathBuf>,
     offset: u64,
+    tail_fingerprint: Vec<u8>,
+    initialized_once: bool,
     in_selected_block: bool,
     pending_name: Option<String>,
     pending_deck_id: Option<String>,
@@ -307,6 +398,8 @@ impl Default for DecksLogTailer {
         Self {
             current_path: None,
             offset: 0,
+            tail_fingerprint: Vec::new(),
+            initialized_once: false,
             in_selected_block: false,
             pending_name: None,
             pending_deck_id: None,
@@ -320,44 +413,44 @@ impl DecksLogTailer {
         let Some(session_dir) = latest_session else {
             return Vec::new();
         };
+        self.poll_entries_in(&session_dir)
+    }
+
+    pub fn poll_entries_in(&mut self, session_dir: &Path) -> Vec<DecksLogEntry> {
         let decks_path = session_dir.join("Decks.log");
         if !decks_path.exists() {
+            // Mark initialized so if Decks.log is created later during this session, its entries are live!
+            self.initialized_once = true;
             return Vec::new();
         }
 
+        let is_initial_backfill = !self.initialized_once;
         if self.current_path.as_ref() != Some(&decks_path) {
             self.current_path = Some(decks_path.clone());
             // Read from offset 0 so all decks in the current Hearthstone session are synced immediately
             self.offset = 0;
+            self.tail_fingerprint.clear();
             self.in_selected_block = false;
             self.pending_name = None;
             self.pending_deck_id = None;
         }
+        self.initialized_once = true;
 
-        let Ok(mut file) = File::open(&decks_path) else {
-            return Vec::new();
-        };
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            self.offset = 0;
-            let _ = file.seek(SeekFrom::Start(0));
+        let (lines, was_reset) =
+            read_tail_lines(&decks_path, &mut self.offset, &mut self.tail_fingerprint);
+        if was_reset {
+            self.in_selected_block = false;
+            self.pending_name = None;
+            self.pending_deck_id = None;
         }
-
-        let mut reader = BufReader::new(file);
         let mut entries = Vec::new();
-        let mut buf = String::new();
-        while let Ok(bytes_read) = reader.read_line(&mut buf) {
-            if bytes_read == 0 {
-                break;
-            }
-            if !buf.ends_with('\n') {
-                break;
-            }
-            self.offset += bytes_read as u64;
-            let line = buf.trim_end_matches(&['\r', '\n'][..]);
-            if let Some(entry) = self.feed_line(line) {
+        for line in lines {
+            if let Some(mut entry) = self.feed_line(&line) {
+                if is_initial_backfill {
+                    entry.is_live_event = false;
+                }
                 entries.push(entry);
             }
-            buf.clear();
         }
         entries
     }
@@ -411,6 +504,7 @@ impl DecksLogTailer {
                 name,
                 deck_code: code,
                 is_selected,
+                is_live_event: true,
             });
         }
 
@@ -437,6 +531,7 @@ fn strip_log_prefix(line: &str) -> &str {
 pub struct LoadingScreenTailer {
     current_path: Option<PathBuf>,
     offset: u64,
+    tail_fingerprint: Vec<u8>,
 }
 
 impl Default for LoadingScreenTailer {
@@ -444,6 +539,7 @@ impl Default for LoadingScreenTailer {
         Self {
             current_path: None,
             offset: 0,
+            tail_fingerprint: Vec::new(),
         }
     }
 }
@@ -452,6 +548,10 @@ impl LoadingScreenTailer {
     pub fn poll_latest_scene(&mut self) -> Option<String> {
         let (_, latest_session) = find_latest_session_dir();
         let session_dir = latest_session?;
+        self.poll_latest_scene_in(&session_dir)
+    }
+
+    pub fn poll_latest_scene_in(&mut self, session_dir: &Path) -> Option<String> {
         let ls_path = session_dir.join("LoadingScreen.log");
         if !ls_path.exists() {
             return None;
@@ -460,31 +560,15 @@ impl LoadingScreenTailer {
         if self.current_path.as_ref() != Some(&ls_path) {
             self.current_path = Some(ls_path.clone());
             self.offset = 0;
+            self.tail_fingerprint.clear();
         }
 
-        let Ok(mut file) = File::open(&ls_path) else {
-            return None;
-        };
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            self.offset = 0;
-            let _ = file.seek(SeekFrom::Start(0));
-        }
-
-        let mut reader = BufReader::new(file);
+        let (lines, _) = read_tail_lines(&ls_path, &mut self.offset, &mut self.tail_fingerprint);
         let mut latest_scene: Option<String> = None;
-        let mut buf = String::new();
-        while let Ok(bytes_read) = reader.read_line(&mut buf) {
-            if bytes_read == 0 {
-                break;
-            }
-            if !buf.ends_with('\n') {
-                break;
-            }
-            self.offset += bytes_read as u64;
-            if let Some(scene) = parse_loading_screen_scene(&buf) {
+        for line in lines {
+            if let Some(scene) = parse_loading_screen_scene(&line) {
                 latest_scene = Some(scene);
             }
-            buf.clear();
         }
         latest_scene
     }
@@ -600,6 +684,66 @@ mod tests {
             PowerLogTailer::compute_initial_offset_with_running(&power, true),
             finished_power.len() as u64
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tailer_detects_truncation_same_length_replace_and_ignores_transient_zero() {
+        let f = std::env::temp_dir().join(format!("hsbuddy-tail-a5-{}.log", uuid::Uuid::new_v4()));
+        let mut t = PowerLogTailer::default();
+
+        fs::write(&f, "previous long line\n").unwrap();
+        assert_eq!(t.read_from_offset(&f), vec!["previous long line"]);
+
+        // 1. Transient 0-byte read must NOT reset offset or replay on restore
+        fs::write(&f, "").unwrap();
+        assert!(t.read_from_offset(&f).is_empty());
+        fs::write(&f, "previous long line\nappended\n").unwrap();
+        assert_eq!(t.read_from_offset(&f), vec!["appended"]);
+
+        // 2. Truncated to shorter new content -> must reset and read "new"
+        fs::write(&f, "new\n").unwrap();
+        assert_eq!(t.read_from_offset(&f), vec!["new"]);
+
+        // 3. Equal-length in-place replacement -> boundary fingerprint mismatch resets offset
+        fs::write(&f, "alt\n").unwrap();
+        assert_eq!(t.read_from_offset(&f), vec!["alt"]);
+
+        let _ = fs::remove_file(&f);
+    }
+
+    #[test]
+    fn test_c11_decks_log_distinguishes_historical_backfill_from_live_selection() {
+        let dir = std::env::temp_dir().join(format!("hsbuddy-decks-c11-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let decks_log = dir.join("Decks.log");
+
+        // Pre-existing historical selection in Decks.log before HSBuddy starts
+        let initial = "\
+I 12:00:00.000 Finding Game With Deck:\n\
+I 12:00:00.001 ### Historical Deck\n\
+I 12:00:00.002 # Deck ID: 1001\n\
+I 12:00:00.003 AAECAf0EBMABoIoE8dMEvO0EDfyeBP+iBPuiBMagBI2yBKqYBeDDBf3EBfPyBfGABoWOBgAA\n";
+        fs::write(&decks_log, initial).unwrap();
+
+        let mut tailer = DecksLogTailer::default();
+        let hist = tailer.poll_entries_in(&dir);
+        assert_eq!(hist.len(), 1);
+        assert!(hist[0].is_selected);
+        assert!(!hist[0].is_live_event, "Initial startup backfill must NOT auto-activate deck");
+
+        // Live appended selection during session
+        let live_append = "\
+I 12:05:00.000 Finding Game With Deck:\n\
+I 12:05:00.001 ### Live Deck\n\
+I 12:05:00.002 # Deck ID: 1002\n\
+I 12:05:00.003 AAECAf0EBMABoIoE8dMEvO0EDfyeBP+iBPuiBMagBI2yBKqYBeDDBf3EBfPyBfGABoWOBgAA\n";
+        fs::write(&decks_log, format!("{}{}", initial, live_append)).unwrap();
+        let live = tailer.poll_entries_in(&dir);
+        assert_eq!(live.len(), 1);
+        assert!(live[0].is_selected);
+        assert!(live[0].is_live_event, "Newly appended live selection MUST activate deck");
 
         let _ = fs::remove_dir_all(&dir);
     }

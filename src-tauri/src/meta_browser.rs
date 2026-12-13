@@ -5,8 +5,8 @@ use crate::meta_script::{
 };
 use crate::models::{
     class_display_zh, default_meta_last_url, Deck, MetaActionToast, MetaArchetypeItem,
-    MetaBrowserStatus, MetaDeckItem, MetaDecksSnapshot, MetaTierSnapshot, ResolvedDeckCard,
-    SideboardGroup,
+    MetaBrowserStatus, MetaDeckItem, MetaDecksSnapshot, MetaTierSnapshot, MulliganCardStat,
+    MulliganGuide, MulliganLookupResult, ResolvedDeckCard, SideboardGroup,
 };
 use crate::{app_data_root, resolve_deck_hero_class, AppState};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -84,6 +84,14 @@ pub enum ParsedMetaAction {
     MetaTierSnapshot {
         data_b64: String,
     },
+    MulliganSnapshot {
+        data_b64: String,
+    },
+    MulliganError {
+        req_id: String,
+        cf: bool,
+        message: String,
+    },
 }
 
 /// Parse `hsbuddy-action://` messages sent from the isolated child WebView.
@@ -142,6 +150,34 @@ pub fn parse_hsbuddy_action(url: &Url) -> Option<ParsedMetaAction> {
             }
             None
         }
+        "mulligan-snapshot" => {
+            for (k, v) in url.query_pairs() {
+                if k == "d" && !v.is_empty() {
+                    return Some(ParsedMetaAction::MulliganSnapshot {
+                        data_b64: v.into_owned(),
+                    });
+                }
+            }
+            None
+        }
+        "mulligan-error" => {
+            let mut req_id = String::new();
+            let mut cf = false;
+            let mut message = String::new();
+            for (k, v) in url.query_pairs() {
+                match k.as_ref() {
+                    "reqId" => req_id = v.into_owned(),
+                    "cf" => cf = v == "1" || v.eq_ignore_ascii_case("true"),
+                    "msg" => message = v.into_owned(),
+                    _ => {}
+                }
+            }
+            Some(ParsedMetaAction::MulliganError {
+                req_id,
+                cf,
+                message,
+            })
+        }
         _ => None,
     }
 }
@@ -159,6 +195,12 @@ pub fn validate_and_extract_code(
 #[derive(Debug, Deserialize)]
 struct RawSnapshotPayload {
     u: Option<String>,
+    #[serde(default)]
+    cid: Option<String>,
+    #[serde(default)]
+    idx: Option<usize>,
+    #[serde(default)]
+    tot: Option<usize>,
     items: Vec<RawExtractedDeck>,
 }
 
@@ -177,13 +219,372 @@ struct RawExtractedDeck {
     d: Option<u32>,
     #[serde(default)]
     u: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMulliganCard {
+    d: u32,
+    #[serde(default)]
+    m: Option<f64>,
+    #[serde(default)]
+    ms: u32,
+    #[serde(default)]
+    r: Option<f64>,
+    #[serde(default)]
+    rs: u32,
+    #[serde(default)]
+    n: Option<f64>,
+    #[serde(default)]
+    ns: u32,
+    #[serde(default)]
+    k: Option<f64>,
+    #[serde(default)]
+    ks: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMulliganPayload {
+    #[serde(default)]
+    u: Option<String>,
+    #[serde(default)]
+    did: Option<String>,
+    #[serde(default)]
+    arch: Option<String>,
+    #[serde(default)]
+    fmt: Option<u32>,
+    #[serde(default)]
+    rk: Option<String>,
+    #[serde(default)]
+    cm: Option<String>,
+    #[serde(default)]
+    opp: Option<String>,
+    #[serde(default, rename = "reqId")]
+    req_id: Option<String>,
+    #[serde(default)]
+    cards: Vec<RawMulliganCard>,
+}
+
+static MULLIGAN_WAITERS: once_cell::sync::Lazy<
+    std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<MulliganGuide, String>>>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+static LIVE_MULLIGAN_COOLDOWN: once_cell::sync::Lazy<
+    std::sync::Mutex<HashMap<(String, u32, String, String, String), Instant>>,
+> = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub fn normalize_mulligan_rank(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "top_legend" => "top_legend",
+        "top_5k" => "top_5k",
+        "legend" => "legend",
+        "diamond_4to1" => "diamond_4to1",
+        "bronze_plat" => "bronze_plat",
+        "all" => "all",
+        _ => "diamond_to_legend",
+    }
+}
+
+/// Extract numeric HSGuru deck ID (e.g. `43673340`) from a raw ID, `/deck/43673340`, or
+/// `/card-stats?deck_id=43673340&format=2`.
+pub fn extract_hsguru_deck_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() >= 4 && trimmed.len() <= 12 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Some(trimmed.to_string());
+    }
+    if let Ok(url) = Url::parse(trimmed) {
+        for (k, v) in url.query_pairs() {
+            if (k == "deck_id" || k == "highlight_deck")
+                && v.len() >= 4
+                && v.len() <= 12
+                && v.chars().all(|c| c.is_ascii_digit())
+            {
+                return Some(v.into_owned());
+            }
+        }
+        if let Some(segs) = url.path_segments() {
+            let parts: Vec<&str> = segs.collect();
+            for win in parts.windows(2) {
+                if win[0].eq_ignore_ascii_case("deck")
+                    && win[1].len() >= 4
+                    && win[1].len() <= 12
+                    && win[1].chars().all(|c| c.is_ascii_digit())
+                {
+                    return Some(win[1].to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract HSGuru archetype query parameter if user pasted an archetype card-stats URL.
+pub fn extract_hsguru_archetype(raw: &str) -> Option<String> {
+    let url = Url::parse(raw.trim()).ok()?;
+    for (k, v) in url.query_pairs() {
+        if k == "archetype" && !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+pub fn build_mulligan_source_key(
+    deck_id_num: Option<&str>,
+    archetype: Option<&str>,
+) -> Option<String> {
+    if let Some(did) = deck_id_num.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("deck:{}", did));
+    }
+    if let Some(arch) = archetype.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("arch:{}", arch));
+    }
+    None
+}
+
+/// Construct an official HSGuru `/card-stats` URL for a given deck/archetype, format, rank bracket,
+/// coin state, and optional opponent class.
+pub fn build_card_stats_url(
+    deck_id_num: Option<&str>,
+    archetype: Option<&str>,
+    format: u32,
+    rank_bracket: &str,
+    coin_mode: &str,
+    opponent_class: &str,
+) -> Option<String> {
+    let mut url = Url::parse("https://www.hsguru.com/card-stats").ok()?;
+    let rank = normalize_mulligan_rank(rank_bracket);
+    {
+        let mut qp = url.query_pairs_mut();
+        if let Some(did) = deck_id_num.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("deck_id", did);
+        } else if let Some(arch) = archetype.map(str::trim).filter(|s| !s.is_empty()) {
+            qp.append_pair("archetype", arch);
+        } else {
+            return None;
+        }
+        qp.append_pair("format", if format == 1 { "1" } else { "2" });
+        qp.append_pair("rank", rank);
+        match coin_mode {
+            "first" => {
+                qp.append_pair("player_has_coin", "no");
+            }
+            "coin" => {
+                qp.append_pair("player_has_coin", "yes");
+            }
+            _ => {}
+        }
+        let opp_up = opponent_class.trim().to_uppercase();
+        if !opp_up.is_empty() && opp_up != "ALL" && opp_up != "NEUTRAL" {
+            qp.append_pair("opponent_class", &opp_up);
+        }
+    }
+    Some(url.to_string())
+}
+
+pub fn decode_mulligan_snapshot_payload(
+    data_b64: &str,
+    card_db: &CardDb,
+) -> Result<(Option<String>, MulliganGuide), String> {
+    let raw_bytes = URL_SAFE_NO_PAD
+        .decode(data_b64.trim())
+        .map_err(|e| format!("Mulligan base64 decode error: {}", e))?;
+    let payload: RawMulliganPayload = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| format!("Mulligan JSON decode error: {}", e))?;
+
+    let deck_id_num = payload
+        .did
+        .as_deref()
+        .and_then(extract_hsguru_deck_id)
+        .or_else(|| payload.u.as_deref().and_then(extract_hsguru_deck_id));
+    let archetype = payload
+        .arch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| payload.u.as_deref().and_then(extract_hsguru_archetype));
+    let source_key = build_mulligan_source_key(deck_id_num.as_deref(), archetype.as_deref())
+        .ok_or_else(|| "Mulligan payload missing deck_id and archetype".to_string())?;
+
+    let format = if payload.fmt == Some(1) { 1 } else { 2 };
+    let rank_bracket = normalize_mulligan_rank(payload.rk.as_deref().unwrap_or("")).to_string();
+    let coin_mode = match payload.cm.as_deref() {
+        Some("first") => "first".to_string(),
+        Some("coin") => "coin".to_string(),
+        _ => "all".to_string(),
+    };
+    let opponent_class = payload
+        .opp
+        .as_deref()
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ALL".to_string());
+
+    let mut cards: Vec<MulliganCardStat> = payload
+        .cards
+        .into_iter()
+        .filter(|c| c.d > 0)
+        .map(|c| {
+            let info = card_db.get_by_dbf(c.d);
+            MulliganCardStat {
+                dbf_id: c.d,
+                card_id: info
+                    .map(|i| i.card_id.clone())
+                    .unwrap_or_else(|| format!("DBF_{}", c.d)),
+                name: info
+                    .map(|i| i.name.clone())
+                    .unwrap_or_else(|| format!("卡牌 #{}", c.d)),
+                cost: info.map(|i| i.cost).unwrap_or(0),
+                mulligan_impact: c.m,
+                mulligan_samples: c.ms,
+                drawn_impact: c.r,
+                drawn_samples: c.rs,
+                not_drawn_impact: c.n,
+                not_drawn_samples: c.ns,
+                kept_impact: c.k,
+                kept_samples: c.ks,
+            }
+        })
+        .collect();
+
+    cards.sort_by(|a, b| {
+        b.mulligan_impact
+            .unwrap_or(f64::NEG_INFINITY)
+            .partial_cmp(&a.mulligan_impact.unwrap_or(f64::NEG_INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cost.cmp(&b.cost))
+    });
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    Ok((
+        payload.req_id,
+        MulliganGuide {
+            source_key,
+            deck_id_num,
+            archetype,
+            format,
+            rank_bracket,
+            coin_mode,
+            opponent_class,
+            source_url: payload.u.unwrap_or_default(),
+            cards,
+            fetched_at: now,
+        },
+    ))
+}
+
+/// Match a local deck (even if tweaked by 2-4 tech cards) to the best HSGuru deck/archetype
+/// present in the cached `MetaDecksSnapshot`.
+pub fn match_deck_to_hsguru(
+    deck: &Deck,
+    snapshot: &MetaDecksSnapshot,
+) -> (Option<String>, Option<String>) {
+    // 1. Exact deck code match
+    if let Some(exact) = snapshot.decks.iter().find(|d| d.deck_code == deck.deck_code) {
+        let did = exact
+            .hsguru_deck_id
+            .clone()
+            .or_else(|| exact.deck_url.as_deref().and_then(extract_hsguru_deck_id));
+        let arch = if !exact.raw_name.trim().is_empty() {
+            Some(exact.raw_name.trim().to_string())
+        } else {
+            None
+        };
+        if did.is_some() || arch.is_some() {
+            return (did, arch);
+        }
+    }
+
+    // 2. Card multiset overlap (mainboard >= 22 cards shared in same class & format)
+    let mut local_counts: HashMap<u32, u32> = HashMap::new();
+    for c in &deck.cards {
+        if c.sideboard_owner.is_none() {
+            *local_counts.entry(c.dbf_id).or_insert(0) += c.count;
+        }
+    }
+    if local_counts.is_empty() {
+        return (None, None);
+    }
+
+    let mut best: Option<(u32, Option<String>, Option<String>)> = None;
+    for meta in &snapshot.decks {
+        if !meta.hero_class.eq_ignore_ascii_case(&deck.hero_class) || meta.format != deck.format {
+            continue;
+        }
+        let did = meta
+            .hsguru_deck_id
+            .clone()
+            .or_else(|| meta.deck_url.as_deref().and_then(extract_hsguru_deck_id));
+        let arch = if !meta.raw_name.trim().is_empty() {
+            Some(meta.raw_name.trim().to_string())
+        } else {
+            None
+        };
+        if did.is_none() && arch.is_none() {
+            continue;
+        }
+        let mut overlap = 0u32;
+        for c in &meta.cards {
+            if let Some(&lc) = local_counts.get(&c.dbf_id) {
+                overlap += lc.min(c.count);
+            }
+        }
+        if overlap >= 22 {
+            let better = best
+                .as_ref()
+                .map(|(b_ov, _, _)| overlap > *b_ov)
+                .unwrap_or(true);
+            if better {
+                best = Some((overlap, did, arch));
+            }
+        }
+    }
+
+    match best {
+        Some((_, did, arch)) => (did, arch),
+        None => (None, None),
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct RawMetaTierPayload {
     u: Option<String>,
+    #[serde(default)]
+    cid: Option<String>,
+    #[serde(default)]
+    idx: Option<usize>,
+    #[serde(default)]
+    tot: Option<usize>,
     items: Vec<RawExtractedArchetype>,
 }
+
+struct DeckChunkBatch {
+    cid: String,
+    source_url: String,
+    total_chunks: usize,
+    chunks: HashMap<usize, Vec<MetaDeckItem>>,
+}
+
+struct TierChunkBatch {
+    cid: String,
+    source_url: String,
+    total_chunks: usize,
+    chunks: HashMap<usize, Vec<MetaArchetypeItem>>,
+}
+
+static DECK_CHUNK_BATCH: once_cell::sync::Lazy<std::sync::Mutex<Option<DeckChunkBatch>>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
+static TIER_CHUNK_BATCH: once_cell::sync::Lazy<std::sync::Mutex<Option<TierChunkBatch>>> =
+    once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
 
 #[derive(Debug, Deserialize)]
 struct RawExtractedArchetype {
@@ -276,7 +677,67 @@ fn normalize_tier(raw_tier: Option<&str>, winrate: Option<f64>) -> String {
 }
 
 /// Decode Base64URL `/meta` archetype tier payload from `meta_inject.js`,
-/// translating archetype names into Chinese and grouping cleanly into T1–T4 tiers.
+pub fn decode_meta_tier_payload_with_chunks(
+    data_b64: &str,
+    card_db: &CardDb,
+) -> Result<MetaTierSnapshot, String> {
+    let raw_bytes = URL_SAFE_NO_PAD
+        .decode(data_b64.trim())
+        .map_err(|e| format!("Meta tier base64 decode error: {}", e))?;
+    let payload: RawMetaTierPayload = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| format!("Meta tier JSON decode error: {}", e))?;
+    let chunk_meta = payload
+        .cid
+        .clone()
+        .zip(payload.idx)
+        .zip(payload.tot)
+        .filter(|((_, _), tot)| *tot > 1);
+    let snap = decode_raw_meta_tier_payload(payload, card_db);
+
+    if let Some(((cid, idx), tot)) = chunk_meta {
+        let mut guard = TIER_CHUNK_BATCH.lock().unwrap();
+        let needs_reset = guard
+            .as_ref()
+            .map(|b| b.cid != cid || b.total_chunks != tot)
+            .unwrap_or(true);
+        if needs_reset {
+            *guard = Some(TierChunkBatch {
+                cid,
+                source_url: snap.source_url.clone(),
+                total_chunks: tot,
+                chunks: HashMap::new(),
+            });
+        }
+        let batch = guard.as_mut().unwrap();
+        batch.chunks.insert(idx, snap.archetypes);
+        let mut merged: Vec<MetaArchetypeItem> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for i in 0..batch.total_chunks {
+            if let Some(list) = batch.chunks.get(&i) {
+                for a in list {
+                    if seen.insert(a.id.clone()) {
+                        merged.push(a.clone());
+                    }
+                }
+            }
+        }
+        let out = MetaTierSnapshot {
+            source_url: batch.source_url.clone(),
+            format: snap.format,
+            cf_challenge: false,
+            updated_at: snap.updated_at,
+            archetypes: merged,
+        };
+        if batch.chunks.len() >= batch.total_chunks {
+            *guard = None;
+        }
+        return Ok(out);
+    }
+
+    Ok(snap)
+}
+
+/// translating archetype names into Chinese.
 pub fn decode_meta_tier_payload(
     data_b64: &str,
     card_db: &CardDb,
@@ -286,6 +747,13 @@ pub fn decode_meta_tier_payload(
         .map_err(|e| format!("Meta tier base64 decode error: {}", e))?;
     let payload: RawMetaTierPayload = serde_json::from_slice(&raw_bytes)
         .map_err(|e| format!("Meta tier JSON decode error: {}", e))?;
+    Ok(decode_raw_meta_tier_payload(payload, card_db))
+}
+
+fn decode_raw_meta_tier_payload(
+    payload: RawMetaTierPayload,
+    card_db: &CardDb,
+) -> MetaTierSnapshot {
 
     let source_url = payload
         .u
@@ -327,13 +795,13 @@ pub fn decode_meta_tier_payload(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    Ok(MetaTierSnapshot {
+    MetaTierSnapshot {
         source_url,
         format,
         cf_challenge: false,
         updated_at: now,
         archetypes,
-    })
+    }
 }
 
 fn rarity_dust(rarity: &str) -> u32 {
@@ -528,6 +996,66 @@ pub fn translate_archetype_name(
     trimmed.to_string()
 }
 
+/// Decode Base64URL snapshot payload (with optional C6 multi-chunk reassembly).
+pub fn decode_snapshot_payload_with_chunks(
+    data_b64: &str,
+    card_db: &CardDb,
+) -> Result<MetaDecksSnapshot, String> {
+    let raw_bytes = URL_SAFE_NO_PAD
+        .decode(data_b64.trim())
+        .map_err(|e| format!("Snapshot base64 decode error: {}", e))?;
+    let payload: RawSnapshotPayload = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| format!("Snapshot JSON decode error: {}", e))?;
+    let chunk_meta = payload
+        .cid
+        .clone()
+        .zip(payload.idx)
+        .zip(payload.tot)
+        .filter(|((_, _), tot)| *tot > 1);
+    let snap = decode_raw_snapshot_payload(payload, card_db);
+
+    if let Some(((cid, idx), tot)) = chunk_meta {
+        let mut guard = DECK_CHUNK_BATCH.lock().unwrap();
+        let needs_reset = guard
+            .as_ref()
+            .map(|b| b.cid != cid || b.total_chunks != tot)
+            .unwrap_or(true);
+        if needs_reset {
+            *guard = Some(DeckChunkBatch {
+                cid,
+                source_url: snap.source_url.clone(),
+                total_chunks: tot,
+                chunks: HashMap::new(),
+            });
+        }
+        let batch = guard.as_mut().unwrap();
+        batch.chunks.insert(idx, snap.decks);
+        let mut merged: Vec<MetaDeckItem> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for i in 0..batch.total_chunks {
+            if let Some(list) = batch.chunks.get(&i) {
+                for d in list {
+                    if seen.insert(d.deck_code.clone()) {
+                        merged.push(d.clone());
+                    }
+                }
+            }
+        }
+        let out = MetaDecksSnapshot {
+            source_url: batch.source_url.clone(),
+            cf_challenge: false,
+            updated_at: snap.updated_at,
+            decks: merged,
+        };
+        if batch.chunks.len() >= batch.total_chunks {
+            *guard = None;
+        }
+        return Ok(out);
+    }
+
+    Ok(snap)
+}
+
 /// Decode Base64URL snapshot payload from `meta_inject.js`, strictly validating each deck code
 /// and hydrating all 30+ cards, sideboards, mana curves, dust costs, and Chinese names locally via `CardDb`.
 pub fn decode_snapshot_payload(data_b64: &str, card_db: &CardDb) -> Result<MetaDecksSnapshot, String> {
@@ -536,6 +1064,10 @@ pub fn decode_snapshot_payload(data_b64: &str, card_db: &CardDb) -> Result<MetaD
         .map_err(|e| format!("Snapshot base64 decode error: {}", e))?;
     let payload: RawSnapshotPayload = serde_json::from_slice(&raw_bytes)
         .map_err(|e| format!("Snapshot JSON decode error: {}", e))?;
+    Ok(decode_raw_snapshot_payload(payload, card_db))
+}
+
+fn decode_raw_snapshot_payload(payload: RawSnapshotPayload, card_db: &CardDb) -> MetaDecksSnapshot {
 
     let mut seen_codes: HashSet<String> = HashSet::new();
     let mut decks: Vec<MetaDeckItem> = Vec::new();
@@ -629,6 +1161,11 @@ pub fn decode_snapshot_payload(data_b64: &str, card_db: &CardDb) -> Result<MetaD
 
         let name_zh = translate_archetype_name(&item.n, &hero_class, decoded.format, card_db);
         let dust_cost = item.d.filter(|&d| d > 0).unwrap_or(computed_dust);
+        let hsguru_deck_id = item
+            .id
+            .as_deref()
+            .and_then(extract_hsguru_deck_id)
+            .or_else(|| item.u.as_deref().and_then(extract_hsguru_deck_id));
 
         decks.push(MetaDeckItem {
             id: clean_code.clone(),
@@ -642,6 +1179,7 @@ pub fn decode_snapshot_payload(data_b64: &str, card_db: &CardDb) -> Result<MetaD
             avg_turns: item.t,
             dust_cost,
             deck_url: item.u,
+            hsguru_deck_id,
             total_cards,
             mana_curve,
             cards,
@@ -654,12 +1192,12 @@ pub fn decode_snapshot_payload(data_b64: &str, card_db: &CardDb) -> Result<MetaD
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    Ok(MetaDecksSnapshot {
+    MetaDecksSnapshot {
         source_url: payload.u.unwrap_or_else(default_meta_last_url),
         cf_challenge: false,
         updated_at: now,
         decks,
-    })
+    }
 }
 
 /// Native helper: copy a validated deck code (with Chinese name comment) to clipboard
@@ -726,14 +1264,40 @@ pub async fn import_meta_deck(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
+    let (meta_deck_id, meta_archetype) = {
+        let snap = state.meta_decks.lock().unwrap();
+        snap.decks
+            .iter()
+            .find(|d| d.deck_code == clean_code)
+            .map(|d| {
+                (
+                    d.hsguru_deck_id
+                        .clone()
+                        .or_else(|| d.deck_url.as_deref().and_then(extract_hsguru_deck_id)),
+                    if !d.raw_name.trim().is_empty() {
+                        Some(d.raw_name.trim().to_string())
+                    } else {
+                        None
+                    },
+                )
+            })
+            .unwrap_or((None, None))
+    };
+
     let (deck, updated_existing) = {
         let storage = state.storage.lock().unwrap();
         let existing = storage.list_decks().unwrap_or_default();
         let matched = existing.iter().find(|d| d.deck_code == clean_code);
-        let (id, created_at, updated_existing) = if let Some(old) = matched {
-            (old.id.clone(), old.created_at, true)
+        let (id, created_at, old_did, old_arch, updated_existing) = if let Some(old) = matched {
+            (
+                old.id.clone(),
+                old.created_at,
+                old.hsguru_deck_id.clone(),
+                old.hsguru_archetype.clone(),
+                true,
+            )
         } else {
-            (Uuid::new_v4().to_string(), now, false)
+            (Uuid::new_v4().to_string(), now, None, None, false)
         };
         let deck = Deck {
             id,
@@ -744,6 +1308,8 @@ pub async fn import_meta_deck(
             cards: decoded.cards,
             created_at,
             updated_at: now,
+            hsguru_deck_id: meta_deck_id.or(old_did),
+            hsguru_archetype: meta_archetype.or(old_arch),
         };
         storage.upsert_deck(&deck)?;
         (deck, updated_existing)
@@ -751,36 +1317,45 @@ pub async fn import_meta_deck(
 
     let deck_id = deck.id.clone();
 
-    if set_active {
-        {
+    let in_game_locked = state.game_state.lock().unwrap().in_game;
+    let actually_activated = set_active && !in_game_locked;
+
+    if actually_activated {
+        let updated_settings = {
             let mut s = state.settings.lock().unwrap();
             s.active_deck_id = Some(deck_id.clone());
             let storage_guard = state.storage.lock();
             if let Ok(storage) = storage_guard {
                 let _ = storage.save_settings(&s);
             }
-        }
+            s.clone()
+        };
         let snap = {
             let db = state.card_db.read().await;
             let mut gs = state.game_state.lock().unwrap();
             gs.set_active_deck(Some(deck));
             gs.snapshot(&db)
         };
+        let _ = app.emit("overlay-settings-updated", &updated_settings);
         let _ = app.emit("game-state-updated", &snap);
     }
 
     let _ = app.emit("decks-updated", ());
     let toast = MetaActionToast {
         kind: "import".to_string(),
-        title: if set_active {
+        title: if actually_activated {
             format!("已导入并设为追踪《{}》", final_name)
+        } else if set_active && in_game_locked {
+            format!("已导入《{}》（对局中暂未切换追踪）", final_name)
         } else if updated_existing {
             format!("已更新卡组《{}》", final_name)
         } else {
             format!("已导入卡组《{}》", final_name)
         },
-        message: if set_active {
+        message: if actually_activated {
             "对局开始后右侧浮窗将自动追踪该套牌".to_string()
+        } else if set_active && in_game_locked {
+            "卡组已保存至卡组库；为保证战绩归属准确，请在本局结束后切换追踪卡组".to_string()
         } else {
             "已静默保存至卡组库，可继续浏览或一键设为当前追踪卡组".to_string()
         },
@@ -828,7 +1403,7 @@ async fn handle_hsbuddy_action(app: AppHandle, parsed: ParsedMetaAction) {
             let state = app.state::<AppState>();
             let decoded_res = {
                 let db = state.card_db.read().await;
-                decode_snapshot_payload(&data_b64, &db)
+                decode_snapshot_payload_with_chunks(&data_b64, &db)
             };
             if let Ok(snapshot) = decoded_res {
                 {
@@ -843,7 +1418,7 @@ async fn handle_hsbuddy_action(app: AppHandle, parsed: ParsedMetaAction) {
             let state = app.state::<AppState>();
             let decoded_res = {
                 let db = state.card_db.read().await;
-                decode_meta_tier_payload(&data_b64, &db)
+                decode_meta_tier_payload_with_chunks(&data_b64, &db)
             };
             if let Ok(snapshot) = decoded_res {
                 {
@@ -854,7 +1429,527 @@ async fn handle_hsbuddy_action(app: AppHandle, parsed: ParsedMetaAction) {
                 let _ = app.emit("meta-tiers-updated", &snapshot);
             }
         }
+        ParsedMetaAction::MulliganSnapshot { data_b64 } => {
+            let state = app.state::<AppState>();
+            let decoded_res = {
+                let db = state.card_db.read().await;
+                decode_mulligan_snapshot_payload(&data_b64, &db)
+            };
+            match decoded_res {
+                Ok((req_id, guide)) => {
+                    if let Ok(storage) = state.storage.lock() {
+                        if let Err(e) = storage.upsert_mulligan_guide(&guide) {
+                            crate::app_log::error(
+                                "mulligan",
+                                format!("Failed to persist mulligan guide: {}", e),
+                            );
+                        }
+                    }
+                    if let Some(rid) = req_id {
+                        if let Some(tx) = MULLIGAN_WAITERS.lock().unwrap().remove(&rid) {
+                            let _ = tx.send(Ok(guide.clone()));
+                        }
+                    }
+                    let _ = app.emit("mulligan-guide-updated", &guide);
+                }
+                Err(e) => {
+                    crate::app_log::warn("mulligan", format!("Decode mulligan payload failed: {}", e));
+                }
+            }
+        }
+        ParsedMetaAction::MulliganError {
+            req_id,
+            cf,
+            message,
+        } => {
+            if cf {
+                let state = app.state::<AppState>();
+                {
+                    state.meta_decks.lock().unwrap().cf_challenge = true;
+                    state.meta_tiers.lock().unwrap().cf_challenge = true;
+                }
+                let _ = app.emit("meta-cf-state", true);
+            }
+            if !req_id.is_empty() {
+                if let Some(tx) = MULLIGAN_WAITERS.lock().unwrap().remove(&req_id) {
+                    let _ = tx.send(Err(if message.is_empty() {
+                        "获取留牌数据失败".to_string()
+                    } else {
+                        message
+                    }));
+                }
+            }
+        }
     }
+}
+
+/// Fetch a single HSGuru `/card-stats` URL using the user's already-authenticated embedded WebView session.
+pub async fn fetch_card_stats_via_webview(
+    app: &AppHandle,
+    target_url: &str,
+) -> Result<MulliganGuide, String> {
+    let parsed = Url::parse(target_url).map_err(|e| format!("URL 无效: {}", e))?;
+    if !is_hsguru_page_url(&parsed) {
+        return Err("仅支持从驴子网（hsguru.com）获取留牌数据".to_string());
+    }
+
+    // Ensure embedded WebView exists (hidden off-screen if user hasn't opened Meta tab yet)
+    if app.get_webview(META_WEBVIEW_LABEL).is_none() {
+        sync_meta_webview(app, false, 0.0, 0.0, 0.0, 0.0, true).await?;
+        // Give the initial page a brief moment to boot and inject `__HSBUDDY_META__`
+        tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+    }
+
+    let wv = app
+        .get_webview(META_WEBVIEW_LABEL)
+        .ok_or_else(|| "内置环境浏览器未就绪，请先打开「环境卡组」页面".to_string())?;
+
+    let req_id = Uuid::new_v4().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<MulliganGuide, String>>();
+    MULLIGAN_WAITERS
+        .lock()
+        .unwrap()
+        .insert(req_id.clone(), tx);
+
+    let req_json = serde_json::to_string(&req_id).map_err(|e| e.to_string())?;
+    let url_json = serde_json::to_string(target_url).map_err(|e| e.to_string())?;
+    let js = format!(
+        "(function(){{ if(window.__HSBUDDY_META__ && window.__HSBUDDY_META__.fetchCardStats){{ window.__HSBUDDY_META__.fetchCardStats({},{}); }} else {{ window.location.href='hsbuddy-action://mulligan-error?reqId='+encodeURIComponent({})+'&cf=1&msg='+encodeURIComponent('请先在「环境卡组」页面完成一次加载或 Cloudflare 验证'); }} }})();",
+        req_json, url_json, req_json
+    );
+
+    if let Err(e) = wv.eval(&js) {
+        MULLIGAN_WAITERS.lock().unwrap().remove(&req_id);
+        return Err(format!("调用内置浏览器拉取失败: {}", e));
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(12), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("留牌数据请求意外中断".to_string()),
+        Err(_) => {
+            MULLIGAN_WAITERS.lock().unwrap().remove(&req_id);
+            Err("拉取留牌数据超时（请先在「环境卡组」页面确认已完成 Cloudflare 验证）".to_string())
+        }
+    }
+}
+
+/// Resolve (and auto-link if possible) HSGuru `(deck_id_num, archetype)` for a local `Deck`.
+fn resolve_and_persist_deck_hsguru(
+    app: &AppHandle,
+    deck: &Deck,
+) -> (Option<String>, Option<String>) {
+    if deck.hsguru_deck_id.is_some() || deck.hsguru_archetype.is_some() {
+        return (deck.hsguru_deck_id.clone(), deck.hsguru_archetype.clone());
+    }
+    let state = app.state::<AppState>();
+    let matched = {
+        let snap = state.meta_decks.lock().unwrap();
+        match_deck_to_hsguru(deck, &snap)
+    };
+    if matched.0.is_some() || matched.1.is_some() {
+        if let Ok(storage) = state.storage.lock() {
+            let _ = storage.update_deck_hsguru_link(
+                &deck.id,
+                matched.0.as_deref(),
+                matched.1.as_deref(),
+            );
+        }
+        let _ = app.emit("decks-updated", ());
+    }
+    matched
+}
+
+/// Bind a local deck to a user-provided HSGuru deck ID, `/deck/<id>` URL, or `/card-stats` URL.
+pub async fn link_deck_hsguru(
+    app: &AppHandle,
+    deck_id: &str,
+    raw_input: &str,
+) -> Result<Deck, String> {
+    let state = app.state::<AppState>();
+    let trimmed = raw_input.trim();
+    let (did, arch) = if trimmed.is_empty() {
+        (None, None)
+    } else {
+        let parsed_did = extract_hsguru_deck_id(trimmed);
+        let parsed_arch = extract_hsguru_archetype(trimmed);
+        if parsed_did.is_none() && parsed_arch.is_none() {
+            return Err("无法识别驴子网 ID 或链接（支持纯数字 ID、/deck/43673340 或 /card-stats?... 链接）".to_string());
+        }
+        (parsed_did, parsed_arch)
+    };
+
+    let updated = {
+        let storage = state.storage.lock().unwrap();
+        storage.update_deck_hsguru_link(deck_id, did.as_deref(), arch.as_deref())?;
+        storage
+            .get_deck(deck_id)?
+            .ok_or_else(|| "卡组不存在".to_string())?
+    };
+    // Keep active_deck in GameState synced with the new HSGuru metadata
+    {
+        let mut gs = state.game_state.lock().unwrap();
+        if gs.active_deck.as_ref().map(|d| d.id.as_str()) == Some(deck_id) {
+            gs.active_deck = Some(updated.clone());
+        }
+    }
+    let _ = app.emit("decks-updated", ());
+    Ok(updated)
+}
+
+/// Sync Overall + Going First + With Coin mulligan guides for a local deck and cache them in SQLite.
+pub async fn sync_deck_mulligan(
+    app: &AppHandle,
+    deck_id: &str,
+    include_coin_splits: bool,
+    rank_bracket: Option<String>,
+) -> Result<Vec<MulliganGuide>, String> {
+    let state = app.state::<AppState>();
+    let rank = {
+        let fallback = state.settings.lock().unwrap().mulligan_rank.clone();
+        normalize_mulligan_rank(rank_bracket.as_deref().unwrap_or(&fallback)).to_string()
+    };
+    let deck = {
+        let storage = state.storage.lock().unwrap();
+        storage
+            .get_deck(deck_id)?
+            .ok_or_else(|| "卡组不存在".to_string())?
+    };
+
+    let (did, arch) = resolve_and_persist_deck_hsguru(app, &deck);
+    if did.is_none() && arch.is_none() {
+        return Err("该卡组尚未关联驴子网 ID：请先在「环境卡组」浏览或导入对应卡组，或在下方点击「绑定驴子网ID」粘贴链接/数字ID".to_string());
+    }
+
+    let modes: &[&str] = if include_coin_splits {
+        &["all", "first", "coin"]
+    } else {
+        &["all"]
+    };
+
+    let mut fetched = Vec::new();
+    let mut first_err: Option<String> = None;
+
+    for (idx, &mode) in modes.iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        }
+        let Some(url) = build_card_stats_url(
+            did.as_deref(),
+            arch.as_deref(),
+            deck.format,
+            &rank,
+            mode,
+            "ALL",
+        ) else {
+            continue;
+        };
+        match fetch_card_stats_via_webview(app, &url).await {
+            Ok(guide) => {
+                // If HSGuru's card-stats page revealed the official archetype, persist it onto the deck
+                if deck.hsguru_archetype.is_none() {
+                    if let Some(ref discovered_arch) = guide.archetype {
+                        if let Ok(storage) = state.storage.lock() {
+                            let _ = storage.update_deck_hsguru_link(
+                                &deck.id,
+                                did.as_deref(),
+                                Some(discovered_arch.as_str()),
+                            );
+                        }
+                        let _ = app.emit("decks-updated", ());
+                    }
+                }
+                fetched.push(guide);
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.clone());
+                }
+                // Stop immediately on Cloudflare verification errors instead of repeating requests
+                if e.contains("Cloudflare") || e.contains("验证") {
+                    break;
+                }
+            }
+        }
+    }
+
+    if fetched.is_empty() {
+        return Err(first_err.unwrap_or_else(|| "未能获取到留牌数据".to_string()));
+    }
+    Ok(fetched)
+}
+
+/// Instant (0ms) local SQLite lookup for a deck's best cached MulliganGuide, with optional
+/// silent background live-fetch for the exact `(rank_bracket, coin_mode, opponent_class)` matchup during Mulligan.
+pub async fn lookup_mulligan_guide_for_deck(
+    app: &AppHandle,
+    deck_id: &str,
+    format_override: Option<u32>,
+    rank_bracket: Option<String>,
+    coin_mode: &str,
+    opponent_class: &str,
+    allow_live_fetch: bool,
+) -> Result<MulliganLookupResult, String> {
+    let state = app.state::<AppState>();
+    let rank = {
+        let fallback = state.settings.lock().unwrap().mulligan_rank.clone();
+        normalize_mulligan_rank(rank_bracket.as_deref().unwrap_or(&fallback)).to_string()
+    };
+    let deck = {
+        let storage = state.storage.lock().unwrap();
+        storage.get_deck(deck_id)?
+    };
+    let Some(deck) = deck else {
+        return Ok(MulliganLookupResult {
+            guide: None,
+            exact_match: false,
+            refreshing_matchup: false,
+            linked_source_key: None,
+        });
+    };
+
+    let (did, arch) = resolve_and_persist_deck_hsguru(app, &deck);
+    let mut source_keys = Vec::new();
+    if let Some(ref d) = did {
+        source_keys.push(format!("deck:{}", d));
+    }
+    if let Some(ref a) = arch {
+        source_keys.push(format!("arch:{}", a));
+    }
+    let linked_source_key = source_keys.first().cloned();
+    if source_keys.is_empty() {
+        return Ok(MulliganLookupResult {
+            guide: None,
+            exact_match: false,
+            refreshing_matchup: false,
+            linked_source_key: None,
+        });
+    }
+
+    let fmt = format_override.unwrap_or(deck.format);
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let opp_up = opponent_class.trim().to_uppercase();
+    let has_specific_opp = !opp_up.is_empty() && opp_up != "ALL" && opp_up != "NEUTRAL";
+
+    let (guide, exact_match, deck_exact_cached, arch_exact_cached, base_all_cached) = {
+        let storage = state.storage.lock().unwrap();
+        let (g, exact) =
+            storage.find_best_mulligan_guide(&source_keys, fmt, &rank, coin_mode, opponent_class)?;
+        let deck_cached = if has_specific_opp {
+            if let Some(ref d) = did {
+                storage
+                    .get_mulligan_guide(&format!("deck:{}", d), fmt, &rank, coin_mode, &opp_up)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let arch_cached = if has_specific_opp {
+            if let Some(ref a) = arch {
+                storage
+                    .get_mulligan_guide(&format!("arch:{}", a), fmt, &rank, coin_mode, &opp_up)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let base_cached = if let Some(primary) = source_keys.first() {
+            storage
+                .get_mulligan_guide(primary, fmt, &rank, coin_mode, "ALL")
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        (g, exact, deck_cached, arch_cached, base_cached)
+    };
+
+    let is_fresh = |g: &Option<MulliganGuide>| {
+        g.as_ref()
+            .map(|x| now_ts.saturating_sub(x.fetched_at) <= 24 * 3600)
+            .unwrap_or(false)
+    };
+
+    let webview_ready_and_clean = app.get_webview(META_WEBVIEW_LABEL).is_some()
+        && !state.meta_decks.lock().unwrap().cf_challenge;
+
+    let mut refreshing_matchup = false;
+    if allow_live_fetch && webview_ready_and_clean {
+        let need_deck_fetch = has_specific_opp && did.is_some() && !is_fresh(&deck_exact_cached);
+        let deck_is_reliable = deck_exact_cached
+            .as_ref()
+            .map(crate::storage::Storage::guide_has_reliable_samples)
+            .unwrap_or(false);
+        let need_arch_fetch =
+            has_specific_opp && arch.is_some() && !deck_is_reliable && !is_fresh(&arch_exact_cached);
+        let need_base_fetch = !is_fresh(&base_all_cached)
+            && guide
+                .as_ref()
+                .map(|g| !crate::storage::Storage::guide_has_reliable_samples(g))
+                .unwrap_or(true);
+
+        if need_deck_fetch || need_arch_fetch || need_base_fetch {
+            let target_key = if need_deck_fetch {
+                format!("deck:{}", did.as_deref().unwrap_or(""))
+            } else if need_arch_fetch {
+                format!("arch:{}", arch.as_deref().unwrap_or(""))
+            } else {
+                format!("base:{}", source_keys.first().map(|s| s.as_str()).unwrap_or(""))
+            };
+            let cooldown_key = (
+                target_key,
+                fmt,
+                rank.clone(),
+                coin_mode.to_string(),
+                if has_specific_opp { opp_up.clone() } else { "ALL".to_string() },
+            );
+            let should_fetch = {
+                let mut map = LIVE_MULLIGAN_COOLDOWN.lock().unwrap();
+                let recent = map
+                    .get(&cooldown_key)
+                    .map(|t| t.elapsed() < std::time::Duration::from_secs(300))
+                    .unwrap_or(false);
+                if !recent {
+                    map.insert(cooldown_key, Instant::now());
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fetch {
+                let deck_url = if need_deck_fetch {
+                    build_card_stats_url(did.as_deref(), None, fmt, &rank, coin_mode, &opp_up)
+                } else {
+                    None
+                };
+                let arch_for_bg = arch.clone();
+                let deck_id_bg = deck.id.clone();
+                let did_bg = did.clone();
+                let rank_bg = rank.clone();
+                let coin_bg = coin_mode.to_string();
+                let opp_bg = opp_up.clone();
+                let app_bg = app.clone();
+                if deck_url.is_some() || need_arch_fetch || need_base_fetch {
+                    refreshing_matchup = true;
+                    tauri::async_runtime::spawn(async move {
+                        let mut resolved_arch = arch_for_bg;
+                        let mut reliable_found = deck_is_reliable;
+                        let mut did_any_fetch = false;
+                        if let Some(url) = deck_url {
+                            did_any_fetch = true;
+                            match fetch_card_stats_via_webview(&app_bg, &url).await {
+                                Ok(fetched) => {
+                                    if resolved_arch.is_none() {
+                                        if let Some(ref discovered) = fetched.archetype {
+                                            resolved_arch = Some(discovered.clone());
+                                            let st = app_bg.state::<AppState>();
+                                            if let Ok(storage) = st.storage.lock() {
+                                                let _ = storage.update_deck_hsguru_link(
+                                                    &deck_id_bg,
+                                                    did_bg.as_deref(),
+                                                    Some(discovered.as_str()),
+                                                );
+                                            };
+                                        }
+                                    }
+                                    reliable_found =
+                                        crate::storage::Storage::guide_has_reliable_samples(
+                                            &fetched,
+                                        );
+                                }
+                                Err(e) => {
+                                    crate::app_log::warn(
+                                        "mulligan",
+                                        format!(
+                                            "Background deck matchup mulligan fetch skipped/failed: {}",
+                                            e
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        if has_specific_opp && !reliable_found {
+                            if let Some(ref arch_name) = resolved_arch {
+                                if let Some(arch_url) = build_card_stats_url(
+                                    None,
+                                    Some(arch_name.as_str()),
+                                    fmt,
+                                    &rank_bg,
+                                    &coin_bg,
+                                    &opp_bg,
+                                ) {
+                                    if did_any_fetch {
+                                        tokio::time::sleep(std::time::Duration::from_millis(350))
+                                            .await;
+                                    }
+                                    did_any_fetch = true;
+                                    match fetch_card_stats_via_webview(&app_bg, &arch_url).await {
+                                        Ok(fetched) => {
+                                            reliable_found =
+                                                crate::storage::Storage::guide_has_reliable_samples(
+                                                    &fetched,
+                                                );
+                                        }
+                                        Err(e) => {
+                                            crate::app_log::warn(
+                                                "mulligan",
+                                                format!(
+                                                    "Background archetype matchup mulligan fetch skipped/failed: {}",
+                                                    e
+                                                ),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // If user switched to a new rank bracket without cached all-class fallback yet
+                        // and the specific matchup still lacked reliable samples, fetch (coin_mode, ALL) too.
+                        if need_base_fetch && !reliable_found {
+                            if let Some(base_url) = build_card_stats_url(
+                                did_bg.as_deref(),
+                                resolved_arch.as_deref(),
+                                fmt,
+                                &rank_bg,
+                                &coin_bg,
+                                "ALL",
+                            ) {
+                                if did_any_fetch {
+                                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                                }
+                                if let Err(e) =
+                                    fetch_card_stats_via_webview(&app_bg, &base_url).await
+                                {
+                                    crate::app_log::warn(
+                                        "mulligan",
+                                        format!(
+                                            "Background base mulligan fetch skipped/failed: {}",
+                                            e
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(MulliganLookupResult {
+        guide,
+        exact_match,
+        refreshing_matchup,
+        linked_source_key,
+    })
 }
 
 pub async fn sync_meta_webview(
@@ -1320,5 +2415,156 @@ mod tests {
         assert_eq!(snap.archetypes[1].name_zh, "彩虹死亡骑士");
         assert_eq!(snap.archetypes[1].hero_class, "DEATHKNIGHT");
         assert_eq!(snap.archetypes[1].tier, "T2");
+    }
+
+    #[test]
+    fn test_mulligan_id_extraction_url_builder_and_payload_decode() {
+        assert_eq!(extract_hsguru_deck_id("43673340").as_deref(), Some("43673340"));
+        assert_eq!(
+            extract_hsguru_deck_id("https://www.hsguru.com/deck/43673340?format=2").as_deref(),
+            Some("43673340")
+        );
+        assert_eq!(
+            extract_hsguru_deck_id("https://www.hsguru.com/card-stats?deck_id=43673340&format=2")
+                .as_deref(),
+            Some("43673340")
+        );
+        assert_eq!(
+            extract_hsguru_deck_id("https://www.hsguru.com/deck/AAEBAa0GAA=="),
+            None
+        );
+        assert_eq!(
+            extract_hsguru_archetype(
+                "https://www.hsguru.com/card-stats?archetype=C%27Thun+Druid&format=2"
+            )
+            .as_deref(),
+            Some("C'Thun Druid")
+        );
+
+        let u_exact = build_card_stats_url(
+            Some("43673340"),
+            None,
+            2,
+            "top_5k",
+            "coin",
+            "HUNTER",
+        )
+        .unwrap();
+        assert_eq!(
+            u_exact,
+            "https://www.hsguru.com/card-stats?deck_id=43673340&format=2&rank=top_5k&player_has_coin=yes&opponent_class=HUNTER"
+        );
+        let u_arch = build_card_stats_url(
+            None,
+            Some("C'Thun Druid"),
+            2,
+            "diamond_to_legend",
+            "first",
+            "ALL",
+        )
+        .unwrap();
+        assert_eq!(
+            u_arch,
+            "https://www.hsguru.com/card-stats?archetype=C%27Thun+Druid&format=2&rank=diamond_to_legend&player_has_coin=no"
+        );
+
+        let db = CardDb::new(PathBuf::from("target/test_cache_mulligan"), "zhCN");
+        let payload = serde_json::json!({
+            "reqId": "m-1",
+            "u": "https://www.hsguru.com/card-stats?deck_id=43673340&format=2",
+            "did": "43673340",
+            "arch": "C'Thun Druid",
+            "fmt": 2,
+            "cm": "all",
+            "opp": "ALL",
+            "cards": [
+                { "d": 315, "m": -1.5, "ms": 400, "k": -1.2, "ks": 120, "r": 0.4, "rs": 900 },
+                { "d": 69620, "m": 4.2, "ms": 5653, "k": 4.2, "ks": 5600, "r": 1.1, "rs": 4000 }
+            ]
+        })
+        .to_string();
+        let b64 = URL_SAFE_NO_PAD.encode(payload.as_bytes());
+        let (req_id, guide) = decode_mulligan_snapshot_payload(&b64, &db).unwrap();
+        assert_eq!(req_id.as_deref(), Some("m-1"));
+        assert_eq!(guide.source_key, "deck:43673340");
+        assert_eq!(guide.archetype.as_deref(), Some("C'Thun Druid"));
+        assert_eq!(guide.cards.len(), 2);
+        // Sorted descending by mulligan_impact
+        assert_eq!(guide.cards[0].dbf_id, 69620);
+        assert_eq!(guide.cards[0].mulligan_impact, Some(4.2));
+        assert_eq!(guide.cards[0].mulligan_samples, 5653);
+        assert_eq!(guide.cards[1].dbf_id, 315);
+        assert_eq!(guide.cards[1].mulligan_impact, Some(-1.5));
+    }
+
+    #[test]
+    fn test_match_deck_to_hsguru_by_similarity() {
+        let mut cards = Vec::new();
+        for i in 1..=15 {
+            cards.push(DeckCardEntry {
+                dbf_id: 1000 + i,
+                count: 2,
+                sideboard_owner: None,
+            });
+        }
+        let local = Deck {
+            id: "d-local".into(),
+            name: "测试德".into(),
+            hero_class: "DRUID".into(),
+            format: 2,
+            deck_code: "AAE_LOCAL".into(),
+            cards: cards.clone(),
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        };
+        let meta_cards: Vec<ResolvedDeckCard> = cards
+            .iter()
+            .take(12) // 24 / 30 overlap (>= 22 threshold)
+            .map(|c| ResolvedDeckCard {
+                dbf_id: c.dbf_id,
+                card_id: format!("C_{}", c.dbf_id),
+                name: format!("Card {}", c.dbf_id),
+                cost: 2,
+                rarity: "COMMON".into(),
+                card_class: "DRUID".into(),
+                count: c.count,
+                remaining: c.count as i32,
+                generated: false,
+                text: String::new(),
+                attack: None,
+                health: None,
+                spell_school: None,
+                races: Vec::new(),
+                mechanics: Vec::new(),
+            })
+            .collect();
+        let snap = MetaDecksSnapshot {
+            source_url: "https://www.hsguru.com/decks".into(),
+            cf_challenge: false,
+            updated_at: 100,
+            decks: vec![MetaDeckItem {
+                id: "AAE_META".into(),
+                deck_code: "AAE_META".into(),
+                name_zh: "克苏恩德".into(),
+                raw_name: "C'Thun Druid".into(),
+                hero_class: "DRUID".into(),
+                format: 2,
+                winrate: Some(55.0),
+                games: Some(1000),
+                avg_turns: Some(8.2),
+                dust_cost: 6400,
+                deck_url: Some("https://www.hsguru.com/deck/43673340".into()),
+                hsguru_deck_id: Some("43673340".into()),
+                total_cards: 30,
+                mana_curve: [0; 8],
+                cards: meta_cards,
+                sideboards: Vec::new(),
+            }],
+        };
+        let matched = match_deck_to_hsguru(&local, &snap);
+        assert_eq!(matched.0.as_deref(), Some("43673340"));
+        assert_eq!(matched.1.as_deref(), Some("C'Thun Druid"));
     }
 }

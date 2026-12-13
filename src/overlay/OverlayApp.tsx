@@ -3,13 +3,16 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   Check,
+  ChevronDown,
   Compass,
   Copy,
   Flame,
   GripHorizontal,
   Layers,
   Lock,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Skull,
@@ -20,6 +23,16 @@ import {
   X,
 } from "lucide-react";
 import { api, events } from "../lib/tauri";
+import {
+  MULLIGAN_RANK_OPTIONS,
+  formatGamesCount,
+  formatImpact,
+  formatMulliganScope,
+  getMulliganRankLabel,
+  getMulliganVerdict,
+  impactTextClass,
+  normalizeMulliganRank,
+} from "../lib/mulligan";
 import {
   applyOverlayTheme,
   normalizeOverlayThemeMode,
@@ -38,6 +51,8 @@ import {
   type GameStateSnapshot,
   type GraveyardSnapshot,
   type MechanicCounter,
+  type MulliganCardStat,
+  type MulliganLookupResult,
   type OpponentHandCard,
   type OverlayLayout,
   type PanelPosition,
@@ -338,6 +353,10 @@ export const OverlayApp: React.FC = () => {
   const [dismissedDiscoverKey, setDismissedDiscoverKey] = useState<string | null>(null);
   const [relatedCards, setRelatedCards] = useState<CardInfo[]>([]);
   const [hoveredDiscoverInfo, setHoveredDiscoverInfo] = useState<DiscoverPoolPreview | null>(null);
+  const [mulliganLookup, setMulliganLookup] = useState<MulliganLookupResult | null>(null);
+  const [mulliganRev, setMulliganRev] = useState(0);
+  const [mulliganRankMenuOpen, setMulliganRankMenuOpen] = useState(false);
+  const mulliganLiveAttemptRef = useRef<string | null>(null);
 
   // Sync overlay theme (defaults to graphite dark; supports independent light or follow-main)
   useEffect(() => {
@@ -444,6 +463,24 @@ export const OverlayApp: React.FC = () => {
     relatedCacheRef.current.clear();
   }, [state?.activeDeckId]);
 
+  // C7: Track card DB revision + match changes + async request generation so Discover cache
+  // never serves stale pools across Casual format switches or pre-download empty lookups.
+  const [cardDbVersion, setCardDbVersion] = useState(0);
+  const discoverReqGenRef = useRef(0);
+  const prevInGameRef = useRef(false);
+
+  useEffect(() => {
+    const nowInGame = Boolean(state?.inGame);
+    if (nowInGame && !prevInGameRef.current) {
+      discoverCacheRef.current.clear();
+    }
+    prevInGameRef.current = nowInGame;
+  }, [state?.inGame]);
+
+  useEffect(() => {
+    discoverCacheRef.current.clear();
+  }, [state?.activeDeckId, state?.gameFormat, cardDbVersion]);
+
   // On-demand Discover pool summary when hovering a card in player's hand
   useEffect(() => {
     const showDiscover = settings?.showDiscoverPool ?? true;
@@ -456,25 +493,39 @@ export const OverlayApp: React.FC = () => {
       setHoveredDiscoverInfo(null);
       return;
     }
-    const cacheKey = `${cid}|${state?.playerClass ?? ""}|${state?.gameFormat ?? ""}`;
+    const cacheKey = `${cid}|${state?.playerClass ?? ""}|${state?.gameFormat ?? ""}|${state?.activeDeckId ?? ""}|v${cardDbVersion}`;
     if (discoverCacheRef.current.has(cacheKey)) {
       setHoveredDiscoverInfo(discoverCacheRef.current.get(cacheKey) ?? null);
       return;
     }
+    const reqGen = ++discoverReqGenRef.current;
     let active = true;
     api
       .queryDiscoverPool(cid, state?.playerClass, state?.gameFormat)
       .then((pool) => {
-        discoverCacheRef.current.set(cacheKey, pool);
-        if (active) setHoveredDiscoverInfo(pool);
+        if (reqGen !== discoverReqGenRef.current || !active) return;
+        // Only cache non-empty results so pre-download / transient empty lookups re-query cleanly
+        if (pool) {
+          discoverCacheRef.current.set(cacheKey, pool);
+        }
+        setHoveredDiscoverInfo(pool);
       })
       .catch(() => {
-        if (active) setHoveredDiscoverInfo(null);
+        if (reqGen === discoverReqGenRef.current && active) {
+          setHoveredDiscoverInfo(null);
+        }
       });
     return () => {
       active = false;
     };
-  }, [hovered, settings?.showDiscoverPool, state?.playerClass, state?.gameFormat]);
+  }, [
+    hovered,
+    settings?.showDiscoverPool,
+    state?.playerClass,
+    state?.gameFormat,
+    state?.activeDeckId,
+    cardDbVersion,
+  ]);
 
   // Clear dismissed state when activeDiscoverPool disappears or changes
   useEffect(() => {
@@ -508,6 +559,12 @@ export const OverlayApp: React.FC = () => {
       events.onSettingsUpdated(setSettings),
       events.onRecorderStatus(setRecorderStatus),
       events.onFpsMetrics(setFpsMetrics),
+      events.onCardDbUpdated(() => {
+        setCardDbVersion((v) => v + 1);
+      }),
+      events.onMulliganGuideUpdated(() => {
+        setMulliganRev((v) => v + 1);
+      }),
       events.onCursorPos((cursor) => {
         if (!cursor.inside) {
           setHovered(null);
@@ -607,6 +664,82 @@ export const OverlayApp: React.FC = () => {
   const showCounters = settings?.showCounters ?? true;
   const showDiscoverPool = settings?.showDiscoverPool ?? true;
   const showRelatedCards = settings?.showRelatedCards ?? true;
+  const showMulliganGuide = settings?.showMulliganGuide ?? true;
+  const mulliganRank = normalizeMulliganRank(settings?.mulliganRank);
+
+  const handleSelectMulliganRank = useCallback(async (nextRank: string) => {
+    setMulliganRankMenuOpen(false);
+    try {
+      const updated = await api.setMulliganRank(nextRank);
+      setSettings(updated);
+    } catch (e) {
+      console.error("Failed to switch mulligan rank:", e);
+    }
+  }, []);
+
+  const hasCoinInHand = useMemo(
+    () => (state?.playerHand ?? []).some((c) => c.cardId === "GAME_005"),
+    [state?.playerHand]
+  );
+
+  // Lookup cached mulligan guide (0ms SQLite) + optional silent live matchup fetch during MULLIGAN phase
+  useEffect(() => {
+    if (
+      !showMulliganGuide ||
+      !state?.inGame ||
+      state.phase !== "MULLIGAN" ||
+      !state.activeDeckId
+    ) {
+      if (state?.phase !== "MULLIGAN") {
+        setMulliganLookup(null);
+        setMulliganRankMenuOpen(false);
+        mulliganLiveAttemptRef.current = null;
+      }
+      return;
+    }
+
+    const coinMode: "first" | "coin" =
+      state.wentFirst === false || hasCoinInHand ? "coin" : "first";
+    const oppClass = state.opponentClass ? state.opponentClass.toUpperCase() : "ALL";
+    const formatOverride =
+      state.gameFormat === "WILD" ? 1 : state.gameFormat === "STANDARD" ? 2 : null;
+    const reqKey = `${state.activeDeckId}|${formatOverride ?? "auto"}|${mulliganRank}|${coinMode}|${oppClass}`;
+    const shouldAllowLiveFetch = mulliganLiveAttemptRef.current !== reqKey;
+    if (shouldAllowLiveFetch) {
+      mulliganLiveAttemptRef.current = reqKey;
+    }
+
+    let active = true;
+    api
+      .lookupMulliganGuide(state.activeDeckId, {
+        formatOverride,
+        rankBracket: mulliganRank,
+        coinMode,
+        opponentClass: oppClass,
+        allowLiveFetch: shouldAllowLiveFetch,
+      })
+      .then((res) => {
+        if (active) setMulliganLookup(res);
+      })
+      .catch(() => {
+        if (active) setMulliganLookup(null);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    showMulliganGuide,
+    state?.inGame,
+    state?.phase,
+    state?.activeDeckId,
+    state?.gameFormat,
+    state?.wentFirst,
+    state?.opponentClass,
+    hasCoinInHand,
+    mulliganRank,
+    mulliganRev,
+  ]);
 
   const defaultPlayerAtkPos: PanelPosition = {
     x: Math.max(16, window.innerWidth - 380),
@@ -633,6 +766,10 @@ export const OverlayApp: React.FC = () => {
     x: 272,
     y: Math.max(140, Math.round(window.innerHeight * 0.26)),
   };
+  const defaultMulliganGuidePos: PanelPosition = {
+    x: Math.max(16, Math.round(window.innerWidth / 2 - 210)),
+    y: Math.max(96, Math.round(window.innerHeight * 0.16)),
+  };
 
   const layout: OverlayLayout = settings?.layout
     ? {
@@ -644,6 +781,7 @@ export const OverlayApp: React.FC = () => {
         playerCounters: settings.layout.playerCounters ?? defaultPlayerCountersPos,
         opponentCounters: settings.layout.opponentCounters ?? defaultOpponentCountersPos,
         discoverPool: settings.layout.discoverPool ?? defaultDiscoverPoolPos,
+        mulliganGuide: settings.layout.mulliganGuide ?? defaultMulliganGuidePos,
       }
     : {
         playerDeck: { x: Math.max(16, window.innerWidth - 260), y: 40 },
@@ -657,6 +795,7 @@ export const OverlayApp: React.FC = () => {
         playerCounters: defaultPlayerCountersPos,
         opponentCounters: defaultOpponentCountersPos,
         discoverPool: defaultDiscoverPoolPos,
+        mulliganGuide: defaultMulliganGuidePos,
       };
 
   const handleCopyOpponentId = useCallback(async () => {
@@ -712,6 +851,10 @@ export const OverlayApp: React.FC = () => {
         x: 272,
         y: Math.max(140, Math.round(window.innerHeight * 0.26)),
       },
+      mulliganGuide: {
+        x: Math.max(16, Math.round(window.innerWidth / 2 - 210)),
+        y: Math.max(96, Math.round(window.innerHeight * 0.16)),
+      },
     };
     const next: AppSettings = { ...settings, layout: defaultLayout };
     setSettings(next);
@@ -761,6 +904,30 @@ export const OverlayApp: React.FC = () => {
   const shouldShowDiscoverPanel =
     showDiscoverPool &&
     ((Boolean(activeDiscoverPool) && dismissedDiscoverKey !== discoverKey) || !locked);
+
+  const openingHandCards = useMemo(
+    () => (state?.playerHand ?? []).filter((c) => c.cardId !== "GAME_005"),
+    [state?.playerHand]
+  );
+
+  const mulliganStatIndex = useMemo(() => {
+    const byDbf = new Map<number, MulliganCardStat>();
+    const byCardId = new Map<string, MulliganCardStat>();
+    for (const c of mulliganLookup?.guide?.cards ?? []) {
+      if (c.dbfId > 0) byDbf.set(c.dbfId, c);
+      if (c.cardId) byCardId.set(c.cardId, c);
+    }
+    return { byDbf, byCardId };
+  }, [mulliganLookup]);
+
+  const shouldShowMulliganPanel =
+    showMulliganGuide &&
+    ((Boolean(state?.inGame) &&
+      state?.phase === "MULLIGAN" &&
+      (Boolean(mulliganLookup?.guide && mulliganLookup.guide.cards.length > 0) ||
+        Boolean(mulliganLookup?.refreshingMatchup) ||
+        Boolean(mulliganLookup?.linkedSourceKey))) ||
+      !locked);
 
   const playerCounters = state?.playerCounters ?? [];
   const opponentCounters = state?.opponentCounters ?? [];
@@ -954,6 +1121,9 @@ export const OverlayApp: React.FC = () => {
                 </span>
                 <span className="text-[10px] font-normal text-slate-400">
                   {recorderStatus.fps}fps
+                  {recorderStatus.codec
+                    ? ` · ${recorderStatus.codec === "hevc" ? "HEVC" : "H.264"}`
+                    : ""}
                 </span>
                 {recorderStatus.hasAudio && <Volume2 className="h-3 w-3 text-sky-300" />}
               </>
@@ -1532,6 +1702,49 @@ export const OverlayApp: React.FC = () => {
                 </div>
               </div>
 
+              {/* Opponent Known Deck Cards (Start-of-Game effect cards, removed automatically when played) */}
+              {(state?.opponentKnownDeck?.length ?? 0) > 0 && (
+                <div className="border-b border-white/10 bg-sky-500/[0.06] px-2.5 py-2 shrink-0 space-y-1">
+                  <div className="flex items-center justify-between text-[10px] text-sky-300/95">
+                    <span className="font-semibold">
+                      对手牌库（已知 {state!.opponentKnownDeck!.reduce((s, c) => s + c.count, 0)}）
+                    </span>
+                    <span className="text-[9px] text-slate-400">打出后自动移除</span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {state!.opponentKnownDeck!.map((c) => (
+                      <div
+                        key={`okd-${c.cardId}`}
+                        ref={registerTarget(`okd-${c.cardId}`, {
+                          kind: "card",
+                          cardId: c.cardId,
+                          name: c.name,
+                          cost: c.cost,
+                          text: c.text,
+                        })}
+                        className="relative flex items-center justify-between overflow-hidden rounded-lg border border-sky-400/25 bg-slate-900/75 px-2 py-[3px] text-[11px]"
+                      >
+                        <div
+                          className="pointer-events-none absolute inset-y-0 right-0 w-2/3 opacity-35 bg-cover bg-center"
+                          style={{
+                            backgroundImage: `linear-gradient(to right, var(--ov-card-fade-from, rgba(20,20,24,0.96)) 5%, var(--ov-card-fade-to, rgba(20,20,24,0.16)) 100%), url(${cardTileUrl(c.cardId)})`,
+                          }}
+                        />
+                        <div className="relative flex items-center gap-1.5 min-w-0">
+                          <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded bg-sky-500/35 text-[10px] font-bold text-sky-100">
+                            {c.cost}
+                          </span>
+                          <span className="truncate font-medium text-slate-100">{c.name}</span>
+                        </div>
+                        <span className="relative ml-1 rounded bg-black/50 px-1.5 py-[1px] text-[10px] font-bold text-sky-200">
+                          {c.rarity === "LEGENDARY" ? "★" : `×${c.count}`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Phase 2.3: Opponent Known Top of Deck */}
               {showDeckOrder && (state?.opponentDeckTop?.length ?? 0) > 0 && (
                 <div className="border-b border-amber-400/25 bg-amber-500/10 px-2.5 py-1.5 shrink-0">
@@ -1639,19 +1852,29 @@ export const OverlayApp: React.FC = () => {
             </div>
           </DraggablePanel>
 
-          {/* 4. Board Attack Calculators */}
+          {/* 4. Face-Reachable Board Attack Calculators (C4) */}
           <DraggablePanel
             panelKey="opponentAttack"
             pos={layout.opponentAttack ?? defaultOpponentAtkPos}
             locked={locked}
             scale={scale}
-            title="敌方场攻"
+            title="敌方可打脸场攻"
             onMove={handlePanelMove}
           >
-            <div className="flex items-center gap-2 px-3 py-1.5 min-w-[96px]">
+            <div className="flex items-center gap-2 px-3 py-1.5 min-w-[104px]">
               <Swords className="h-4 w-4 text-rose-400 shrink-0" />
               <div className="leading-tight">
-                <div className="text-[9px] text-slate-400">敌方场攻</div>
+                <div className="flex items-center gap-1 text-[9px] text-slate-400">
+                  <span>敌方打脸</span>
+                  {state?.playerHasTaunt && (
+                    <span
+                      className="rounded bg-amber-500/20 px-1 text-[8px] font-semibold text-amber-300"
+                      title="我方场上有有效嘲讽，阻挡敌方直接打脸"
+                    >
+                      我有嘲讽
+                    </span>
+                  )}
+                </div>
                 <div className="text-base font-extrabold text-rose-300 tabular-nums">
                   {state?.opponentBoardAttack ?? 0}
                 </div>
@@ -1664,13 +1887,23 @@ export const OverlayApp: React.FC = () => {
             pos={layout.playerAttack ?? defaultPlayerAtkPos}
             locked={locked}
             scale={scale}
-            title="我方场攻"
+            title="我方可打脸场攻"
             onMove={handlePanelMove}
           >
-            <div className="flex items-center gap-2 px-3 py-1.5 min-w-[96px]">
+            <div className="flex items-center gap-2 px-3 py-1.5 min-w-[104px]">
               <Swords className="h-4 w-4 text-amber-400 shrink-0" />
               <div className="leading-tight">
-                <div className="text-[9px] text-slate-400">我方场攻</div>
+                <div className="flex items-center gap-1 text-[9px] text-slate-400">
+                  <span>我方打脸</span>
+                  {state?.opponentHasTaunt && (
+                    <span
+                      className="rounded bg-rose-500/25 px-1 text-[8px] font-semibold text-rose-300"
+                      title="敌方场上有有效嘲讽，阻挡我方直接打脸"
+                    >
+                      敌有嘲讽
+                    </span>
+                  )}
+                </div>
                 <div className="flex items-baseline gap-1 tabular-nums">
                   <span className="text-base font-extrabold text-amber-300">
                     {state?.isPlayerTurn
@@ -1820,6 +2053,234 @@ export const OverlayApp: React.FC = () => {
                         </span>
                       </div>
                     ))}
+                  </div>
+                )}
+              </div>
+            </DraggablePanel>
+          )}
+
+          {/* 5.6 Mulligan Guide Panel (HSGuru stats during MULLIGAN phase) */}
+          {shouldShowMulliganPanel && (
+            <DraggablePanel
+              panelKey="mulliganGuide"
+              pos={layout.mulliganGuide ?? defaultMulliganGuidePos}
+              locked={locked}
+              scale={scale}
+              title="起手留牌建议"
+              onMove={handlePanelMove}
+            >
+              <div className="w-[264px] rounded-2xl">
+                <div className="relative border-b border-white/10 px-2.5 py-2 space-y-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <BarChart3 className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                      <span className="text-xs font-bold text-slate-100 truncate">
+                        起手留牌建议
+                      </span>
+                    </div>
+                    <div className="relative shrink-0">
+                      <button
+                        ref={registerInteractiveTarget("mulligan-rank-btn")}
+                        type="button"
+                        onClick={() => setMulliganRankMenuOpen((v) => !v)}
+                        title="切换留牌数据段位"
+                        className="inline-flex items-center gap-0.5 rounded-md border border-white/15 bg-white/10 hover:bg-white/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200 transition cursor-pointer"
+                      >
+                        <span>{getMulliganRankLabel(mulliganRank, true)}</span>
+                        <ChevronDown className="h-2.5 w-2.5 opacity-80" />
+                      </button>
+                      {mulliganRankMenuOpen && (
+                        <div
+                          ref={registerInteractiveTarget("mulligan-rank-menu")}
+                          className="absolute right-0 top-full mt-1 z-40 w-28 rounded-xl border border-white/15 bg-slate-950/95 p-1 shadow-2xl backdrop-blur-xl"
+                        >
+                          {MULLIGAN_RANK_OPTIONS.map((opt) => {
+                            const active = opt.id === mulliganRank;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => handleSelectMulliganRank(opt.id)}
+                                className={`flex w-full items-center justify-between rounded-lg px-2 py-1 text-left text-[10px] transition cursor-pointer ${
+                                  active
+                                    ? "bg-sky-500/25 font-bold text-sky-200"
+                                    : "text-slate-300 hover:bg-white/10 hover:text-white"
+                                }`}
+                              >
+                                <span>{opt.label}</span>
+                                {active && <Check className="h-2.5 w-2.5 text-sky-300" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-1.5 text-[10px]">
+                    {mulliganLookup?.guide ? (
+                      <span className="truncate text-slate-300">
+                        {formatMulliganScope(mulliganLookup.guide)}
+                      </span>
+                    ) : (
+                      <span className="truncate text-slate-400">
+                        {state?.inGame && state.phase === "MULLIGAN"
+                          ? "当前分段暂未缓存"
+                          : "换牌阶段自动显示"}
+                      </span>
+                    )}
+                    {mulliganLookup?.refreshingMatchup && (
+                      <span className="inline-flex items-center gap-1 shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] text-sky-200">
+                        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                        同步中
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {state?.inGame && state.phase === "MULLIGAN" ? (
+                  <div className="p-2 space-y-1.5">
+                    {openingHandCards.length === 0 ? (
+                      <div className="py-3 text-center text-[11px] text-slate-400">
+                        等待读取起手手牌...
+                      </div>
+                    ) : !mulliganLookup?.guide ? (
+                      <div className="py-3 text-center text-[11px] text-sky-200">
+                        {mulliganLookup?.refreshingMatchup
+                          ? `正在拉取「${getMulliganRankLabel(mulliganRank)}」留牌数据...`
+                          : `「${getMulliganRankLabel(mulliganRank)}」暂未缓存，可切换其他段位或在卡组库同步`}
+                      </div>
+                    ) : (
+                      openingHandCards.map((c) => {
+                        const stat =
+                          mulliganStatIndex.byDbf.get(c.dbfId) ??
+                          mulliganStatIndex.byCardId.get(c.cardId);
+                        const verdict = getMulliganVerdict(stat);
+                        const showKeptLine =
+                          stat != null && stat.keptImpact != null && stat.keptSamples >= 20;
+                        return (
+                          <div
+                            key={`mg-${c.cardId}-${c.dbfId}`}
+                            ref={registerTarget(`mg-${c.cardId}-${c.dbfId}`, {
+                              kind: "card",
+                              cardId: c.cardId,
+                              name: c.name,
+                              cost: c.cost,
+                              text: c.text,
+                              isHandCard: true,
+                            })}
+                            className="relative overflow-hidden rounded-xl border border-white/12 bg-slate-900/75 px-2 py-1.5 space-y-1"
+                          >
+                            <div
+                              className="pointer-events-none absolute inset-y-0 right-0 w-2/3 opacity-30 bg-cover bg-center"
+                              style={{
+                                backgroundImage: `linear-gradient(to right, var(--ov-card-fade-from, rgba(20,20,24,0.96)) 5%, var(--ov-card-fade-to, rgba(20,20,24,0.16)) 100%), url(${cardTileUrl(c.cardId)})`,
+                              }}
+                            />
+                            <div className="relative flex items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded bg-sky-500/35 text-[10px] font-bold text-sky-100">
+                                  {c.cost}
+                                </span>
+                                <span className="truncate text-[11px] font-semibold text-slate-100">
+                                  {c.name}
+                                </span>
+                                {c.count > 1 && (
+                                  <span className="shrink-0 rounded bg-white/15 px-1 text-[9px] font-bold text-amber-200">
+                                    ×{c.count}
+                                  </span>
+                                )}
+                              </div>
+                              <span
+                                className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${verdict.overlayBadgeClass}`}
+                              >
+                                {verdict.label}
+                              </span>
+                            </div>
+
+                            <div className="relative pl-6 space-y-0.5 text-[10px] leading-snug">
+                              {stat && stat.mulliganImpact != null ? (
+                                <>
+                                  <div className="text-slate-300">
+                                    起手胜率影响{" "}
+                                    <span
+                                      className={`font-mono font-bold ${impactTextClass(stat.mulliganImpact, true)}`}
+                                    >
+                                      {formatImpact(stat.mulliganImpact)}
+                                    </span>
+                                    <span className="text-slate-400">
+                                      （{formatGamesCount(stat.mulliganSamples)}）
+                                    </span>
+                                  </div>
+                                  {showKeptLine && (
+                                    <div className="text-slate-400">
+                                      主动留牌影响{" "}
+                                      <span
+                                        className={`font-mono font-semibold ${impactTextClass(stat.keptImpact, true)}`}
+                                      >
+                                        {formatImpact(stat.keptImpact)}
+                                      </span>
+                                      <span>（{formatGamesCount(stat.keptSamples)}）</span>
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <div className="text-slate-400">暂无该卡缓存数据</div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                    {mulliganLookup?.guide && !mulliganLookup.exactMatch && (
+                      <div className="pt-0.5 text-center text-[9px] text-slate-400">
+                        当前对阵样本不足，已自动使用 {formatMulliganScope(mulliganLookup.guide)} 数据
+                      </div>
+                    )}
+                    {mulliganLookup?.guide &&
+                      mulliganLookup.exactMatch &&
+                      mulliganLookup.linkedSourceKey?.startsWith("deck:") &&
+                      mulliganLookup.guide.sourceKey.startsWith("arch:") && (
+                        <div className="pt-0.5 text-center text-[9px] text-slate-400">
+                          单套构筑对阵样本不足，已自动使用同原型对阵数据
+                        </div>
+                      )}
+                  </div>
+                ) : (
+                  <div className="p-2 space-y-1.5 text-[11px] text-slate-300">
+                    <div className="rounded-lg border border-white/10 bg-slate-900/60 px-2 py-1.5 space-y-0.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-100">示例：起手核心牌</span>
+                        <span className="rounded border border-emerald-400/45 bg-emerald-500/25 px-1.5 py-0.5 text-[9px] font-bold text-emerald-200">
+                          必留
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-300">
+                        起手胜率影响{" "}
+                        <span className="font-mono font-bold text-emerald-300">+4.2%</span>
+                        <span className="text-slate-400">（5,653局）</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        主动留牌影响{" "}
+                        <span className="font-mono font-semibold text-emerald-300">+4.2%</span>
+                        <span>（3,532局）</span>
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-white/10 bg-slate-900/60 px-2 py-1.5 space-y-0.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-slate-100">示例：高费后期牌</span>
+                        <span className="rounded border border-rose-400/40 bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold text-rose-200">
+                          建议换
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-300">
+                        起手胜率影响{" "}
+                        <span className="font-mono font-bold text-rose-300">-3.8%</span>
+                        <span className="text-slate-400">（1,420局）</span>
+                      </div>
+                    </div>
+                    <div className="text-[10px] text-slate-400">
+                      在「卡组库」同步驴子网留牌数据后，进入换牌阶段自动展示
+                    </div>
                   </div>
                 )}
               </div>

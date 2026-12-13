@@ -356,9 +356,21 @@ export const ReplayVideoModal: React.FC<Props> = ({
                   <div>正在调用 FFmpeg 压缩视频并替换原文件...</div>
                 </div>
               ) : videoError ? (
-                <div className="px-6 text-center text-xs text-rose-300 space-y-2">
-                  <div>{videoError}</div>
-                  <div className="text-zinc-500 break-all">{recording.filePath}</div>
+                <div className="px-6 text-center text-xs text-rose-300 space-y-3 max-w-md">
+                  <div className="leading-relaxed">{videoError}</div>
+                  <div className="text-zinc-500 break-all text-[11px]">{recording.filePath}</div>
+                  <div>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        api.openRecordingFolder(recording.id);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/20 transition"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" /> 打开文件所在目录
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <video
@@ -382,7 +394,9 @@ export const ReplayVideoModal: React.FC<Props> = ({
                   onPause={() => setPlaying(false)}
                   onEnded={() => setPlaying(false)}
                   onError={() =>
-                    setVideoError("无法加载该录像文件，可能已被手动移动或删除。")
+                    setVideoError(
+                      "无法在内置播放器中解码或加载该录像。若文件未被移动且采用了 HEVC (H.265) 编码，可能是系统缺少 HEVC 视频扩展，可点击下方按钮用外部播放器（如 mpv / PotPlayer）观看。"
+                    )
                   }
                 />
               )}

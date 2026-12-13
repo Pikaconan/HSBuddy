@@ -2,6 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppSettings,
+  BnetAccount,
+  BnetPathDetectResult,
+  BnetStatusSnapshot,
+  BnetSwitchResult,
   CardDbStatus,
   CardInfo,
   CursorPosEvent,
@@ -13,6 +17,8 @@ import type {
   FpsMetrics,
   GameStateSnapshot,
   LogConfigStatus,
+  MatchPageResult,
+  MatchQueryFilter,
   MatchRecord,
   MatchStatsOverview,
   MetaActionToast,
@@ -20,8 +26,14 @@ import type {
   MetaDecksSnapshot,
   MetaTierSnapshot,
   MouseWheelEvent,
+  MulliganGuide,
+  MulliganLookupResult,
+  NewsBrowserStatus,
+  NewsFeedSnapshot,
+  NewsSourceId,
   RecorderStatus,
   RecordingInfo,
+  RecordingListItem,
   RecordingStorageSummary,
   ResolvedDeckCard,
 } from "../types/tracker";
@@ -40,7 +52,12 @@ export const api = {
 
   getGameState: () => invoke<GameStateSnapshot>("get_game_state"),
   listMatches: (limit = 100) => invoke<MatchRecord[]>("list_matches", { limit }),
-  deleteMatch: (id: string) => invoke<void>("delete_match", { id }),
+  queryMatches: (filter: MatchQueryFilter) =>
+    invoke<MatchPageResult>("query_matches", { filter }),
+  listRecordingsWithMatch: () =>
+    invoke<RecordingListItem[]>("list_recordings_with_match"),
+  deleteMatch: (id: string, deleteRecording = false) =>
+    invoke<void>("delete_match", { id, deleteRecording }),
   getMatchStats: (gameFormat?: string | null) =>
     invoke<MatchStatsOverview>("get_match_stats", { gameFormat: gameFormat ?? null }),
   getDailyReport: (days = 14, gameFormat?: string | null) =>
@@ -118,6 +135,107 @@ export const api = {
   metaBrowserDestroy: () => invoke<MetaBrowserStatus>("meta_browser_destroy"),
   metaBrowserOpenExternal: () => invoke<void>("meta_browser_open_external"),
   metaBrowserStatus: () => invoke<MetaBrowserStatus>("meta_browser_status"),
+  linkDeckHsguru: (deckId: string, rawInput: string) =>
+    invoke<Deck>("link_deck_hsguru", { deckId, rawInput }),
+  syncDeckMulligan: (deckId: string, includeCoinSplits = true, rankBracket?: string | null) =>
+    invoke<MulliganGuide[]>("sync_deck_mulligan", {
+      deckId,
+      includeCoinSplits,
+      rankBracket: rankBracket ?? null,
+    }),
+  setMulliganRank: (rankBracket: string) =>
+    invoke<AppSettings>("set_mulligan_rank", { rankBracket }),
+  lookupMulliganGuide: (
+    deckId: string,
+    options?: {
+      formatOverride?: number | null;
+      rankBracket?: string | null;
+      coinMode?: "all" | "first" | "coin";
+      opponentClass?: string;
+      allowLiveFetch?: boolean;
+    }
+  ) =>
+    invoke<MulliganLookupResult>("lookup_mulligan_guide", {
+      deckId,
+      formatOverride: options?.formatOverride ?? null,
+      rankBracket: options?.rankBracket ?? null,
+      coinMode: options?.coinMode ?? "all",
+      opponentClass: options?.opponentClass ?? "ALL",
+      allowLiveFetch: options?.allowLiveFetch ?? false,
+    }),
+  listDeckMulliganGuides: (deckId: string, rankBracket?: string | null) =>
+    invoke<MulliganGuide[]>("list_deck_mulligan_guides", {
+      deckId,
+      rankBracket: rankBracket ?? null,
+    }),
+
+  getBnetStatus: () => invoke<BnetStatusSnapshot>("get_bnet_status"),
+  listBnetAccounts: () => invoke<BnetAccount[]>("list_bnet_accounts"),
+  saveCurrentBnetAccount: (options?: {
+    displayName?: string | null;
+    remark?: string | null;
+    closeBnetFirst?: boolean;
+  }) =>
+    invoke<BnetAccount>("save_current_bnet_account", {
+      displayName: options?.displayName ?? null,
+      remark: options?.remark ?? null,
+      closeBnetFirst: options?.closeBnetFirst ?? true,
+    }),
+  switchBnetAccount: (accountId: string, forceIfHsRunning = false) =>
+    invoke<BnetSwitchResult>("switch_bnet_account", {
+      accountId,
+      forceIfHsRunning,
+    }),
+  loginNewBnetAccount: (forceIfHsRunning = false) =>
+    invoke<BnetSwitchResult>("login_new_bnet_account", {
+      forceIfHsRunning,
+    }),
+  updateBnetAccount: (
+    accountId: string,
+    displayName: string,
+    remark?: string | null,
+    region?: string | null
+  ) =>
+    invoke<BnetAccount>("update_bnet_account", {
+      accountId,
+      displayName,
+      remark: remark ?? null,
+      region: region ?? null,
+    }),
+  deleteBnetAccount: (accountId: string) =>
+    invoke<void>("delete_bnet_account", { accountId }),
+  detectBnetPath: (customPath?: string | null) =>
+    invoke<BnetPathDetectResult>("detect_bnet_path", {
+      customPath: customPath ?? null,
+    }),
+  launchBnetClient: () => invoke<void>("launch_bnet_client"),
+
+  getNewsFeed: (source: NewsSourceId, forceRefresh = false) =>
+    invoke<NewsFeedSnapshot>("get_news_feed", { source, forceRefresh }),
+  newsBrowserSync: (
+    visible: boolean,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    url?: string | null
+  ) =>
+    invoke<NewsBrowserStatus>("news_browser_sync", {
+      visible,
+      x,
+      y,
+      width,
+      height,
+      url: url ?? null,
+    }),
+  newsBrowserNavigate: (url: string) =>
+    invoke<NewsBrowserStatus>("news_browser_navigate", { url }),
+  newsBrowserEvalAction: (action: "back" | "forward" | "reload" | "scan") =>
+    invoke<NewsBrowserStatus>("news_browser_eval_action", { action }),
+  newsBrowserDestroy: () => invoke<NewsBrowserStatus>("news_browser_destroy"),
+  newsBrowserOpenExternal: (url?: string | null) =>
+    invoke<void>("news_browser_open_external", { url: url ?? null }),
+  newsBrowserStatus: () => invoke<NewsBrowserStatus>("news_browser_status"),
 
   getRecorderStatus: () => invoke<RecorderStatus>("get_recorder_status"),
   getFpsMetrics: () => invoke<FpsMetrics>("get_fps_metrics"),
@@ -130,11 +248,30 @@ export const api = {
   openRecordingFolder: (recordingId: string) =>
     invoke<void>("open_recording_folder", { recordingId }),
   openRecordingsRoot: () => invoke<void>("open_recordings_root"),
+  writeFrontendLog: (level: "DEBUG" | "INFO" | "WARN" | "ERROR", source: string, message: string) =>
+    invoke<void>("write_frontend_log", { level, source, message }).catch(() => {}),
+  getAppLogPath: () => invoke<string>("get_app_log_path"),
+  openLogsFolder: () => invoke<void>("open_logs_folder"),
   compressRecording: (recordingId: string) =>
     invoke<RecordingInfo>("compress_recording", { recordingId }),
   detectFfmpegPath: (customPath?: string) =>
     invoke<FfmpegDetectResult>("detect_ffmpeg_path", { customPath: customPath ?? null }),
 };
+
+export function installFrontendErrorLogging(windowTag: string): void {
+  window.addEventListener("error", (ev) => {
+    const loc = ev.filename ? ` (${ev.filename}:${ev.lineno}:${ev.colno})` : "";
+    const msg = `${ev.message || "Uncaught error"}${loc}`;
+    void api.writeFrontendLog("ERROR", `${windowTag}-error`, msg);
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason =
+      ev.reason instanceof Error
+        ? `${ev.reason.message}${ev.reason.stack ? ` | ${ev.reason.stack}` : ""}`
+        : String(ev.reason);
+    void api.writeFrontendLog("ERROR", `${windowTag}-rejection`, reason);
+  });
+}
 
 export const events = {
   onGameState: (cb: (snap: GameStateSnapshot) => void): Promise<UnlistenFn> =>
@@ -171,6 +308,14 @@ export const events = {
     listen<MetaTierSnapshot>("meta-tiers-updated", (e) => cb(e.payload)),
   onMetaCfState: (cb: (active: boolean) => void): Promise<UnlistenFn> =>
     listen<boolean>("meta-cf-state", (e) => cb(e.payload)),
+  onMulliganGuideUpdated: (cb: (guide: MulliganGuide) => void): Promise<UnlistenFn> =>
+    listen<MulliganGuide>("mulligan-guide-updated", (e) => cb(e.payload)),
+  onBnetAccountsUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen("bnet-accounts-updated", () => cb()),
+  onNewsFeedUpdated: (cb: (snap: NewsFeedSnapshot) => void): Promise<UnlistenFn> =>
+    listen<NewsFeedSnapshot>("news-feed-updated", (e) => cb(e.payload)),
+  onNewsStatusUpdated: (cb: (status: NewsBrowserStatus) => void): Promise<UnlistenFn> =>
+    listen<NewsBrowserStatus>("news-status-updated", (e) => cb(e.payload)),
 };
 
 export function recordingStreamUrl(recordingId: string): string {

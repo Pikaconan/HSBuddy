@@ -31,6 +31,7 @@ import type {
   FfmpegDetectResult,
   LogConfigStatus,
   OverlayThemeMode,
+  RecordingCodec,
   RecordingQuality,
   RecordingStorageSummary,
   ThemeMode,
@@ -51,24 +52,48 @@ interface Props {
 const QUALITY_OPTIONS: {
   id: RecordingQuality;
   title: string;
-  spec: string;
+  specH264: string;
+  specHevc: string;
   badge?: string;
 }[] = [
   {
     id: "ultra60",
     title: "极高画质",
-    spec: "原生分辨率 · 60fps · 上限 35Mbps (High)",
+    specH264: "原生分辨率 · 60fps · 上限 35Mbps (High)",
+    specHevc: "原生分辨率 · 60fps · 上限 24Mbps (HEVC)",
   },
   {
     id: "native60",
     title: "原生画质",
-    spec: "原生分辨率 · 60fps · 上限 12Mbps",
+    specH264: "原生分辨率 · 60fps · 上限 12Mbps",
+    specHevc: "原生分辨率 · 60fps · 上限 8.5Mbps (HEVC)",
     badge: "默认",
   },
   {
     id: "1080p60",
     title: "1080p 流畅",
-    spec: "1080p · 60fps · 上限 8Mbps",
+    specH264: "1080p · 60fps · 上限 8Mbps",
+    specHevc: "1080p · 60fps · 上限 5.5Mbps (HEVC)",
+  },
+];
+
+const CODEC_OPTIONS: {
+  id: RecordingCodec;
+  title: string;
+  desc: string;
+  badge: string;
+}[] = [
+  {
+    id: "h264",
+    title: "H.264 (AVC)",
+    desc: "最佳兼容性，所有系统与内置播放器直接流畅回放",
+    badge: "默认",
+  },
+  {
+    id: "hevc",
+    title: "HEVC (H.265)",
+    desc: "同画质体积小约 30%，若本机不支持硬编将自动回退 H.264",
+    badge: "更省体积",
   },
 ];
 
@@ -186,6 +211,14 @@ export const SettingsPage: React.FC<Props> = ({
   const [ffmpegDetect, setFfmpegDetect] = useState<FfmpegDetectResult | null>(null);
   const [detectingFfmpeg, setDetectingFfmpeg] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [appLogPath, setAppLogPath] = useState<string>("");
+
+  useEffect(() => {
+    api
+      .getAppLogPath()
+      .then(setAppLogPath)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     setRecordingDirDraft(settings?.recordingDir ?? "");
@@ -251,6 +284,8 @@ export const SettingsPage: React.FC<Props> = ({
   )
     ? settings.recordingQuality
     : "native60";
+
+  const activeCodec: RecordingCodec = settings.recordingCodec === "hevc" ? "hevc" : "h264";
 
   const dirDirty = recordingDirDraft.trim() !== (settings.recordingDir ?? "").trim();
   const ffmpegDirty = ffmpegPathDraft.trim() !== (settings.ffmpegPath ?? "").trim();
@@ -477,7 +512,7 @@ export const SettingsPage: React.FC<Props> = ({
             <div>
               <div className="text-sm font-semibold text-[var(--text-primary)]">对局录屏与回放</div>
               <div className="text-[11px] text-[var(--text-secondary)]">
-                原生窗口捕获 + 游戏进程独占音频，画面不含记牌器浮窗
+                原生窗口捕获 + 全 GPU 零拷贝硬编 + 游戏进程独占音频，画面不含记牌器浮窗
               </div>
             </div>
           </div>
@@ -546,7 +581,50 @@ export const SettingsPage: React.FC<Props> = ({
                       )}
                     </div>
                     <span className="mt-1 text-[11px] text-[var(--text-secondary)]">
-                      {opt.spec}
+                      {activeCodec === "hevc" ? opt.specHevc : opt.specH264}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Video Codec Selector (H.264 / HEVC) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-[var(--text-primary)]">视频编码格式</span>
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                默认优先走 DXGI 全 GPU 零拷贝硬件编码，不兼容显卡自动回退
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {CODEC_OPTIONS.map((opt) => {
+                const selected = activeCodec === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateSettings({ recordingCodec: opt.id })}
+                    className={`flex flex-col items-start rounded-xl border p-3 text-left transition-all ${
+                      selected
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] ring-1 ring-[var(--accent-border)]"
+                        : "border-[var(--border)] bg-[var(--bg-subtle)] hover:border-[var(--border-strong)]"
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between">
+                      <span
+                        className={`text-xs font-semibold ${
+                          selected ? "text-[var(--accent-text)]" : "text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {opt.title}
+                      </span>
+                      <span className="rounded bg-[var(--bg-elevated)] border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                        {opt.badge}
+                      </span>
+                    </div>
+                    <span className="mt-1 text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                      {opt.desc}
                     </span>
                   </button>
                 );
@@ -945,6 +1023,16 @@ export const SettingsPage: React.FC<Props> = ({
                 />
               }
             />
+            <SettingRow
+              title="换牌阶段起手留牌建议（驴子网数据）"
+              description="换牌阶段自动展示手牌的起手胜率影响与保留建议，优先秒开本地缓存并后台静默同步当前对阵职业数据"
+              right={
+                <ToggleSwitch
+                  checked={settings.showMulliganGuide ?? true}
+                  onChange={(v) => updateSettings({ showMulliganGuide: v })}
+                />
+              }
+            />
           </div>
         </div>
       </section>
@@ -1042,6 +1130,39 @@ export const SettingsPage: React.FC<Props> = ({
           </button>
         </section>
       </div>
+
+      {/* 4. Runtime Diagnostic Log */}
+      <section className="apple-card rounded-2xl p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-1">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+              <Activity className="h-4 w-4 text-[var(--accent)]" />
+              HSBuddy 运行诊断日志
+            </div>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              自动记录后端错误、Panic 及前端未捕获/初始化异常（单文件上限 2MB 自动轮转，Release 版同样生效）
+            </p>
+            {appLogPath && (
+              <div
+                className="truncate font-mono text-[11px] text-[var(--text-tertiary)]"
+                title={appLogPath}
+              >
+                {appLogPath}
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              api.openLogsFolder().catch((e) => setMsg(`打开日志目录失败：${String(e)}`))
+            }
+            className="apple-btn-secondary inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            打开日志目录
+          </button>
+        </div>
+      </section>
     </div>
   );
 };

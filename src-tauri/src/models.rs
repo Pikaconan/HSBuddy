@@ -47,6 +47,10 @@ pub struct Deck {
     pub cards: Vec<DeckCardEntry>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub hsguru_deck_id: Option<String>,
+    #[serde(default)]
+    pub hsguru_archetype: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,6 +239,8 @@ pub struct GameStateSnapshot {
     pub game_format: String,
     pub turn: i32,
     pub is_player_turn: bool,
+    #[serde(default)]
+    pub went_first: bool,
     pub turn_seconds_remaining: i32,
     pub turn_duration: i32,
     pub player_name: String,
@@ -255,11 +261,17 @@ pub struct GameStateSnapshot {
     pub draw_prob_two: f64,
     pub opponent_played: Vec<ResolvedDeckCard>,
     pub opponent_hand: Vec<OpponentHandCard>,
+    #[serde(default)]
+    pub opponent_known_deck: Vec<ResolvedDeckCard>,
     pub opponent_deck_count: i32,
     pub opponent_fatigue: i32,
     pub player_board_attack: i32,
     pub player_ready_attack: i32,
     pub opponent_board_attack: i32,
+    #[serde(default)]
+    pub opponent_has_taunt: bool,
+    #[serde(default)]
+    pub player_has_taunt: bool,
     pub active_secrets: Vec<ActiveSecretGroup>,
     pub last_event: String,
     #[serde(default)]
@@ -293,6 +305,7 @@ impl Default for GameStateSnapshot {
             game_format: "STANDARD".to_string(),
             turn: 0,
             is_player_turn: true,
+            went_first: true,
             turn_seconds_remaining: 75,
             turn_duration: 75,
             player_name: "我方".to_string(),
@@ -313,11 +326,14 @@ impl Default for GameStateSnapshot {
             draw_prob_two: 0.0,
             opponent_played: Vec::new(),
             opponent_hand: Vec::new(),
+            opponent_known_deck: Vec::new(),
             opponent_deck_count: 30,
             opponent_fatigue: 0,
             player_board_attack: 0,
             player_ready_attack: 0,
             opponent_board_attack: 0,
+            opponent_has_taunt: false,
+            player_has_taunt: false,
             active_secrets: Vec::new(),
             last_event: "等待对局开始...".to_string(),
             deck_status: DeckStatusSummary::default(),
@@ -373,6 +389,10 @@ pub struct RecorderStatus {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    #[serde(default)]
+    pub codec: String, // "h264" | "hevc" | ""
+    #[serde(default)]
+    pub zero_copy: bool,
     pub last_error: Option<String>,
     pub compressing_id: Option<String>,
 }
@@ -387,6 +407,8 @@ impl Default for RecorderStatus {
             width: 0,
             height: 0,
             fps: 0,
+            codec: String::new(),
+            zero_copy: false,
             last_error: None,
             compressing_id: None,
         }
@@ -432,6 +454,52 @@ pub struct FfmpegDetectResult {
     pub found: bool,
     pub resolved_path: Option<String>,
     pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchQueryFilter {
+    pub game_format: Option<String>,
+    pub deck_id: Option<String>,
+    pub deck_name: Option<String>,
+    pub result: Option<String>,
+    pub since_ts: Option<i64>,
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchDeckOption {
+    pub key: String,
+    pub deck_id: Option<String>,
+    pub label: String,
+    pub player_class: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchPageResult {
+    pub items: Vec<MatchRecord>,
+    pub total_count: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub total_pages: usize,
+    pub deck_options: Vec<MatchDeckOption>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingListItem {
+    pub recording: RecordingInfo,
+    pub match_result: Option<String>,
+    pub game_format: Option<String>,
+    pub deck_name: Option<String>,
+    pub player_class: Option<String>,
+    pub opponent_class: Option<String>,
+    pub opponent_name: Option<String>,
+    pub played_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -619,6 +687,10 @@ fn default_discover_pool_pos() -> PanelPosition {
     PanelPosition { x: 272.0, y: 180.0 }
 }
 
+fn default_mulligan_guide_pos() -> PanelPosition {
+    PanelPosition { x: 340.0, y: 120.0 }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayLayout {
@@ -640,6 +712,8 @@ pub struct OverlayLayout {
     pub opponent_counters: PanelPosition,
     #[serde(default = "default_discover_pool_pos")]
     pub discover_pool: PanelPosition,
+    #[serde(default = "default_mulligan_guide_pos")]
+    pub mulligan_guide: PanelPosition,
 }
 
 impl Default for OverlayLayout {
@@ -656,6 +730,7 @@ impl Default for OverlayLayout {
             player_counters: default_player_counters_pos(),
             opponent_counters: default_opponent_counters_pos(),
             discover_pool: default_discover_pool_pos(),
+            mulligan_guide: default_mulligan_guide_pos(),
         }
     }
 }
@@ -668,12 +743,20 @@ fn default_recording_quality() -> String {
     "native60".to_string()
 }
 
+fn default_recording_codec() -> String {
+    "h264".to_string()
+}
+
 fn default_recording_max_count() -> u32 {
     10
 }
 
 pub fn default_meta_last_url() -> String {
     "https://www.hsguru.com/decks?format=2".to_string()
+}
+
+pub fn default_mulligan_rank() -> String {
+    "diamond_to_legend".to_string()
 }
 
 fn default_theme_mode() -> String {
@@ -701,11 +784,15 @@ pub struct AppSettings {
     #[serde(default)]
     pub active_deck_id: Option<String>,
     #[serde(default)]
+    pub starter_deck_seeded: bool,
+    #[serde(default)]
     pub recording_enabled: bool,
     #[serde(default)]
     pub recording_prompted: bool,
     #[serde(default = "default_recording_quality")]
     pub recording_quality: String, // "ultra60" | "native60" | "1080p60"
+    #[serde(default = "default_recording_codec")]
+    pub recording_codec: String, // "h264" | "hevc"
     #[serde(default = "default_recording_max_count")]
     pub recording_max_count: u32,
     #[serde(default)]
@@ -730,12 +817,22 @@ pub struct AppSettings {
     pub show_discover_pool: bool,
     #[serde(default = "default_true")]
     pub show_related_cards: bool,
+    #[serde(default = "default_true")]
+    pub show_mulligan_guide: bool,
+    #[serde(default = "default_mulligan_rank")]
+    pub mulligan_rank: String,
     #[serde(default = "default_meta_last_url")]
     pub meta_last_url: String,
     #[serde(default = "default_true")]
     pub meta_enhanced_style: bool,
     #[serde(default = "default_true")]
     pub meta_translate_zh: bool,
+    #[serde(default)]
+    pub bnet_exe_path: String,
+    #[serde(default = "default_true")]
+    pub bnet_sync_region: bool,
+    #[serde(default = "default_true")]
+    pub bnet_mask_email: bool,
     pub layout: OverlayLayout,
 }
 
@@ -752,9 +849,11 @@ impl Default for AppSettings {
             clipboard_watch: true,
             auto_follow_hearthstone: true,
             active_deck_id: None,
+            starter_deck_seeded: false,
             recording_enabled: false,
             recording_prompted: false,
             recording_quality: default_recording_quality(),
+            recording_codec: default_recording_codec(),
             recording_max_count: default_recording_max_count(),
             recording_dir: String::new(),
             ffmpeg_path: String::new(),
@@ -767,9 +866,14 @@ impl Default for AppSettings {
             show_counters: true,
             show_discover_pool: true,
             show_related_cards: true,
+            show_mulligan_guide: true,
+            mulligan_rank: default_mulligan_rank(),
             meta_last_url: default_meta_last_url(),
             meta_enhanced_style: true,
             meta_translate_zh: true,
+            bnet_exe_path: String::new(),
+            bnet_sync_region: true,
+            bnet_mask_email: true,
             layout: OverlayLayout::default(),
         }
     }
@@ -816,6 +920,8 @@ pub struct MetaDeckItem {
     pub avg_turns: Option<f64>,
     pub dust_cost: u32,
     pub deck_url: Option<String>,
+    #[serde(default)]
+    pub hsguru_deck_id: Option<String>,
     pub total_cards: u32,
     pub mana_curve: [u32; 8], // 0, 1, 2, 3, 4, 5, 6, 7+
     pub cards: Vec<ResolvedDeckCard>,
@@ -855,6 +961,115 @@ pub struct MetaTierSnapshot {
     pub cf_challenge: bool,
     pub updated_at: i64,
     pub archetypes: Vec<MetaArchetypeItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulliganCardStat {
+    pub dbf_id: u32,
+    pub card_id: String,
+    pub name: String,
+    pub cost: i32,
+    pub mulligan_impact: Option<f64>,
+    pub mulligan_samples: u32,
+    pub drawn_impact: Option<f64>,
+    pub drawn_samples: u32,
+    pub not_drawn_impact: Option<f64>,
+    pub not_drawn_samples: u32,
+    pub kept_impact: Option<f64>,
+    pub kept_samples: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulliganGuide {
+    pub source_key: String,          // "deck:43673340" | "arch:C'Thun Druid"
+    pub deck_id_num: Option<String>, // "43673340"
+    pub archetype: Option<String>,   // "C'Thun Druid"
+    pub format: u32,                 // 2 = Standard, 1 = Wild
+    #[serde(default = "default_mulligan_rank")]
+    pub rank_bracket: String,        // "diamond_to_legend" | "top_legend" | "top_5k" | "legend" | "diamond_4to1" | "bronze_plat" | "all"
+    pub coin_mode: String,           // "all" | "first" | "coin"
+    pub opponent_class: String,      // "ALL" | "HUNTER" | ...
+    pub source_url: String,
+    pub cards: Vec<MulliganCardStat>,
+    pub fetched_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MulliganLookupResult {
+    pub guide: Option<MulliganGuide>,
+    /// True when the returned guide exactly matches requested `(coin_mode, opponent_class)`.
+    pub exact_match: bool,
+    /// True when a background refresh for the exact opponent matchup has been kicked off.
+    pub refreshing_matchup: bool,
+    pub linked_source_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BnetRegionInfo {
+    pub region: String, // e.g. "CN", "US", "EU", "KR", "TW"
+    pub login_address: Option<String>,
+    pub login_tassadar: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BnetAccount {
+    pub id: String,
+    pub account_email: String,
+    pub display_name: String,
+    pub remark: Option<String>,
+    pub region: String,
+    pub login_address: Option<String>,
+    pub login_tassadar: Option<String>,
+    pub sort_order: i32,
+    pub last_switched_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BnetPathDetectResult {
+    pub found: bool,
+    pub resolved_path: Option<String>,
+    pub source: String, // "custom" | "running" | "registry" | "config" | "default" | "not_found"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BnetLiveState {
+    pub config_path: String,
+    pub config_exists: bool,
+    pub current_email: Option<String>,
+    pub saved_account_names: Vec<String>,
+    pub current_region: Option<BnetRegionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BnetStatusSnapshot {
+    pub path_detect: BnetPathDetectResult,
+    pub live_state: BnetLiveState,
+    pub bnet_running: bool,
+    pub hearthstone_running: bool,
+    pub in_game: bool,
+    pub matched_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BnetSwitchResult {
+    pub switched: bool,
+    pub already_current: bool,
+    pub launched: bool,
+    pub message: String,
+    pub cleared_cookie_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -904,6 +1119,49 @@ pub struct DecodedDeckPreview {
     pub resolved_cards: Vec<ResolvedDeckCard>,
     pub total_cards: u32,
     pub suggested_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsItem {
+    pub id: String,
+    pub source: String, // "blizzard" | "iyingdi" | "dashen"
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    pub url: String,
+    #[serde(default)]
+    pub cover_image: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub published_text: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<i64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub metrics: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsFeedSnapshot {
+    pub source: String,
+    pub source_url: String,
+    pub fetch_mode: String, // "http" | "webview" | "cache"
+    pub updated_at: i64,
+    #[serde(default)]
+    pub items: Vec<NewsItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewsBrowserStatus {
+    pub active: bool,
+    pub visible: bool,
+    pub current_url: String,
+    pub page_title: String,
 }
 
 pub fn hero_dbf_to_class(dbf_id: u32) -> &'static str {

@@ -259,12 +259,15 @@ impl CardDb {
     pub fn parse_and_load_json(&mut self, raw: &str) -> Result<usize, String> {
         let parsed: Vec<HsJsonCard> =
             serde_json::from_str(raw).map_err(|e| format!("Invalid HearthstoneJSON: {}", e))?;
-        let mut loaded = 0;
+        let mut cards = Vec::with_capacity(parsed.len());
         for item in parsed {
             let (Some(dbf_id), Some(card_id), Some(name)) = (item.dbf_id, item.id, item.name)
             else {
                 continue;
             };
+            if dbf_id == 0 || card_id.trim().is_empty() || name.trim().is_empty() {
+                continue;
+            }
             let mut races: Vec<String> = item
                 .races
                 .unwrap_or_default()
@@ -297,7 +300,7 @@ impl CardDb {
                 .map(|s| s.trim().to_uppercase())
                 .filter(|s| !s.is_empty() && s != "NONE");
 
-            let info = CardInfo {
+            cards.push(CardInfo {
                 dbf_id,
                 card_id,
                 name,
@@ -315,18 +318,22 @@ impl CardDb {
                 races,
                 classes,
                 referenced_tags,
-            };
+            });
+        }
+        if cards.is_empty() {
+            return Err("HearthstoneJSON 卡牌数据为空或缺少关键字段，已拒绝加载".to_string());
+        }
+        let loaded = cards.len();
+        for info in cards {
             self.insert_card(info);
-            loaded += 1;
         }
         Ok(loaded)
     }
 
     pub async fn sync_from_hearthstonejson(&mut self, locale: &str) -> Result<CardDbStatus, String> {
-        self.locale = locale.to_string();
         let url = format!(
             "https://api.hearthstonejson.com/v1/latest/{}/cards.json",
-            self.locale
+            locale
         );
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(25))
@@ -341,15 +348,46 @@ impl CardDb {
             return Err(format!("HearthstoneJSON HTTP {}", resp.status()));
         }
         let body = resp.text().await.map_err(|e| e.to_string())?;
-        let path = self.cards_cache_path();
-        let _ = fs::create_dir_all(&self.cache_dir);
-        fs::write(&path, &body).map_err(|e| format!("Failed to write cache: {}", e))?;
 
-        self.by_dbf.clear();
-        self.by_id.clear();
-        self.load_seed_cards();
-        self.parse_and_load_json(&body)?;
-        self.source = "hearthstonejson".to_string();
+        // A7: Parse and validate into a temporary CardDb BEFORE touching disk cache or live memory
+        let mut staged = CardDb::new(self.cache_dir.clone(), locale);
+        let loaded = staged.parse_and_load_json(&body)?;
+        if loaded < 500 {
+            return Err(format!(
+                "HearthstoneJSON 全量卡库条数异常（仅 {} 条），已保留原有缓存",
+                loaded
+            ));
+        }
+
+        let path = staged.cards_cache_path();
+        fs::create_dir_all(&self.cache_dir)
+            .map_err(|e| format!("Failed to create cache dir: {}", e))?;
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, &body).map_err(|e| format!("Failed to write temp cache: {}", e))?;
+        if let Err(rename_err) = fs::rename(&tmp_path, &path) {
+            if let Err(copy_err) = fs::copy(&tmp_path, &path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed to commit cache file: {} / {}",
+                    rename_err, copy_err
+                ));
+            }
+            let _ = fs::remove_file(&tmp_path);
+        }
+
+        staged.source = "hearthstonejson".to_string();
+        staged.en_to_zh_names = std::mem::take(&mut self.en_to_zh_names);
+        let unknown_sets = staged.unknown_collectible_sets();
+        if !unknown_sets.is_empty() {
+            crate::app_log::warn(
+                "card_db",
+                format!(
+                    "CardDb sync ({}): detected unrecognized collectible sets {:?} — review STANDARD_SETS ({})",
+                    locale, unknown_sets, STANDARD_ROTATION_VERSION
+                ),
+            );
+        }
+        *self = staged;
         Ok(self.status())
     }
 
@@ -463,15 +501,39 @@ impl CardDb {
     }
 
     pub fn all_secrets_for_class(&self, hero_class: &str, standard_only: bool) -> Vec<CardInfo> {
-        let cls = hero_class.to_uppercase();
+        self.all_secrets_filtered(Some(hero_class), None, standard_only)
+    }
+
+    /// Query collectible secrets with optional hero-class and spell-school filters
+    /// (e.g. Fyrakk the Blazing only casts FIRE spells, narrowing Standard secrets to Explosive Trap).
+    pub fn all_secrets_filtered(
+        &self,
+        hero_class: Option<&str>,
+        spell_school: Option<&str>,
+        standard_only: bool,
+    ) -> Vec<CardInfo> {
+        let cls_up = hero_class.map(|s| s.to_uppercase());
+        let school_up = spell_school.map(|s| s.to_uppercase());
         let mut results: Vec<CardInfo> = self
             .by_id
             .values()
             .filter(|c| {
                 c.collectible
-                    && c.card_class.eq_ignore_ascii_case(&cls)
                     && c.mechanics.iter().any(|m| m.eq_ignore_ascii_case("SECRET"))
                     && (!standard_only || is_standard_set(&c.set))
+                    && cls_up
+                        .as_deref()
+                        .map(|cls| c.card_class.eq_ignore_ascii_case(cls))
+                        .unwrap_or(true)
+                    && school_up
+                        .as_deref()
+                        .map(|sch| {
+                            c.spell_school
+                                .as_deref()
+                                .map(|cs| cs.eq_ignore_ascii_case(sch))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(true)
             })
             .cloned()
             .collect();
@@ -503,6 +565,8 @@ impl CardDb {
             seed_ext(41201, "UNG_020", "火羽精灵", 1, "NEUTRAL", "COMMON", "MINION", "战吼：将一张1/2的元素牌置入你的手牌。", Some(1), Some(2), "CORE", &["BATTLECRY"], true, None, &["ELEMENTAL"], &[]),
             seed_ext(41202, "UNG_020t1", "烈焰元素", 1, "NEUTRAL", "FREE", "MINION", "", Some(1), Some(2), "CORE", &[], false, None, &["ELEMENTAL"], &[]),
             seed_ext(100253, "WW_0700", "孤胆游侠雷诺", 10, "NEUTRAL", "LEGENDARY", "HERO", "战吼：如果你的牌库里没有相同的牌，清空敌方战场。", None, None, "WHIZBANGS_WORKSHOP", &["BATTLECRY"], true, None, &[], &[]),
+            seed_ext(115584, "FIR_959", "火光之龙菲莱克", 9, "NEUTRAL", "LEGENDARY", "MINION", "战吼：施放总法力值消耗为20点的火焰法术（目标随机而定）。", Some(7), Some(7), "EMERALD_DREAM", &["BATTLECRY"], true, None, &["DRAGON"], &[]),
+            seed_ext(120746, "TIME_701", "波涛形塑", 1, "DRUID", "RARE", "SPELL", "从你的牌库中发现一张牌。将其余选项置于牌库底。", None, None, "TIME_TRAVEL", &[], true, Some("NATURE"), &[], &["DISCOVER"]),
             seed_ext(98121, "TTN_454t", "冰霜疫病", 1, "DEATHKNIGHT", "FREE", "SPELL", "抽到时施放。造成2点伤害，你的下一张牌法力值消耗增加（1）点。", None, None, "TITANS", &[], false, Some("FROST"), &[], &[]),
             // Mage cards
             seed_ext(315, "CORE_CS2_029", "火球术", 4, "MAGE", "COMMON", "SPELL", "造成6点伤害。", None, None, "CORE", &[], true, Some("FIRE"), &[], &[]),
@@ -517,7 +581,7 @@ impl CardDb {
             seed_ext(97400, "TTN_075", "诺甘农", 6, "MAGE", "LEGENDARY", "MINION", "泰坦。", Some(3), Some(8), "TITANS", &["TITAN"], true, None, &[], &[]),
             // Mage Secrets
             seed_ext(696070, "CORE_EX1_287", "法术反制", 3, "MAGE", "RARE", "SPELL", "奥秘：当你的对手施放一个法术时，反制该法术。", None, None, "CORE", &["SECRET"], true, Some("ARCANE"), &[], &[]),
-            seed_ext(696071, "CORE_LOOT_101", "爆炸符文", 3, "MAGE", "RARE", "SPELL", "奥秘：在你的对手使用一张随从牌后，对该随从造成6点伤害，超过其生命值的伤害将由敌方英雄承受。", None, None, "CORE", &["SECRET"], true, Some("FIRE"), &[], &[]),
+            seed_ext(696071, "CORE_LOOT_101", "爆炸符文", 3, "MAGE", "RARE", "SPELL", "奥秘：在你的对手使用一张随从牌后，对该随从造成6点伤害，超过其生命值的伤害将由敌方英雄承受。", None, None, "LOOTAPALOOZA", &["SECRET"], true, Some("FIRE"), &[], &[]),
             seed_ext(696072, "CORE_EX1_294", "镜像实体", 3, "MAGE", "COMMON", "SPELL", "奥秘：在你的对手使用一张随从牌后，召唤一个该随从的复制。", None, None, "CORE", &["SECRET"], true, Some("ARCANE"), &[], &[]),
             seed_ext(696073, "CORE_EX1_289", "寒冰护体", 3, "MAGE", "COMMON", "SPELL", "奥秘：当你的英雄受到攻击时，获得8点护甲值。", None, None, "CORE", &["SECRET"], true, Some("FROST"), &[], &[]),
             seed_ext(192, "EX1_295", "寒冰屏障", 3, "MAGE", "EPIC", "SPELL", "奥秘：当你的英雄将要承受致命伤害时，防止这些伤害，并使其在本回合中获得免疫。", None, None, "LEGACY", &["SECRET"], true, Some("FROST"), &[], &[]),
@@ -624,18 +688,91 @@ fn seed_ext(
     }
 }
 
+/// Version metadata for the active Standard rotation table (C5).
+pub const STANDARD_ROTATION_VERSION: &str = "2026-Standard-Pool-v1";
+pub const STANDARD_SETS: &[&str] = &[
+    "CORE",
+    "WHIZBANGS_WORKSHOP",
+    "ISLAND_VACATION",
+    "SPACE",
+    "EMERALD_DREAM",
+    "THE_LOST_CITY",
+    "TIME_TRAVEL",
+    "EVENT",
+];
+
+const KNOWN_NON_STANDARD_SETS: &[&str] = &[
+    "LEGACY",
+    "EXPERT1",
+    "NAXX",
+    "GVG",
+    "BRM",
+    "TGT",
+    "LOE",
+    "OG",
+    "KARA",
+    "GANGS",
+    "UNGORO",
+    "ICECROWN",
+    "LOOTAPALOOZA",
+    "GILNEAS",
+    "BOOMSDAY",
+    "TROLL",
+    "DALARAN",
+    "ULDUM",
+    "DRAGONS",
+    "YEAR_OF_THE_DRAGON",
+    "BLACK_TEMPLE",
+    "DEMON_HUNTER_INITIATE",
+    "SCHOLOMANCE",
+    "DARKMOON_FAIRE",
+    "THE_BARRENS",
+    "STORMWIND",
+    "ALTERAC_VALLEY",
+    "THE_SUNKEN_CITY",
+    "REVENDRETH",
+    "PATH_OF_ARTHAS",
+    "RETURN_OF_THE_LICH_KING",
+    "BATTLE_OF_THE_BANDS",
+    "TITANS",
+    "WILD_WEST",
+    "WONDERS",
+    "VANILLA",
+    "HERO_SKINS",
+    "MISSIONS",
+    "TUTORIAL",
+    "CREDITS",
+    "TB",
+    "BATTLEGROUNDS",
+    "MERCENARIES_DEV",
+    "LETTUCE",
+    "PLACEHOLDER_202204",
+];
+
 pub fn is_standard_set(set: &str) -> bool {
-    matches!(
-        set.to_uppercase().as_str(),
-        "CORE"
-            | "WHIZBANGS_WORKSHOP"
-            | "ISLAND_VACATION"
-            | "SPACE"
-            | "EMERALD_DREAM"
-            | "THE_LOST_CITY"
-            | "TIME_TRAVEL"
-            | "EVENT"
-    )
+    let norm = set.trim().to_uppercase();
+    STANDARD_SETS.iter().any(|&s| s == norm)
+}
+
+impl CardDb {
+    /// Returns collectible expansion set codes present in the loaded database that are neither
+    /// in `STANDARD_SETS` nor in `KNOWN_NON_STANDARD_SETS`, helping detect newly released expansions.
+    pub fn unknown_collectible_sets(&self) -> Vec<String> {
+        let mut unknown: Vec<String> = Vec::new();
+        for info in self.by_dbf.values() {
+            if !info.collectible || info.set.trim().is_empty() {
+                continue;
+            }
+            let norm = info.set.trim().to_uppercase();
+            let known = STANDARD_SETS.iter().any(|&s| s == norm)
+                || KNOWN_NON_STANDARD_SETS.iter().any(|&s| s == norm);
+            if !known && !unknown.contains(&norm) {
+                unknown.push(norm);
+            }
+        }
+        unknown.sort();
+        unknown
+    }
 }
 
 fn strip_html_tags(input: &str) -> String {
@@ -680,5 +817,12 @@ mod tests {
             Some("孤胆游侠雷诺")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_rejects_empty_and_invalid_dataset() {
+        let mut db = CardDb::new(PathBuf::from("target/test_cache_empty"), "zhCN");
+        assert!(db.parse_and_load_json("[]").is_err());
+        assert!(db.parse_and_load_json(r#"[{"dbfId":0,"id":"","name":""}]"#).is_err());
     }
 }

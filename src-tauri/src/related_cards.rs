@@ -140,6 +140,8 @@ mod tests {
             ],
             created_at: 0,
             updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
         };
         let etc_rel = resolve_related_cards("ETC_080", &db, Some(&deck));
         assert_eq!(etc_rel.len(), 2);

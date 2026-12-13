@@ -1,3 +1,5 @@
+pub mod app_log;
+pub mod bnet_account;
 pub mod card_db;
 pub mod counters;
 pub mod deck_code;
@@ -8,6 +10,7 @@ pub mod log_watcher;
 pub mod meta_browser;
 pub mod meta_script;
 pub mod models;
+pub mod news_browser;
 pub mod overlay_win32;
 pub mod parser;
 pub mod recorder;
@@ -18,15 +21,20 @@ pub mod storage;
 use crate::card_db::CardDb;
 use crate::deck_code::{decode_deck_string, extract_deck_code, extract_deck_name_from_text};
 use crate::game_state::GameState;
-use crate::log_watcher::{DecksLogEntry, DecksLogTailer, LoadingScreenTailer, PowerLogTailer};
-use crate::models::{
-    class_display_zh, hero_dbf_to_class, AppSettings, CardDbStatus, CardInfo, CursorPosEvent,
-    DailyReportOverview, Deck, DecodedDeckPreview, DiscoverPoolPreview, FfmpegDetectResult,
-    FpsMetrics, GameStateSnapshot, LogConfigStatus, MatchRecord, MatchStatsOverview,
-    MetaActionToast, MetaBrowserStatus, MetaDecksSnapshot, MetaTierSnapshot, MouseWheelEvent,
-    RecorderStatus, RecordingInfo, RecordingStorageSummary, ResolvedDeckCard,
+use crate::log_watcher::{
+    find_latest_session_dir, DecksLogEntry, DecksLogTailer, LoadingScreenTailer, PowerLogTailer,
 };
-use crate::parser::{parse_power_line, PowerEvent};
+use crate::models::{
+    class_display_zh, hero_dbf_to_class, AppSettings, BnetAccount, BnetPathDetectResult,
+    BnetRegionInfo, BnetStatusSnapshot, BnetSwitchResult, CardDbStatus, CardInfo, CursorPosEvent,
+    DailyReportOverview, Deck, DecodedDeckPreview, DiscoverPoolPreview, FfmpegDetectResult,
+    FpsMetrics, GameStateSnapshot, LogConfigStatus, MatchPageResult, MatchQueryFilter, MatchRecord,
+    MatchStatsOverview, MetaActionToast, MetaBrowserStatus, MetaDecksSnapshot, MetaTierSnapshot,
+    MouseWheelEvent, MulliganGuide, MulliganLookupResult, NewsBrowserStatus, NewsFeedSnapshot,
+    RecorderStatus, RecordingInfo,
+    RecordingListItem, RecordingStorageSummary, ResolvedDeckCard,
+};
+use crate::parser::{parse_log_timestamp_secs, parse_power_line, PowerEvent};
 use crate::recorder::{
     compress_with_ffmpeg, detect_ffmpeg, effective_recording_dir, parse_http_range,
     FpsMonitorManager, RecorderManager,
@@ -47,6 +55,7 @@ pub struct AppState {
     pub recorder: Arc<Mutex<RecorderManager>>,
     pub fps_monitor: Arc<Mutex<FpsMonitorManager>>,
     pub pending_stop_match: Arc<Mutex<Option<(Option<String>, Instant)>>>,
+    pub pending_matches: Arc<Mutex<Vec<MatchRecord>>>,
     pub last_meta_copied_code: Arc<Mutex<Option<(String, Instant)>>>,
     pub meta_decks: Arc<Mutex<MetaDecksSnapshot>>,
     pub meta_tiers: Arc<Mutex<MetaTierSnapshot>>,
@@ -186,6 +195,8 @@ fn sync_decks_from_log(entries: Vec<DecksLogEntry>, state: &AppState, card_db: &
                 cards: decoded.cards,
                 created_at,
                 updated_at: now,
+                hsguru_deck_id: None,
+                hsguru_archetype: None,
             };
 
             if storage.upsert_deck(&deck).is_ok() {
@@ -195,7 +206,7 @@ fn sync_decks_from_log(entries: Vec<DecksLogEntry>, state: &AppState, card_db: &
                 } else {
                     existing.push(deck.clone());
                 }
-                if entry.is_selected {
+                if entry.is_selected && entry.is_live_event {
                     selected_deck = Some(deck);
                 }
             }
@@ -207,20 +218,26 @@ fn sync_decks_from_log(entries: Vec<DecksLogEntry>, state: &AppState, card_db: &
     }
 
     if let Some(deck) = selected_deck {
-        let deck_id = deck.id.clone();
-        {
-            let mut s = state.settings.lock().unwrap();
-            s.active_deck_id = Some(deck_id);
-            if let Ok(storage) = state.storage.lock() {
-                let _ = storage.save_settings(&s);
-            }
+        // Respect B3: never switch tracked deck mid-game via log sync
+        let in_game = state.game_state.lock().unwrap().in_game;
+        if !in_game {
+            let deck_id = deck.id.clone();
+            let updated_settings = {
+                let mut s = state.settings.lock().unwrap();
+                s.active_deck_id = Some(deck_id);
+                if let Ok(storage) = state.storage.lock() {
+                    let _ = storage.save_settings(&s);
+                }
+                s.clone()
+            };
+            let snap = {
+                let mut gs = state.game_state.lock().unwrap();
+                gs.set_active_deck(Some(deck));
+                gs.snapshot(card_db)
+            };
+            let _ = app.emit("overlay-settings-updated", &updated_settings);
+            let _ = app.emit("game-state-updated", &snap);
         }
-        let snap = {
-            let mut gs = state.game_state.lock().unwrap();
-            gs.set_active_deck(Some(deck));
-            gs.snapshot(card_db)
-        };
-        let _ = app.emit("game-state-updated", &snap);
     }
 }
 
@@ -234,20 +251,131 @@ fn format_recording_filename() -> String {
     format!("HSBuddy_{}_{}.mp4", ts, suffix)
 }
 
-async fn finalize_active_recording(
-    app: &AppHandle,
-    match_id: Option<String>,
-) {
-    let state = app.state::<AppState>();
-    let recorder_arc = state.recorder.clone();
-    let stop_res = tokio::task::spawn_blocking(move || {
-        let mut rec = recorder_arc.lock().unwrap();
-        rec.stop()
-    })
-    .await
-    .ok()
-    .flatten();
+/// Safely remove a recording file from disk first (treating NotFound as idempotent success).
+fn remove_file_idempotent(path: &str) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("无法删除录像文件（可能正在播放或被占用）：{}", e)),
+    }
+}
 
+/// Safe retention pruning: re-checks pinned/compressing status, removes file on disk FIRST,
+/// and only deletes the SQLite row once the file is gone so no orphan files or stale rows occur.
+fn prune_unpinned_recordings_safe(state: &AppState, max_keep: usize) {
+    let compressing_id = state
+        .recorder
+        .lock()
+        .ok()
+        .and_then(|r| r.status().compressing_id);
+    let candidates = state
+        .storage
+        .lock()
+        .ok()
+        .and_then(|s| {
+            s.list_prunable_unpinned_recordings(max_keep, compressing_id.as_deref())
+                .ok()
+        })
+        .unwrap_or_default();
+
+    for cand in candidates {
+        // Re-check compressing & pinned status immediately before deleting
+        let is_compressing = state
+            .recorder
+            .lock()
+            .ok()
+            .and_then(|r| r.status().compressing_id)
+            .as_deref()
+            == Some(cand.id.as_str());
+        if is_compressing {
+            continue;
+        }
+        let still_unpinned = state
+            .storage
+            .lock()
+            .ok()
+            .and_then(|s| s.get_recording(&cand.id).ok().flatten())
+            .map(|r| !r.pinned)
+            .unwrap_or(false);
+        if !still_unpinned {
+            continue;
+        }
+        if let Err(e) = remove_file_idempotent(&cand.file_path) {
+            app_log::warn(
+                "recorder",
+                format!("Skip pruning locked recording {}: {}", cand.id, e),
+            );
+            continue;
+        }
+        if let Ok(storage) = state.storage.lock() {
+            if let Err(e) = storage.delete_recording_record(&cand.id) {
+                app_log::error(
+                    "storage",
+                    format!("Failed to delete pruned DB row {}: {}", cand.id, e),
+                );
+            }
+        }
+    }
+}
+
+/// Retry persisting any match records whose initial SQLite insert failed.
+fn flush_pending_matches(state: &AppState, app: Option<&AppHandle>) {
+    let batch: Vec<MatchRecord> = {
+        let mut q = state.pending_matches.lock().unwrap();
+        if q.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *q)
+    };
+    let mut still_failed = Vec::new();
+    let mut any_saved = false;
+    for rec in batch {
+        let res = state
+            .storage
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|s| s.insert_match(&rec));
+        match res {
+            Ok(()) => {
+                any_saved = true;
+            }
+            Err(e) => {
+                app_log::error(
+                    "storage",
+                    format!("Retry save match {} failed: {}", rec.id, e),
+                );
+                still_failed.push(rec);
+            }
+        }
+    }
+    if !still_failed.is_empty() {
+        let mut q = state.pending_matches.lock().unwrap();
+        q.extend(still_failed);
+    }
+    if any_saved {
+        if let Some(app) = app {
+            let _ = app.emit("matches-updated", ());
+        }
+    }
+}
+
+/// Shared one-shot recording finalizer used by both normal match completion and `RunEvent::Exit`.
+/// Atomically claims `pending_stop_match` so immediate exit after match settlement still binds
+/// the recording to its match and runs retention cleanup.
+fn finalize_active_recording_sync(
+    state: &AppState,
+    explicit_match_id: Option<String>,
+    app: Option<&AppHandle>,
+) {
+    let pending_mid = state
+        .pending_stop_match
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .and_then(|(m, _)| m);
+    let match_id = explicit_match_id.or(pending_mid);
+
+    let stop_res = state.recorder.lock().ok().and_then(|mut r| r.stop());
     if let Some(Ok(finished)) = stop_res {
         // Auto-discard very short/invalid matches (< 15s) so they don't consume quota
         if finished.duration_sec < 15.0 {
@@ -273,35 +401,66 @@ async fn finalize_active_recording(
                 created_at: now,
             };
 
-            let max_keep = state.settings.lock().unwrap().recording_max_count as usize;
-            let pruned = {
-                if let Ok(storage) = state.storage.lock() {
-                    let _ = storage.insert_recording(&info);
-                    storage.prune_unpinned_recordings(max_keep).unwrap_or_default()
-                } else {
-                    Vec::new()
+            let max_keep = state
+                .settings
+                .lock()
+                .map(|s| s.recording_max_count as usize)
+                .unwrap_or(5);
+            let insert_res = state
+                .storage
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|s| s.insert_recording(&info));
+            match insert_res {
+                Ok(()) => {
+                    // Only run retention pruning AFTER the new recording is safely persisted!
+                    prune_unpinned_recordings_safe(state, max_keep);
+                    if let Some(app) = app {
+                        let _ = app.emit("matches-updated", ());
+                    }
                 }
-            };
-            // Only remove pruned video files on disk; text match records are preserved
-            for old in pruned {
-                let _ = std::fs::remove_file(&old.file_path);
+                Err(e) => {
+                    app_log::error(
+                        "storage",
+                        format!("Failed to persist recording {}: {}", info.id, e),
+                    );
+                    if let Ok(mut rec) = state.recorder.lock() {
+                        rec.set_error(Some(format!("录像元数据写入失败: {}", e)));
+                    }
+                }
             }
-            let _ = app.emit("matches-updated", ());
         }
     }
 
-    let status = state.recorder.lock().unwrap().status();
-    let _ = app.emit("recorder-status-updated", &status);
+    if let Some(app) = app {
+        if let Ok(rec) = state.recorder.lock() {
+            let status = rec.status();
+            let _ = app.emit("recorder-status-updated", &status);
+        }
+    }
 }
 
+async fn finalize_active_recording(app: &AppHandle, match_id: Option<String>) {
+    let app_clone = app.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let state = app_clone.state::<AppState>();
+        finalize_active_recording_sync(&state, match_id, Some(&app_clone));
+    })
+    .await;
+}
+
+/// Process a single parsed Power.log line.
+/// Returns `true` if the line produced a recognized PowerEvent (so callers can batch UI snapshots).
 fn process_log_line(
     line: &str,
     state: &AppState,
     card_db: &CardDb,
+    saved_decks_cache: &mut Option<Vec<Deck>>,
     app: &AppHandle,
-) -> Option<String> {
-    let event = parse_power_line(line)?;
-    let event_desc = format!("{:?}", event);
+) -> bool {
+    let Some(event) = parse_power_line(line) else {
+        return false;
+    };
     let step_milestone = match &event {
         PowerEvent::TagChange { tag, value, .. } if tag == "STEP" => {
             if value == "BEGIN_MULLIGAN" {
@@ -314,59 +473,78 @@ fn process_log_line(
         }
         _ => None,
     };
-    let saved_decks = state
-        .storage
-        .lock()
-        .ok()
-        .and_then(|s| s.list_decks().ok())
-        .unwrap_or_default();
 
-    let (snapshot, finished_match) = {
+    let log_ts_secs = parse_log_timestamp_secs(line);
+    let (in_game, turn, is_player_turn, finished_match) = {
         let mut gs = state.game_state.lock().unwrap();
-        let rec = gs.apply_event(event, card_db, &saved_decks);
-        let snap = gs.snapshot(card_db);
-        (snap, rec)
+        if let Some(tod) = log_ts_secs {
+            gs.observe_log_timestamp(tod);
+        }
+        // C1 optimization: only query decks from SQLite when active_deck is unbound
+        let decks_slice: &[Deck] = if gs.active_deck.is_some() {
+            &[]
+        } else {
+            let cached = saved_decks_cache.get_or_insert_with(|| {
+                state
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.list_decks().ok())
+                    .unwrap_or_default()
+            });
+            cached.as_slice()
+        };
+        let rec = gs.apply_event(event, card_db, decks_slice);
+        (
+            gs.in_game,
+            (gs.turn + 1) / 2,
+            gs.current_player_id == gs.local_player_id,
+            rec,
+        )
     };
 
     // Only emit turn markers on authoritative STEP milestones (`BEGIN_MULLIGAN` / `MAIN_READY`)
     // where both TURN and CURRENT_PLAYER have already finished updating, avoiding same-timestamp duplicates.
     if let Some(step) = step_milestone {
         if let Ok(rec_mgr) = state.recorder.lock() {
-            if rec_mgr.is_recording() && snapshot.in_game {
+            if rec_mgr.is_recording() && in_game {
                 if step == "BEGIN_MULLIGAN" {
                     rec_mgr.push_marker(0, "MULLIGAN", true, "换牌阶段".to_string());
-                } else if step == "MAIN_READY" && snapshot.turn > 0 {
-                    let side = if snapshot.is_player_turn {
-                        "我方"
-                    } else {
-                        "对手"
-                    };
-                    rec_mgr.push_marker(
-                        snapshot.turn,
-                        "PLAYING",
-                        snapshot.is_player_turn,
-                        format!("T{} {}", snapshot.turn, side),
-                    );
+                } else if step == "MAIN_READY" && turn > 0 {
+                    let side = if is_player_turn { "我方" } else { "对手" };
+                    rec_mgr.push_marker(turn, "PLAYING", is_player_turn, format!("T{} {}", turn, side));
                 }
             }
         }
     }
 
     if let Some(rec) = finished_match {
-        if let Ok(storage) = state.storage.lock() {
-            let _ = storage.insert_match(&rec);
-        }
+        let save_res = state
+            .storage
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|s| s.insert_match(&rec));
         let is_rec = state.recorder.lock().unwrap().is_recording();
         if is_rec {
             // Keep recording 4 more seconds after COMPLETE so victory/explosion animation is captured
             let deadline = Instant::now() + Duration::from_secs(4);
             *state.pending_stop_match.lock().unwrap() = Some((Some(rec.id.clone()), deadline));
         }
-        let _ = app.emit("matches-updated", &rec);
+        match save_res {
+            Ok(()) => {
+                let _ = app.emit("matches-updated", &rec);
+            }
+            Err(e) => {
+                app_log::error(
+                    "storage",
+                    format!("Failed to save match {}: {}", rec.id, e),
+                );
+                state.pending_matches.lock().unwrap().push(rec);
+            }
+        }
     }
 
-    let _ = app.emit("game-state-updated", &snapshot);
-    Some(event_desc)
+    true
 }
 
 // ==================== Tauri Commands ====================
@@ -409,6 +587,8 @@ async fn import_deck(
         cards: preview.cards,
         created_at: now,
         updated_at: now,
+        hsguru_deck_id: None,
+        hsguru_archetype: None,
     };
 
     state.storage.lock().unwrap().upsert_deck(&deck)?;
@@ -463,10 +643,39 @@ async fn delete_deck(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    {
+        let gs = state.game_state.lock().unwrap();
+        if gs.in_game && gs.active_deck.as_ref().map(|d| d.id.as_str()) == Some(&id) {
+            return Err("对局进行中不可删除当前正在追踪的卡组".to_string());
+        }
+    }
     state.storage.lock().unwrap().delete_deck(&id)?;
-    let mut gs = state.game_state.lock().unwrap();
-    if gs.active_deck.as_ref().map(|d| d.id.as_str()) == Some(&id) {
-        gs.set_active_deck(None);
+    let cleared_active = {
+        let mut gs = state.game_state.lock().unwrap();
+        if gs.active_deck.as_ref().map(|d| d.id.as_str()) == Some(&id) {
+            gs.set_active_deck(None);
+            true
+        } else {
+            false
+        }
+    };
+    let updated_settings = {
+        let mut s = state.settings.lock().unwrap();
+        if s.active_deck_id.as_deref() == Some(&id) || cleared_active {
+            s.active_deck_id = None;
+            let _ = state.storage.lock().unwrap().save_settings(&s);
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(s) = updated_settings {
+        let _ = app.emit("overlay-settings-updated", &s);
+    }
+    if cleared_active {
+        let db = state.card_db.read().await;
+        let snap = state.game_state.lock().unwrap().snapshot(&db);
+        let _ = app.emit("game-state-updated", &snap);
     }
     let _ = app.emit("decks-updated", ());
     Ok(())
@@ -478,21 +687,26 @@ async fn set_active_deck(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<GameStateSnapshot, String> {
+    if state.game_state.lock().unwrap().in_game {
+        return Err("对局进行中不可修改追踪卡组，请等待本局结束后再切换".to_string());
+    }
     let deck = match &deck_id {
         Some(id) => state.storage.lock().unwrap().get_deck(id)?,
         None => None,
     };
-    {
+    let updated_settings = {
         let mut s = state.settings.lock().unwrap();
         s.active_deck_id = deck.as_ref().map(|d| d.id.clone());
-        let _ = state.storage.lock().unwrap().save_settings(&s);
-    }
+        state.storage.lock().unwrap().save_settings(&s)?;
+        s.clone()
+    };
     let db = state.card_db.read().await;
     let snap = {
         let mut gs = state.game_state.lock().unwrap();
         gs.set_active_deck(deck);
         gs.snapshot(&db)
     };
+    let _ = app.emit("overlay-settings-updated", &updated_settings);
     let _ = app.emit("game-state-updated", &snap);
     Ok(snap)
 }
@@ -513,11 +727,51 @@ async fn list_matches(
 }
 
 #[tauri::command]
+async fn query_matches(
+    filter: MatchQueryFilter,
+    state: State<'_, AppState>,
+) -> Result<MatchPageResult, String> {
+    state.storage.lock().unwrap().query_matches(&filter)
+}
+
+#[tauri::command]
+async fn list_recordings_with_match(
+    state: State<'_, AppState>,
+) -> Result<Vec<RecordingListItem>, String> {
+    state.storage.lock().unwrap().list_recordings_with_match()
+}
+
+#[tauri::command]
 async fn delete_match(
     id: String,
+    delete_recording: Option<bool>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    if delete_recording.unwrap_or(false) {
+        let attached = state.storage.lock().unwrap().get_recordings_for_match(&id)?;
+        let compressing_id = state.recorder.lock().unwrap().status().compressing_id;
+        for rec in &attached {
+            if compressing_id.as_deref() == Some(rec.id.as_str()) {
+                return Err("该局关联的录像正在压缩中，请等待压缩完成后再删除".to_string());
+            }
+        }
+        for rec in &attached {
+            remove_file_idempotent(&rec.file_path)?;
+            state
+                .storage
+                .lock()
+                .unwrap()
+                .delete_recording_record(&rec.id)?;
+        }
+    } else {
+        // Keep the recording file and make it explicitly visible as unlinked in Recording Manager
+        state
+            .storage
+            .lock()
+            .unwrap()
+            .unlink_recordings_for_match(&id)?;
+    }
     state.storage.lock().unwrap().delete_match(&id)?;
     let _ = app.emit("matches-updated", ());
     Ok(())
@@ -570,16 +824,25 @@ async fn save_settings(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<AppSettings, String> {
-    state.storage.lock().unwrap().save_settings(&settings)?;
-    *state.settings.lock().unwrap() = settings.clone();
+    // B3: `active_deck_id` is exclusively owned by deck-selection commands (`set_active_deck`,
+    // `delete_deck`, `Decks.log`, `meta_import_deck`). Never let a stale theme/layout settings
+    // snapshot overwrite the authoritative `active_deck_id`.
+    let merged = {
+        let mut guard = state.settings.lock().unwrap();
+        let mut next = settings;
+        next.active_deck_id = guard.active_deck_id.clone();
+        state.storage.lock().unwrap().save_settings(&next)?;
+        *guard = next.clone();
+        next
+    };
 
-    apply_main_window_theme(&app, &settings.theme_mode);
+    apply_main_window_theme(&app, &merged.theme_mode);
     if let Some(overlay) = app.get_webview_window("overlay") {
-        let _ = overlay.set_ignore_cursor_events(settings.overlay_locked);
+        let _ = overlay.set_ignore_cursor_events(merged.overlay_locked);
     }
     let _ = meta_browser::eval_meta_action(&app, "sync_config").await;
-    let _ = app.emit("overlay-settings-updated", &settings);
-    Ok(settings)
+    let _ = app.emit("overlay-settings-updated", &merged);
+    Ok(merged)
 }
 
 #[tauri::command]
@@ -900,6 +1163,623 @@ async fn meta_browser_status(app: AppHandle) -> Result<MetaBrowserStatus, String
     meta_browser::get_status(&app).await
 }
 
+#[tauri::command]
+async fn link_deck_hsguru(
+    deck_id: String,
+    raw_input: String,
+    app: AppHandle,
+) -> Result<Deck, String> {
+    meta_browser::link_deck_hsguru(&app, &deck_id, &raw_input).await
+}
+
+#[tauri::command]
+async fn sync_deck_mulligan(
+    deck_id: String,
+    include_coin_splits: Option<bool>,
+    rank_bracket: Option<String>,
+    app: AppHandle,
+) -> Result<Vec<MulliganGuide>, String> {
+    meta_browser::sync_deck_mulligan(
+        &app,
+        &deck_id,
+        include_coin_splits.unwrap_or(true),
+        rank_bracket,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn set_mulligan_rank(
+    rank_bracket: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<AppSettings, String> {
+    let normalized = meta_browser::normalize_mulligan_rank(&rank_bracket).to_string();
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        s.mulligan_rank = normalized;
+        let cloned = s.clone();
+        if let Ok(storage) = state.storage.lock() {
+            let _ = storage.save_settings(&cloned);
+        }
+        cloned
+    };
+    let _ = app.emit("overlay-settings-updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn lookup_mulligan_guide(
+    deck_id: String,
+    format_override: Option<u32>,
+    rank_bracket: Option<String>,
+    coin_mode: Option<String>,
+    opponent_class: Option<String>,
+    allow_live_fetch: Option<bool>,
+    app: AppHandle,
+) -> Result<MulliganLookupResult, String> {
+    meta_browser::lookup_mulligan_guide_for_deck(
+        &app,
+        &deck_id,
+        format_override,
+        rank_bracket,
+        coin_mode.as_deref().unwrap_or("all"),
+        opponent_class.as_deref().unwrap_or("ALL"),
+        allow_live_fetch.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn list_deck_mulligan_guides(
+    deck_id: String,
+    rank_bracket: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<MulliganGuide>, String> {
+    let storage = state.storage.lock().unwrap();
+    let Some(deck) = storage.get_deck(&deck_id)? else {
+        return Ok(Vec::new());
+    };
+    let rank_filter = rank_bracket
+        .as_deref()
+        .map(meta_browser::normalize_mulligan_rank);
+    let mut out = Vec::new();
+    if let Some(ref did) = deck.hsguru_deck_id {
+        out.extend(storage.list_mulligan_guides_for_source(
+            &format!("deck:{}", did),
+            deck.format,
+            rank_filter,
+        )?);
+    }
+    if out.is_empty() {
+        if let Some(ref arch) = deck.hsguru_archetype {
+            out.extend(storage.list_mulligan_guides_for_source(
+                &format!("arch:{}", arch),
+                deck.format,
+                rank_filter,
+            )?);
+        }
+    }
+    Ok(out)
+}
+
+// ==================== Battle.net Account Switcher Commands ====================
+
+#[tauri::command]
+async fn get_bnet_status(state: State<'_, AppState>) -> Result<BnetStatusSnapshot, String> {
+    let custom_path = state.settings.lock().unwrap().bnet_exe_path.clone();
+    let in_game = state.game_state.lock().unwrap().in_game;
+    let accounts = state.storage.lock().unwrap().list_bnet_accounts()?;
+
+    tokio::task::spawn_blocking(move || {
+        let path_detect = bnet_account::detect_bnet_exe_path(if custom_path.trim().is_empty() {
+            None
+        } else {
+            Some(custom_path.as_str())
+        });
+        let install_dir = path_detect
+            .resolved_path
+            .as_deref()
+            .and_then(|p| PathBuf::from(p).parent().map(|d| d.to_path_buf()));
+        let config_path = bnet_account::battle_net_config_path();
+        let live_state = bnet_account::read_live_bnet_state_at(&config_path, install_dir.as_deref())?;
+        let bnet_running = bnet_account::is_bnet_running();
+        let hearthstone_running = overlay_win32::find_hearthstone_hwnd_and_pid().is_some();
+        let matched_account_id = bnet_account::match_saved_account_id(&accounts, &live_state);
+        Ok(BnetStatusSnapshot {
+            path_detect,
+            live_state,
+            bnet_running,
+            hearthstone_running,
+            in_game,
+            matched_account_id,
+        })
+    })
+    .await
+    .map_err(|e| format!("读取战网状态任务失败: {}", e))?
+}
+
+#[tauri::command]
+async fn list_bnet_accounts(state: State<'_, AppState>) -> Result<Vec<BnetAccount>, String> {
+    let custom_path = state.settings.lock().unwrap().bnet_exe_path.clone();
+    let mut accounts = state.storage.lock().unwrap().list_bnet_accounts()?;
+
+    let matched_id = tokio::task::spawn_blocking({
+        let accounts_clone = accounts.clone();
+        move || {
+            let path_detect =
+                bnet_account::detect_bnet_exe_path(if custom_path.trim().is_empty() {
+                    None
+                } else {
+                    Some(custom_path.as_str())
+                });
+            let install_dir = path_detect
+                .resolved_path
+                .as_deref()
+                .and_then(|p| PathBuf::from(p).parent().map(|d| d.to_path_buf()));
+            let config_path = bnet_account::battle_net_config_path();
+            bnet_account::read_live_bnet_state_at(&config_path, install_dir.as_deref())
+                .ok()
+                .and_then(|live| bnet_account::match_saved_account_id(&accounts_clone, &live))
+        }
+    })
+    .await
+    .map_err(|e| format!("查询战网账号列表失败: {}", e))?;
+
+    for acc in &mut accounts {
+        acc.is_current = matched_id.as_deref() == Some(acc.id.as_str());
+    }
+    Ok(accounts)
+}
+
+#[tauri::command]
+async fn save_current_bnet_account(
+    display_name: Option<String>,
+    remark: Option<String>,
+    close_bnet_first: Option<bool>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<BnetAccount, String> {
+    let custom_path = state.settings.lock().unwrap().bnet_exe_path.clone();
+    let should_close = close_bnet_first.unwrap_or(true);
+
+    let live_state = tokio::task::spawn_blocking(move || {
+        if should_close && bnet_account::is_bnet_running() {
+            bnet_account::close_bnet_processes()?;
+        }
+        let path_detect = bnet_account::detect_bnet_exe_path(if custom_path.trim().is_empty() {
+            None
+        } else {
+            Some(custom_path.as_str())
+        });
+        let install_dir = path_detect
+            .resolved_path
+            .as_deref()
+            .and_then(|p| PathBuf::from(p).parent().map(|d| d.to_path_buf()));
+        let config_path = bnet_account::battle_net_config_path();
+        bnet_account::read_live_bnet_state_at(&config_path, install_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("保存当前战网账号任务失败: {}", e))??;
+
+    let Some(email) = live_state
+        .current_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Err(
+            "未检测到已登录的战网账号：请先在战网客户端登录并勾选「保持登录状态」，再重试保存"
+                .to_string(),
+        );
+    };
+
+    let region = live_state
+        .current_region
+        .as_ref()
+        .map(|r| r.region.clone())
+        .unwrap_or_default();
+    let login_address = live_state
+        .current_region
+        .as_ref()
+        .and_then(|r| r.login_address.clone());
+    let login_tassadar = live_state
+        .current_region
+        .as_ref()
+        .and_then(|r| r.login_tassadar.clone());
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut saved = {
+        let storage = state.storage.lock().unwrap();
+        let existing = storage.find_bnet_account_by_email_region(&email, &region)?;
+        let resolved_name = display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|e| e.display_name.clone()))
+            .unwrap_or_else(|| bnet_account::default_display_name_from_email(&email));
+        let resolved_remark = match remark {
+            Some(r) => {
+                let t = r.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            }
+            None => existing.as_ref().and_then(|e| e.remark.clone()),
+        };
+
+        let acc = BnetAccount {
+            id: existing
+                .as_ref()
+                .map(|e| e.id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            account_email: email.clone(),
+            display_name: resolved_name,
+            remark: resolved_remark,
+            region: region.clone(),
+            login_address,
+            login_tassadar,
+            sort_order: existing.as_ref().map(|e| e.sort_order).unwrap_or(0),
+            last_switched_at: Some(now),
+            created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
+            updated_at: now,
+            is_current: true,
+        };
+        storage.upsert_bnet_account(&acc)?
+    };
+    saved.is_current = true;
+
+    app_log::info(
+        "bnet",
+        format!(
+            "Saved Battle.net account '{}' (region={})",
+            saved.display_name,
+            if saved.region.is_empty() { "-" } else { &saved.region }
+        ),
+    );
+    let _ = app.emit("bnet-accounts-updated", ());
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn switch_bnet_account(
+    account_id: String,
+    force_if_hs_running: Option<bool>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<BnetSwitchResult, String> {
+    let target = state
+        .storage
+        .lock()
+        .unwrap()
+        .get_bnet_account(&account_id)?
+        .ok_or_else(|| "目标战网账号不存在".to_string())?;
+    let (custom_path, sync_region) = {
+        let s = state.settings.lock().unwrap();
+        (s.bnet_exe_path.clone(), s.bnet_sync_region)
+    };
+    let force = force_if_hs_running.unwrap_or(false);
+    let all_accounts = state.storage.lock().unwrap().list_bnet_accounts()?;
+
+    let target_clone = target.clone();
+    let (result, backfill_info) = tokio::task::spawn_blocking(move || {
+        let path_detect = bnet_account::detect_bnet_exe_path(if custom_path.trim().is_empty() {
+            None
+        } else {
+            Some(custom_path.as_str())
+        });
+        let Some(exe_str) = path_detect.resolved_path else {
+            return Err("未找到 Battle.net.exe，请先在「路径与切换设置」中指定战网客户端路径".to_string());
+        };
+        let exe_path = PathBuf::from(&exe_str);
+        let install_dir = exe_path.parent().map(|d| d.to_path_buf());
+
+        if !force && overlay_win32::find_hearthstone_hwnd_and_pid().is_some() {
+            return Err("HEARTHSTONE_RUNNING:检测到《炉石传说》正在运行，此时重启战网不会强关炉石，但可能导致网络异常，确认继续切换吗？".to_string());
+        }
+
+        bnet_account::close_bnet_processes()?;
+
+        let config_path = bnet_account::battle_net_config_path();
+        let live_before =
+            bnet_account::read_live_bnet_state_at(&config_path, install_dir.as_deref())?;
+
+        // Check if we can opportunistically backfill missing region metadata on the previous account
+        let mut backfill: Option<(String, BnetRegionInfo)> = None;
+        if let Some(ref cur_reg) = live_before.current_region {
+            if let Some(prev_id) = bnet_account::match_saved_account_id(&all_accounts, &live_before)
+            {
+                if prev_id != target_clone.id {
+                    if let Some(prev_acc) = all_accounts.iter().find(|a| a.id == prev_id) {
+                        if prev_acc.region.trim().is_empty()
+                            || prev_acc.login_address.is_none()
+                            || prev_acc.login_tassadar.is_none()
+                        {
+                            backfill = Some((prev_id, cur_reg.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let same_email = live_before
+            .current_email
+            .as_deref()
+            .map(|e| e.eq_ignore_ascii_case(&target_clone.account_email))
+            .unwrap_or(false);
+        let same_region = !sync_region
+            || target_clone.region.trim().is_empty()
+            || live_before
+                .current_region
+                .as_ref()
+                .map(|r| r.region.eq_ignore_ascii_case(&target_clone.region))
+                .unwrap_or(false);
+
+        if same_email && same_region {
+            bnet_account::launch_bnet_exe(&exe_path)?;
+            return Ok((
+                BnetSwitchResult {
+                    switched: false,
+                    already_current: true,
+                    launched: true,
+                    message: format!("已是当前账号「{}」，已为你直接启动战网", target_clone.display_name),
+                    cleared_cookie_files: Vec::new(),
+                },
+                backfill,
+            ));
+        }
+
+        let region_patch = if sync_region && !target_clone.region.trim().is_empty() {
+            Some(BnetRegionInfo {
+                region: target_clone.region.clone(),
+                login_address: target_clone.login_address.clone(),
+                login_tassadar: target_clone.login_tassadar.clone(),
+            })
+        } else {
+            None
+        };
+
+        bnet_account::patch_and_write_config(
+            &config_path,
+            &target_clone.account_email,
+            region_patch.as_ref(),
+            install_dir.as_deref(),
+        )?;
+        bnet_account::launch_bnet_exe(&exe_path)?;
+
+        Ok((
+            BnetSwitchResult {
+                switched: true,
+                already_current: false,
+                launched: true,
+                message: format!("已切换至「{}」并正在启动战网", target_clone.display_name),
+                cleared_cookie_files: Vec::new(),
+            },
+            backfill,
+        ))
+    })
+    .await
+    .map_err(|e| format!("切换战网账号任务失败: {}", e))??;
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    {
+        let storage = state.storage.lock().unwrap();
+        let _ = storage.touch_bnet_account_switched(&target.id, now);
+        if let Some((prev_id, reg_info)) = backfill_info {
+            let _ = storage.update_bnet_account_region_details(
+                &prev_id,
+                &reg_info.region,
+                reg_info.login_address.as_deref(),
+                reg_info.login_tassadar.as_deref(),
+                now,
+            );
+        }
+    }
+
+    app_log::info(
+        "bnet",
+        format!(
+            "Switch Battle.net account '{}' result: switched={}, already_current={}",
+            target.display_name, result.switched, result.already_current
+        ),
+    );
+    let _ = app.emit("bnet-accounts-updated", ());
+    Ok(result)
+}
+
+#[tauri::command]
+async fn login_new_bnet_account(
+    force_if_hs_running: Option<bool>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<BnetSwitchResult, String> {
+    let custom_path = state.settings.lock().unwrap().bnet_exe_path.clone();
+    let force = force_if_hs_running.unwrap_or(false);
+
+    let result = tokio::task::spawn_blocking(move || {
+        let path_detect = bnet_account::detect_bnet_exe_path(if custom_path.trim().is_empty() {
+            None
+        } else {
+            Some(custom_path.as_str())
+        });
+        let Some(exe_str) = path_detect.resolved_path else {
+            return Err("未找到 Battle.net.exe，请先在「路径与切换设置」中指定战网客户端路径".to_string());
+        };
+        let exe_path = PathBuf::from(&exe_str);
+        let install_dir = exe_path.parent().map(|d| d.to_path_buf());
+
+        if !force && overlay_win32::find_hearthstone_hwnd_and_pid().is_some() {
+            return Err("HEARTHSTONE_RUNNING:检测到《炉石传说》正在运行，此时重启战网不会强关炉石，但可能导致网络异常，确认继续登录新账号吗？".to_string());
+        }
+
+        bnet_account::close_bnet_processes()?;
+
+        let config_path = bnet_account::battle_net_config_path();
+        if config_path.exists() {
+            bnet_account::patch_and_write_config(&config_path, "", None, install_dir.as_deref())?;
+        }
+        let cleared_cookie_files = bnet_account::clear_new_login_browser_cookies();
+        bnet_account::launch_bnet_exe(&exe_path)?;
+
+        Ok(BnetSwitchResult {
+            switched: true,
+            already_current: false,
+            launched: true,
+            message: format!(
+                "已清空当前自动登录态（清理 {} 个浏览器缓存文件）并重启战网，请登录新账号并勾选「保持登录状态」",
+                cleared_cookie_files.len()
+            ),
+            cleared_cookie_files,
+        })
+    })
+    .await
+    .map_err(|e| format!("登录新战网账号任务失败: {}", e))??;
+
+    app_log::info(
+        "bnet",
+        format!(
+            "Prepared Battle.net for new account login (cleared {} cookie files)",
+            result.cleared_cookie_files.len()
+        ),
+    );
+    let _ = app.emit("bnet-accounts-updated", ());
+    Ok(result)
+}
+
+#[tauri::command]
+async fn update_bnet_account(
+    account_id: String,
+    display_name: String,
+    remark: Option<String>,
+    region: Option<String>,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<BnetAccount, String> {
+    if display_name.trim().is_empty() {
+        return Err("账号昵称不能为空".to_string());
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let updated = state.storage.lock().unwrap().update_bnet_account_meta(
+        &account_id,
+        &display_name,
+        remark.as_deref(),
+        region.as_deref(),
+        now,
+    )?;
+    app_log::info("bnet", format!("Updated Battle.net account '{}'", updated.display_name));
+    let _ = app.emit("bnet-accounts-updated", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn delete_bnet_account(
+    account_id: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<(), String> {
+    state
+        .storage
+        .lock()
+        .unwrap()
+        .delete_bnet_account(&account_id)?;
+    app_log::info("bnet", format!("Deleted Battle.net account id={}", account_id));
+    let _ = app.emit("bnet-accounts-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn detect_bnet_path(custom_path: Option<String>) -> Result<BnetPathDetectResult, String> {
+    tokio::task::spawn_blocking(move || {
+        bnet_account::detect_bnet_exe_path(custom_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("探测战网路径失败: {}", e))
+}
+
+#[tauri::command]
+async fn launch_bnet_client(state: State<'_, AppState>) -> Result<(), String> {
+    let custom_path = state.settings.lock().unwrap().bnet_exe_path.clone();
+    tokio::task::spawn_blocking(move || {
+        let path_detect = bnet_account::detect_bnet_exe_path(if custom_path.trim().is_empty() {
+            None
+        } else {
+            Some(custom_path.as_str())
+        });
+        let Some(exe_str) = path_detect.resolved_path else {
+            return Err("未找到 Battle.net.exe，请先在「路径与切换设置」中指定战网客户端路径".to_string());
+        };
+        bnet_account::launch_bnet_exe(&PathBuf::from(exe_str))
+    })
+    .await
+    .map_err(|e| format!("启动战网客户端失败: {}", e))?
+}
+
+// ==================== News Browser Commands ====================
+
+#[tauri::command]
+async fn get_news_feed(
+    source: String,
+    force_refresh: Option<bool>,
+    app: AppHandle,
+) -> Result<NewsFeedSnapshot, String> {
+    news_browser::fetch_news_feed(&app, &source, force_refresh.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn news_browser_sync(
+    visible: bool,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    url: Option<String>,
+    app: AppHandle,
+) -> Result<NewsBrowserStatus, String> {
+    news_browser::sync_news_webview(&app, visible, x, y, width, height, url).await
+}
+
+#[tauri::command]
+async fn news_browser_navigate(url: String, app: AppHandle) -> Result<NewsBrowserStatus, String> {
+    news_browser::navigate_news_webview(&app, &url).await
+}
+
+#[tauri::command]
+async fn news_browser_eval_action(
+    action: String,
+    app: AppHandle,
+) -> Result<NewsBrowserStatus, String> {
+    news_browser::eval_news_action(&app, &action).await
+}
+
+#[tauri::command]
+async fn news_browser_destroy(app: AppHandle) -> Result<NewsBrowserStatus, String> {
+    news_browser::destroy_news_webview(&app).await
+}
+
+#[tauri::command]
+async fn news_browser_open_external(url: Option<String>, app: AppHandle) -> Result<(), String> {
+    news_browser::open_news_external(&app, url).await
+}
+
+#[tauri::command]
+async fn news_browser_status(app: AppHandle) -> Result<NewsBrowserStatus, String> {
+    Ok(news_browser::get_news_status(&app).await)
+}
+
 // ==================== Video Recording & Replay Commands ====================
 
 #[tauri::command]
@@ -956,14 +1836,33 @@ async fn delete_recording(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let removed = state
+    if state
+        .recorder
+        .lock()
+        .unwrap()
+        .status()
+        .compressing_id
+        .as_deref()
+        == Some(recording_id.as_str())
+    {
+        return Err("该录像正在压缩中，请等待压缩完成后再删除".to_string());
+    }
+    let existing = state
+        .storage
+        .lock()
+        .unwrap()
+        .get_recording(&recording_id)?;
+    let Some(rec) = existing else {
+        return Ok(());
+    };
+    // B5: Remove file on disk FIRST (NotFound treated as idempotent success).
+    // If file is locked/unremovable, keep DB row intact and report the real error.
+    remove_file_idempotent(&rec.file_path)?;
+    state
         .storage
         .lock()
         .unwrap()
         .delete_recording_record(&recording_id)?;
-    if let Some(rec) = removed {
-        let _ = std::fs::remove_file(&rec.file_path);
-    }
     let _ = app.emit("matches-updated", ());
     Ok(())
 }
@@ -1004,6 +1903,46 @@ async fn open_recording_folder(
 }
 
 #[tauri::command]
+async fn write_frontend_log(level: String, source: String, message: String) -> Result<(), String> {
+    app_log::log(&level, &source, &message);
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_app_log_path(app: AppHandle) -> Result<String, String> {
+    if let Some(p) = app_log::current_log_path() {
+        return Ok(p.to_string_lossy().to_string());
+    }
+    let fallback = app_data_root(&app).join("logs").join("hsbuddy.log");
+    Ok(fallback.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn open_logs_folder(app: AppHandle) -> Result<(), String> {
+    let dir = app_log::current_log_path()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| app_data_root(&app).join("logs"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建日志目录: {}", e))?;
+    #[cfg(target_os = "windows")]
+    {
+        let log_file = dir.join("hsbuddy.log");
+        if log_file.exists() {
+            let arg = format!("/select,{}", log_file.to_string_lossy());
+            std::process::Command::new("explorer")
+                .arg(arg)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        } else {
+            std::process::Command::new("explorer")
+                .arg(&dir)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn open_recordings_root(state: State<'_, AppState>) -> Result<(), String> {
     let custom_dir = state.settings.lock().unwrap().recording_dir.clone();
     let dir = effective_recording_dir(&custom_dir);
@@ -1032,6 +1971,21 @@ async fn detect_ffmpeg_path(
         .map_err(|e| e.to_string())
 }
 
+struct CompressingGuard {
+    recorder: Arc<Mutex<RecorderManager>>,
+    app: AppHandle,
+}
+
+impl Drop for CompressingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut rec) = self.recorder.lock() {
+            rec.set_compressing_id(None);
+            let status = rec.status();
+            let _ = self.app.emit("recorder-status-updated", &status);
+        }
+    }
+}
+
 #[tauri::command]
 async fn compress_recording(
     recording_id: String,
@@ -1047,35 +2001,26 @@ async fn compress_recording(
         let status = rec.status();
         let _ = app.emit("recorder-status-updated", &status);
     }
+    // C8: Scope guard guarantees `compressing_id` is cleared & broadcast on EVERY exit path.
+    let _compress_guard = CompressingGuard {
+        recorder: state.recorder.clone(),
+        app: app.clone(),
+    };
 
     let rec_info = state
         .storage
         .lock()
         .unwrap()
         .get_recording(&recording_id)?
-        .ok_or_else(|| {
-            let mut r = state.recorder.lock().unwrap();
-            r.set_compressing_id(None);
-            "未找到该录像记录".to_string()
-        })?;
+        .ok_or_else(|| "未找到该录像记录".to_string())?;
 
     let ffmpeg_path = state.settings.lock().unwrap().ffmpeg_path.clone();
     let input_path = PathBuf::from(&rec_info.file_path);
 
-    let compress_res = tokio::task::spawn_blocking(move || {
-        compress_with_ffmpeg(&ffmpeg_path, &input_path)
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let new_size = tokio::task::spawn_blocking(move || compress_with_ffmpeg(&ffmpeg_path, &input_path))
+        .await
+        .map_err(|e| format!("压缩任务异常中止: {}", e))??;
 
-    {
-        let mut rec = state.recorder.lock().unwrap();
-        rec.set_compressing_id(None);
-        let status = rec.status();
-        let _ = app.emit("recorder-status-updated", &status);
-    }
-
-    let new_size = compress_res?;
     let updated = state
         .storage
         .lock()
@@ -1176,47 +2121,70 @@ fn spawn_background_tasks(app: AppHandle) {
         loop {
             let state = app_log.state::<AppState>();
 
-            // Sync Hearthstone LoadingScreen.log scene transitions (HUB / TOURNAMENT / GAMEPLAY)
-            if let Some(scene) = loading_tailer.poll_latest_scene() {
-                let db = state.card_db.read().await;
-                let snap = {
-                    let mut gs = state.game_state.lock().unwrap();
-                    gs.set_scene(scene);
-                    gs.snapshot(&db)
-                };
-                let _ = app_log.emit("game-state-updated", &snap);
-            }
+            // B2: Retry any previously failed match DB writes
+            flush_pending_matches(&state, Some(&app_log));
 
-            // Sync Hearthstone Decks.log (auto-import/dedup collection & auto-select chosen deck)
-            let deck_entries = decks_tailer.poll_entries();
-            if !deck_entries.is_empty() {
-                let db = state.card_db.read().await;
-                sync_decks_from_log(deck_entries, &state, &db, &app_log);
+            // C1: Resolve newest Hearthstone session directory ONCE per poll tick for all 3 tailers
+            let (_, latest_session) = find_latest_session_dir();
+            if let Some(ref session_dir) = latest_session {
+                // Sync Hearthstone LoadingScreen.log scene transitions (HUB / TOURNAMENT / GAMEPLAY)
+                if let Some(scene) = loading_tailer.poll_latest_scene_in(session_dir) {
+                    let db = state.card_db.read().await;
+                    let snap = {
+                        let mut gs = state.game_state.lock().unwrap();
+                        gs.set_scene(scene);
+                        gs.snapshot(&db)
+                    };
+                    let _ = app_log.emit("game-state-updated", &snap);
+                }
+
+                // Sync Hearthstone Decks.log (auto-import/dedup collection & auto-select chosen deck)
+                let deck_entries = decks_tailer.poll_entries_in(session_dir);
+                if !deck_entries.is_empty() {
+                    let db = state.card_db.read().await;
+                    sync_decks_from_log(deck_entries, &state, &db, &app_log);
+                }
             }
 
             // Live Power.log polling
-            let new_lines = tailer.poll_new_lines();
+            let new_lines = if let Some(ref session_dir) = latest_session {
+                tailer.poll_new_lines_in(session_dir)
+            } else {
+                Vec::new()
+            };
             if !new_lines.is_empty() {
                 let db = state.card_db.read().await;
+                let mut saved_decks_cache: Option<Vec<Deck>> = None;
+                let mut any_event = false;
                 for line in new_lines {
-                    // If a new CREATE_GAME arrives while a previous match is still in its 4s post-game tail
-                    // (or already recorded), finalize the previous recording before starting the next match.
-                    // If the previous match has NOT ended (`!match_recorded`), this CREATE_GAME is an in-game
-                    // disconnect/reconnect — keep the current recording rolling seamlessly in the same MP4!
+                    // If a new CREATE_GAME arrives while a previous match is still in its 4s post-game tail,
+                    // already recorded, or after returning to lobby (A3), finalize the previous recording
+                    // before starting the next match. Only genuine in-game disconnect/reconnect keeps the
+                    // current recording rolling seamlessly in the same MP4!
                     if line.contains("GameState.DebugPrintPower() - CREATE_GAME") {
                         let pending = state.pending_stop_match.lock().unwrap().take();
                         if let Some((mid, _)) = pending {
                             finalize_active_recording(&app_log, mid).await;
                         } else if state.recorder.lock().unwrap().is_recording() {
-                            let prev_ended = state.game_state.lock().unwrap().match_recorded;
-                            if prev_ended {
+                            let prev_closed = {
+                                let gs = state.game_state.lock().unwrap();
+                                gs.match_recorded || gs.left_match_for_lobby
+                            };
+                            if prev_closed {
                                 finalize_active_recording(&app_log, None).await;
                             } else if let Ok(rec_mgr) = state.recorder.lock() {
                                 rec_mgr.push_marker(0, "PLAYING", true, "断线重连".to_string());
                             }
                         }
                     }
-                    let _ = process_log_line(&line, &state, &db, &app_log);
+                    if process_log_line(&line, &state, &db, &mut saved_decks_cache, &app_log) {
+                        any_event = true;
+                    }
+                }
+                // C1: Emit a single coalesced UI snapshot after processing the batch
+                if any_event {
+                    let snap = state.game_state.lock().unwrap().snapshot(&db);
+                    let _ = app_log.emit("game-state-updated", &snap);
                 }
             } else if last_timer_tick.elapsed() >= Duration::from_secs(1) {
                 last_timer_tick = std::time::Instant::now();
@@ -1258,22 +2226,26 @@ fn spawn_background_tasks(app: AppHandle) {
                     gs.current_player_id == gs.local_player_id,
                 )
             };
-            let (rec_enabled, rec_quality, rec_dir, fps_mon_enabled, fps_mon_always) = {
+            let (rec_enabled, rec_quality, rec_codec, rec_dir, fps_mon_enabled, fps_mon_always) = {
                 let s = state.settings.lock().unwrap();
                 (
                     s.recording_enabled,
                     s.recording_quality.clone(),
+                    s.recording_codec.clone(),
                     s.recording_dir.clone(),
                     s.fps_monitor_enabled,
                     s.fps_monitor_always_visible,
                 )
             };
-            let is_recording = state.recorder.lock().unwrap().is_recording();
+            let (is_recording, is_rec_busy) = {
+                let r = state.recorder.lock().unwrap();
+                (r.is_recording(), r.is_busy())
+            };
             let has_pending_stop = state.pending_stop_match.lock().unwrap().is_some();
 
             if in_game
                 && rec_enabled
-                && !is_recording
+                && !is_rec_busy
                 && !has_pending_stop
                 && last_rec_start_attempt.elapsed() >= Duration::from_secs(3)
             {
@@ -1293,7 +2265,7 @@ fn spawn_background_tasks(app: AppHandle) {
                     let initial_phase = phase.clone();
                     let start_res = tokio::task::spawn_blocking(move || {
                         let mut rec = recorder_arc.lock().unwrap();
-                        rec.start(hwnd, pid, out_path, &rec_quality, &initial_phase)
+                        rec.start(hwnd, pid, out_path, &rec_quality, &rec_codec, &initial_phase)
                     })
                     .await
                     .ok();
@@ -1314,6 +2286,9 @@ fn spawn_background_tasks(app: AppHandle) {
                         let _ = app_log.emit("recorder-status-updated", &status);
                     } else {
                         let status = state.recorder.lock().unwrap().status();
+                        if let Some(ref err) = status.last_error {
+                            app_log::error("recorder", format!("Recording start failed: {}", err));
+                        }
                         let _ = app_log.emit("recorder-status-updated", &status);
                     }
                 }
@@ -1410,6 +2385,9 @@ fn spawn_background_tasks(app: AppHandle) {
                     let _ = app_log.emit("fps-metrics-updated", &metrics);
                 }
             }
+
+            // Auto-release idle news_browser WebView after 2 minutes when hidden or in-game
+            news_browser::tick_idle_release(&app_log, in_game);
 
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
@@ -1725,9 +2703,116 @@ fn serve_recording_protocol(
     builder.body(buf).unwrap()
 }
 
+fn default_app_data_root() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("com.hsbuddy.tracker")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Enforce single-instance: if HSBuddy is already running, focus its main window and exit immediately
+    // BEFORE initializing WebView2 or SQLite so concurrent instances never conflict.
+    let Some(_single_instance_guard) = overlay_win32::acquire_single_instance() else {
+        return;
+    };
+
+    // Initialize logger, SQLite, settings and AppState BEFORE `tauri::Builder::default().manage(state)`
+    // so WebView2 windows created from tauri.conf.json can NEVER race ahead of `.manage(state)`!
+    let root = default_app_data_root();
+    let log_path = app_log::init(&root.join("logs"));
+    app_log::install_panic_hook();
+    app_log::info(
+        "startup",
+        format!(
+            "HSBuddy v{} starting (data_root={:?}, log={:?})",
+            env!("CARGO_PKG_VERSION"),
+            root,
+            log_path
+        ),
+    );
+    let db_path = root.join("hsbuddy.db");
+    let cache_dir = root.join("cache");
+
+    let storage = Storage::open(&db_path).expect("Failed to open HSBuddy SQLite database");
+    let mut settings = storage.load_settings();
+    // Always start in safe click-through locked mode so overlay never blocks desktop on startup
+    settings.overlay_locked = true;
+    let card_db = CardDb::new(cache_dir, &settings.locale);
+
+    // C10: Seed demo Mage deck ONLY ONCE on genuine first launch; never resurrect it
+    // if the user cleared their library, and never auto-bind it as the active tracked deck.
+    if !settings.starter_deck_seeded {
+        let is_empty = storage.list_decks().map(|d| d.is_empty()).unwrap_or(false);
+        if is_empty && !settings.recording_prompted {
+            let sample_deck = crate::deck_code::DecodedDeck {
+                format: 2,
+                heroes: vec![637],
+                cards: vec![
+                    models::DeckCardEntry { dbf_id: 405, count: 2, sideboard_owner: None },
+                    models::DeckCardEntry { dbf_id: 69603, count: 2, sideboard_owner: None },
+                    models::DeckCardEntry { dbf_id: 662, count: 2, sideboard_owner: None },
+                    models::DeckCardEntry { dbf_id: 69620, count: 1, sideboard_owner: None },
+                    models::DeckCardEntry { dbf_id: 555, count: 2, sideboard_owner: None },
+                    models::DeckCardEntry { dbf_id: 69607, count: 2, sideboard_owner: None },
+                    models::DeckCardEntry { dbf_id: 315, count: 2, sideboard_owner: None },
+                    models::DeckCardEntry { dbf_id: 77, count: 2, sideboard_owner: None },
+                    models::DeckCardEntry { dbf_id: 1004, count: 1, sideboard_owner: None },
+                ],
+            };
+            let code = crate::deck_code::encode_deck_string(&sample_deck);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let _ = storage.upsert_deck(&Deck {
+                id: "demo-tempo-mage".to_string(),
+                name: "示例：标准节奏法".to_string(),
+                hero_class: "MAGE".to_string(),
+                format: 2,
+                deck_code: code,
+                cards: sample_deck.cards,
+                created_at: now,
+                updated_at: now,
+                hsguru_deck_id: None,
+                hsguru_archetype: None,
+            });
+        }
+        settings.starter_deck_seeded = true;
+        let _ = storage.save_settings(&settings);
+    }
+
+    let mut gs = GameState::default();
+    // C10: Restore ONLY an explicitly selected persisted deck (never silently bind an arbitrary/demo deck)
+    let initial_deck = settings
+        .active_deck_id
+        .as_deref()
+        .and_then(|id| storage.get_deck(id).ok().flatten());
+    if let Some(deck) = initial_deck {
+        settings.active_deck_id = Some(deck.id.clone());
+        gs.set_active_deck(Some(deck));
+    } else if settings.active_deck_id.is_some() {
+        settings.active_deck_id = None;
+        let _ = storage.save_settings(&settings);
+    }
+
+    let startup_theme_mode = settings.theme_mode.clone();
+    let state = AppState {
+        storage: Arc::new(Mutex::new(storage)),
+        card_db: Arc::new(tokio::sync::RwLock::new(card_db)),
+        game_state: Arc::new(Mutex::new(gs)),
+        settings: Arc::new(Mutex::new(settings)),
+        recorder: Arc::new(Mutex::new(RecorderManager::default())),
+        fps_monitor: Arc::new(Mutex::new(FpsMonitorManager::default())),
+        pending_stop_match: Arc::new(Mutex::new(None)),
+        pending_matches: Arc::new(Mutex::new(Vec::new())),
+        last_meta_copied_code: Arc::new(Mutex::new(None)),
+        meta_decks: Arc::new(Mutex::new(MetaDecksSnapshot::default())),
+        meta_tiers: Arc::new(Mutex::new(MetaTierSnapshot::default())),
+    };
+
     let app = tauri::Builder::default()
+        .manage(state)
         .register_uri_scheme_protocol("hsreplay", |ctx, request| {
             serve_recording_protocol(ctx.app_handle(), request)
         })
@@ -1738,6 +2823,9 @@ pub fn run() {
                     if let Some(wv) = app.get_webview(meta_browser::META_WEBVIEW_LABEL) {
                         let _ = wv.close();
                     }
+                    if let Some(wv) = app.get_webview(news_browser::NEWS_WEBVIEW_LABEL) {
+                        let _ = wv.close();
+                    }
                     if let Some(overlay) = app.get_webview_window("overlay") {
                         let _ = overlay.destroy();
                     }
@@ -1745,80 +2833,7 @@ pub fn run() {
                 }
             }
         })
-        .setup(|app| {
-            let root = app_data_root(app.handle());
-            let db_path = root.join("hsbuddy.db");
-            let cache_dir = root.join("cache");
-
-            let storage = Storage::open(&db_path)
-                .expect("Failed to open HSBuddy SQLite database");
-            let mut settings = storage.load_settings();
-            // Always start in safe click-through locked mode so overlay never blocks desktop on startup
-            settings.overlay_locked = true;
-            let card_db = CardDb::new(cache_dir, &settings.locale);
-
-            // Seed a default demo Mage deck on first run if deck library is empty
-            if storage.list_decks().map(|d| d.is_empty()).unwrap_or(false) {
-                let sample_deck = crate::deck_code::DecodedDeck {
-                    format: 2,
-                    heroes: vec![637],
-                    cards: vec![
-                        models::DeckCardEntry { dbf_id: 405, count: 2, sideboard_owner: None },
-                        models::DeckCardEntry { dbf_id: 69603, count: 2, sideboard_owner: None },
-                        models::DeckCardEntry { dbf_id: 662, count: 2, sideboard_owner: None },
-                        models::DeckCardEntry { dbf_id: 69620, count: 1, sideboard_owner: None },
-                        models::DeckCardEntry { dbf_id: 555, count: 2, sideboard_owner: None },
-                        models::DeckCardEntry { dbf_id: 69607, count: 2, sideboard_owner: None },
-                        models::DeckCardEntry { dbf_id: 315, count: 2, sideboard_owner: None },
-                        models::DeckCardEntry { dbf_id: 77, count: 2, sideboard_owner: None },
-                        models::DeckCardEntry { dbf_id: 1004, count: 1, sideboard_owner: None },
-                    ],
-                };
-                let code = crate::deck_code::encode_deck_string(&sample_deck);
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                let _ = storage.upsert_deck(&Deck {
-                    id: "demo-tempo-mage".to_string(),
-                    name: "示例：标准节奏法".to_string(),
-                    hero_class: "MAGE".to_string(),
-                    format: 2,
-                    deck_code: code,
-                    cards: sample_deck.cards,
-                    created_at: now,
-                    updated_at: now,
-                });
-            }
-
-            let mut gs = GameState::default();
-            // Restore previously selected deck (persisted in SQLite settings), falling back to latest deck
-            let initial_deck = settings
-                .active_deck_id
-                .as_deref()
-                .and_then(|id| storage.get_deck(id).ok().flatten())
-                .or_else(|| storage.list_decks().ok().and_then(|mut v| v.drain(..).next()));
-            if let Some(deck) = initial_deck {
-                settings.active_deck_id = Some(deck.id.clone());
-                gs.set_active_deck(Some(deck));
-            }
-
-            let state = AppState {
-                storage: Arc::new(Mutex::new(storage)),
-                card_db: Arc::new(tokio::sync::RwLock::new(card_db)),
-                game_state: Arc::new(Mutex::new(gs)),
-                settings: Arc::new(Mutex::new(settings)),
-                recorder: Arc::new(Mutex::new(RecorderManager::default())),
-                fps_monitor: Arc::new(Mutex::new(FpsMonitorManager::default())),
-                pending_stop_match: Arc::new(Mutex::new(None)),
-                last_meta_copied_code: Arc::new(Mutex::new(None)),
-                meta_decks: Arc::new(Mutex::new(MetaDecksSnapshot::default())),
-                meta_tiers: Arc::new(Mutex::new(MetaTierSnapshot::default())),
-            };
-
-            let startup_theme_mode = state.settings.lock().unwrap().theme_mode.clone();
-            app.manage(state);
-
+        .setup(move |app| {
             apply_main_window_theme(app.handle(), &startup_theme_mode);
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.show();
@@ -1839,6 +2854,8 @@ pub fn run() {
             set_active_deck,
             get_game_state,
             list_matches,
+            query_matches,
+            list_recordings_with_match,
             delete_match,
             get_match_stats,
             get_daily_report,
@@ -1867,6 +2884,27 @@ pub fn run() {
             meta_browser_destroy,
             meta_browser_open_external,
             meta_browser_status,
+            get_news_feed,
+            news_browser_sync,
+            news_browser_navigate,
+            news_browser_eval_action,
+            news_browser_destroy,
+            news_browser_open_external,
+            news_browser_status,
+            link_deck_hsguru,
+            sync_deck_mulligan,
+            set_mulligan_rank,
+            lookup_mulligan_guide,
+            list_deck_mulligan_guides,
+            get_bnet_status,
+            list_bnet_accounts,
+            save_current_bnet_account,
+            switch_bnet_account,
+            login_new_bnet_account,
+            update_bnet_account,
+            delete_bnet_account,
+            detect_bnet_path,
+            launch_bnet_client,
             get_recorder_status,
             get_fps_metrics,
             get_recording_storage_summary,
@@ -1874,6 +2912,9 @@ pub fn run() {
             delete_recording,
             open_recording_folder,
             open_recordings_root,
+            write_frontend_log,
+            get_app_log_path,
+            open_logs_folder,
             compress_recording,
             detect_ffmpeg_path,
         ])
@@ -1882,37 +2923,15 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            app_log::info("shutdown", "HSBuddy exiting cleanly");
             let state = app_handle.state::<AppState>();
             if let Ok(mut mon) = state.fps_monitor.lock() {
                 mon.stop();
             }
-            let stop_res = state.recorder.lock().ok().and_then(|mut r| r.stop());
-            if let Some(Ok(finished)) = stop_res {
-                if finished.duration_sec < 15.0 {
-                    let _ = std::fs::remove_file(&finished.file_path);
-                } else if let Ok(storage) = state.storage.lock() {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    let info = RecordingInfo {
-                        id: Uuid::new_v4().to_string(),
-                        match_id: None,
-                        file_path: finished.file_path.to_string_lossy().to_string(),
-                        file_size_bytes: finished.file_size_bytes,
-                        duration_sec: finished.duration_sec,
-                        width: finished.width,
-                        height: finished.height,
-                        fps: finished.fps,
-                        has_audio: finished.has_audio,
-                        pinned: false,
-                        compressed: false,
-                        markers: finished.markers,
-                        created_at: now,
-                    };
-                    let _ = storage.insert_recording(&info);
-                }
-            }
+            // B2/B4: Flush any pending match writes and finalize recording using the shared
+            // one-shot path so `pending_stop_match` links cleanly even on immediate app exit.
+            flush_pending_matches(&state, None);
+            finalize_active_recording_sync(&state, None, None);
         }
     });
 }

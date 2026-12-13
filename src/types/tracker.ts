@@ -13,6 +13,8 @@ export interface Deck {
   cards: DeckCardEntry[];
   createdAt: number;
   updatedAt: number;
+  hsguruDeckId?: string | null;
+  hsguruArchetype?: string | null;
 }
 
 export interface CardInfo {
@@ -156,6 +158,7 @@ export interface GameStateSnapshot {
   gameFormat: string;
   turn: number;
   isPlayerTurn: boolean;
+  wentFirst?: boolean;
   turnSecondsRemaining: number;
   turnDuration: number;
   playerName: string;
@@ -176,11 +179,14 @@ export interface GameStateSnapshot {
   drawProbTwo: number;
   opponentPlayed: ResolvedDeckCard[];
   opponentHand: OpponentHandCard[];
+  opponentKnownDeck?: ResolvedDeckCard[];
   opponentDeckCount: number;
   opponentFatigue: number;
   playerBoardAttack: number;
   playerReadyAttack: number;
   opponentBoardAttack: number;
+  opponentHasTaunt?: boolean;
+  playerHasTaunt?: boolean;
   activeSecrets: ActiveSecretGroup[];
   lastEvent: string;
   deckStatus?: DeckStatusSummary;
@@ -227,6 +233,8 @@ export interface RecorderStatus {
   width: number;
   height: number;
   fps: number;
+  codec?: string;
+  zeroCopy?: boolean;
   lastError?: string | null;
   compressingId?: string | null;
 }
@@ -251,6 +259,44 @@ export interface FfmpegDetectResult {
   found: boolean;
   resolvedPath?: string | null;
   version?: string | null;
+}
+
+export interface MatchQueryFilter {
+  gameFormat?: string | null;
+  deckId?: string | null;
+  deckName?: string | null;
+  result?: string | null;
+  sinceTs?: number | null;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface MatchDeckOption {
+  key: string;
+  deckId?: string | null;
+  label: string;
+  playerClass: string;
+  count: number;
+}
+
+export interface MatchPageResult {
+  items: MatchRecord[];
+  totalCount: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  deckOptions: MatchDeckOption[];
+}
+
+export interface RecordingListItem {
+  recording: RecordingInfo;
+  matchResult?: string | null;
+  gameFormat?: string | null;
+  deckName?: string | null;
+  playerClass?: string | null;
+  opponentClass?: string | null;
+  opponentName?: string | null;
+  playedAt?: number | null;
 }
 
 export interface MatchRecord {
@@ -392,9 +438,11 @@ export interface OverlayLayout {
   playerCounters?: PanelPosition;
   opponentCounters?: PanelPosition;
   discoverPool?: PanelPosition;
+  mulliganGuide?: PanelPosition;
 }
 
 export type RecordingQuality = "ultra60" | "native60" | "1080p60";
+export type RecordingCodec = "h264" | "hevc";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type OverlayThemeMode = "dark" | "light" | "follow";
@@ -413,6 +461,7 @@ export interface AppSettings {
   recordingEnabled: boolean;
   recordingPrompted?: boolean;
   recordingQuality: RecordingQuality;
+  recordingCodec?: RecordingCodec;
   recordingMaxCount: number;
   recordingDir: string;
   ffmpegPath: string;
@@ -425,9 +474,14 @@ export interface AppSettings {
   showCounters?: boolean;
   showDiscoverPool?: boolean;
   showRelatedCards?: boolean;
+  showMulliganGuide?: boolean;
+  mulliganRank?: MulliganRankBracket;
   metaLastUrl?: string;
   metaEnhancedStyle?: boolean;
   metaTranslateZh?: boolean;
+  bnetExePath?: string;
+  bnetSyncRegion?: boolean;
+  bnetMaskEmail?: boolean;
   layout: OverlayLayout;
 }
 
@@ -462,6 +516,7 @@ export interface MetaDeckItem {
   avgTurns?: number | null;
   dustCost: number;
   deckUrl?: string | null;
+  hsguruDeckId?: string | null;
   totalCards: number;
   manaCurve: number[];
   cards: ResolvedDeckCard[];
@@ -494,6 +549,133 @@ export interface MetaTierSnapshot {
   cfChallenge: boolean;
   updatedAt: number;
   archetypes: MetaArchetypeItem[];
+}
+
+export interface MulliganCardStat {
+  dbfId: number;
+  cardId: string;
+  name: string;
+  cost: number;
+  mulliganImpact?: number | null;
+  mulliganSamples: number;
+  drawnImpact?: number | null;
+  drawnSamples: number;
+  notDrawnImpact?: number | null;
+  notDrawnSamples: number;
+  keptImpact?: number | null;
+  keptSamples: number;
+}
+
+export type MulliganRankBracket =
+  | "top_legend"
+  | "top_5k"
+  | "legend"
+  | "diamond_4to1"
+  | "diamond_to_legend"
+  | "bronze_plat"
+  | "all";
+
+export interface MulliganGuide {
+  sourceKey: string;
+  deckIdNum?: string | null;
+  archetype?: string | null;
+  format: number; // 2: Standard, 1: Wild
+  rankBracket?: MulliganRankBracket | string;
+  coinMode: "all" | "first" | "coin" | string;
+  opponentClass: string; // "ALL" | "HUNTER" | ...
+  sourceUrl: string;
+  cards: MulliganCardStat[];
+  fetchedAt: number;
+}
+
+export interface MulliganLookupResult {
+  guide?: MulliganGuide | null;
+  exactMatch: boolean;
+  refreshingMatchup: boolean;
+  linkedSourceKey?: string | null;
+}
+
+export type NewsSourceId = "blizzard" | "iyingdi" | "dashen";
+
+export interface NewsItem {
+  id: string;
+  source: NewsSourceId | string;
+  title: string;
+  summary: string;
+  url: string;
+  coverImage?: string | null;
+  author?: string | null;
+  publishedText?: string | null;
+  publishedAt?: number | null;
+  tags: string[];
+  metrics?: string | null;
+}
+
+export interface NewsFeedSnapshot {
+  source: NewsSourceId | string;
+  sourceUrl: string;
+  fetchMode: "http" | "webview" | "cache" | string;
+  updatedAt: number;
+  items: NewsItem[];
+}
+
+export interface NewsBrowserStatus {
+  active: boolean;
+  visible: boolean;
+  currentUrl: string;
+  pageTitle: string;
+}
+
+export interface BnetRegionInfo {
+  region: string;
+  loginAddress?: string | null;
+  loginTassadar?: string | null;
+}
+
+export interface BnetAccount {
+  id: string;
+  accountEmail: string;
+  displayName: string;
+  remark?: string | null;
+  region: string;
+  loginAddress?: string | null;
+  loginTassadar?: string | null;
+  sortOrder: number;
+  lastSwitchedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+  isCurrent: boolean;
+}
+
+export interface BnetPathDetectResult {
+  found: boolean;
+  resolvedPath?: string | null;
+  source: "custom" | "running" | "registry" | "config" | "default" | "not_found" | string;
+}
+
+export interface BnetLiveState {
+  configPath: string;
+  configExists: boolean;
+  currentEmail?: string | null;
+  savedAccountNames: string[];
+  currentRegion?: BnetRegionInfo | null;
+}
+
+export interface BnetStatusSnapshot {
+  pathDetect: BnetPathDetectResult;
+  liveState: BnetLiveState;
+  bnetRunning: boolean;
+  hearthstoneRunning: boolean;
+  inGame: boolean;
+  matchedAccountId?: string | null;
+}
+
+export interface BnetSwitchResult {
+  switched: boolean;
+  alreadyCurrent: boolean;
+  launched: boolean;
+  message: string;
+  clearedCookieFiles: string[];
 }
 
 export interface LogConfigStatus {

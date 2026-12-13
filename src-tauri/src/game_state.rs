@@ -18,8 +18,10 @@ use uuid::Uuid;
 struct Entity {
     id: i32,
     card_id: String,
+    original_card_id: String,
     remembered_card_id: String,
     controller: i32,
+    initial_controller: i32,
     zone: String,
     zone_position: i32,
     card_type: String,
@@ -27,16 +29,65 @@ struct Entity {
     displayed_creator_id: Option<i32>,
     creator_dbf_id: Option<u32>,
     turn_entered_hand: i32,
+    turn_entered_play: i32,
     is_mulligan_kept: bool,
     initial_in_deck: bool,
+    transformed: bool,
     origin_kind: String,
+    sog_revealed_card_id: Option<String>,
+    hide_from_opponent_hand: bool,
     tags: HashMap<String, String>,
+}
+
+impl Entity {
+    fn has_any_creator(&self) -> bool {
+        self.creator_id.is_some()
+            || self.displayed_creator_id.is_some()
+            || self.creator_dbf_id.is_some()
+            || self
+                .tags
+                .get("COPIED_FROM_ENTITY_ID")
+                .and_then(|v| v.parse::<i32>().ok())
+                .map(|id| id > 0)
+                .unwrap_or(false)
+    }
+
+    fn effective_initial_controller(&self) -> i32 {
+        if self.initial_controller > 0 {
+            self.initial_controller
+        } else {
+            self.controller
+        }
+    }
+
+    fn base_deck_card_id(&self) -> Option<&str> {
+        if !self.original_card_id.is_empty() {
+            Some(self.original_card_id.as_str())
+        } else if !self.transformed && !self.card_id.is_empty() {
+            Some(self.card_id.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BaseEntityOrigin {
+    original_card_id: String,
+    initial_controller: i32,
+    initial_in_deck: bool,
+    transformed: bool,
+    was_drawn: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 struct DeckOrderState {
     known_top: Vec<i32>,    // index 0 is very top of deck
     known_bottom: Vec<i32>, // index 0 is very bottom of deck
+    /// Card IDs known to be on the bottom of deck when Discover-from-deck choices use
+    /// temporary `SETASIDE` proxy entities without linking to hidden `DECK` entity IDs
+    /// (e.g. Waveshaping / `TIME_701`). Cleared on `SHUFFLE_DECK` and clamped by remaining deck copies.
+    known_bottom_cards: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,6 +99,8 @@ struct PendingChoice {
     source_card_id: String,
     options: Vec<(usize, i32, String)>,
     is_dredge: bool,
+    is_put_others_on_bottom: bool,
+    bottom_recorded: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,7 +118,9 @@ struct BlockFrame {
     block_type: String,
     entity_id: Option<i32>,
     target_id: Option<i32>,
+    effect_card_id: String,
     secret_triggered: bool,
+    opp_hero_damaged_non_lethal: bool,
     cthun_triggered_mask: u8,
 }
 
@@ -87,9 +142,15 @@ pub struct GameState {
     pub player_classes: HashMap<i32, String>,
     pub player_fatigue: HashMap<i32, i32>,
     pub player_timeouts: HashMap<i32, i32>,   // player_id -> seconds from tag=TIMEOUT
+    pub first_player_id: Option<i32>,
     pub went_first: bool,
     pub started_at: Option<Instant>,
     pub turn_started_at: Option<Instant>,
+    last_log_tod_secs: Option<f64>,
+    log_clock_secs: Option<f64>,
+    last_log_wall: Option<Instant>,
+    match_started_log_secs: Option<f64>,
+    turn_started_log_secs: Option<f64>,
     pub active_deck: Option<Deck>,
     pub suggested_deck: Option<(String, String)>,
     pub last_event: String,
@@ -98,15 +159,20 @@ pub struct GameState {
     current_entity_id: Option<i32>,
     block_stack: Vec<BlockFrame>,
     drawn_from_base_entities: HashSet<i32>,
+    pre_reconnect_origins: HashMap<i32, BaseEntityOrigin>,
+    reconnected_match: bool,
+    pub left_match_for_lobby: bool,
     player_played_entities: HashSet<i32>,
     opponent_played_entities: HashSet<i32>,
     battlecry_played_entities: HashSet<i32>,
     battlecry_power_counts: HashMap<i32, i32>,
     deck_orders: HashMap<i32, DeckOrderState>,
     pending_choice: Option<PendingChoice>,
+    resolving_choice: Option<PendingChoice>,
     recent_chosen_cthun: Option<(i32, u8)>,
     graveyards: HashMap<i32, PlayerGraveyardLog>,
     mechanic_states: HashMap<i32, PlayerMechanicState>,
+    sog_triggers: Vec<(i32, Option<i32>, String)>,
     player_playstates: HashMap<i32, String>,
     known_local_player_name: Option<String>,
     pub match_recorded: bool,
@@ -133,9 +199,15 @@ impl Default for GameState {
             player_classes: HashMap::new(),
             player_fatigue: HashMap::new(),
             player_timeouts: HashMap::new(),
+            first_player_id: None,
             went_first: true,
             started_at: None,
             turn_started_at: None,
+            last_log_tod_secs: None,
+            log_clock_secs: None,
+            last_log_wall: None,
+            match_started_log_secs: None,
+            turn_started_log_secs: None,
             active_deck: None,
             suggested_deck: None,
             last_event: "等待对局开始...".to_string(),
@@ -143,15 +215,20 @@ impl Default for GameState {
             current_entity_id: None,
             block_stack: Vec::new(),
             drawn_from_base_entities: HashSet::new(),
+            pre_reconnect_origins: HashMap::new(),
+            reconnected_match: false,
+            left_match_for_lobby: false,
             player_played_entities: HashSet::new(),
             opponent_played_entities: HashSet::new(),
             battlecry_played_entities: HashSet::new(),
             battlecry_power_counts: HashMap::new(),
             deck_orders: HashMap::new(),
             pending_choice: None,
+            resolving_choice: None,
             recent_chosen_cthun: None,
             graveyards: HashMap::new(),
             mechanic_states: HashMap::new(),
+            sog_triggers: Vec::new(),
             player_playstates: HashMap::new(),
             known_local_player_name: None,
             match_recorded: false,
@@ -161,22 +238,59 @@ impl Default for GameState {
 }
 
 impl GameState {
+    /// C2: Advance monotonic log clock from `Power.log` `HH:MM:SS.fff` timestamps,
+    /// handling midnight rollover cleanly so mid-game catch-up recovers true match & turn duration.
+    pub fn observe_log_timestamp(&mut self, tod_secs: f64) {
+        if !tod_secs.is_finite() || !(0.0..86_400.0).contains(&tod_secs) {
+            return;
+        }
+        let next_clock = match (self.last_log_tod_secs, self.log_clock_secs) {
+            (Some(prev_tod), Some(prev_clock)) => {
+                let mut delta = tod_secs - prev_tod;
+                if delta < -3600.0 {
+                    // Crossed midnight (e.g. 23:59:50 -> 00:00:10)
+                    delta += 86_400.0;
+                }
+                if (0.0..=86_400.0).contains(&delta) {
+                    prev_clock + delta
+                } else {
+                    prev_clock
+                }
+            }
+            _ => tod_secs,
+        };
+        self.last_log_tod_secs = Some(tod_secs);
+        self.log_clock_secs = Some(next_clock);
+        self.last_log_wall = Some(Instant::now());
+    }
+
     pub fn set_active_deck(&mut self, deck: Option<Deck>) {
         self.active_deck = deck;
         self.suggested_deck = None;
     }
 
+    fn refresh_went_first(&mut self) {
+        if let Some(fpid) = self.first_player_id {
+            self.went_first = fpid == self.local_player_id;
+        }
+    }
+
     pub fn set_scene(&mut self, scene: String) {
         self.scene = scene.clone();
         // Do NOT wipe in_game on transient reconnect scenes (LOGIN / RESET / STARTUP / INVALID);
-        // only confirmed non-gameplay UI menus clear in_game.
+        // only confirmed non-gameplay UI menus clear in_game and close any unfinished match boundary.
         let is_transient_reconnect = matches!(
             scene.as_str(),
             "GAMEPLAY" | "LOGIN" | "RESET" | "STARTUP" | "INVALID" | "UNKNOWN"
         );
-        if !is_transient_reconnect && self.in_game {
-            self.in_game = false;
-            self.phase = "IDLE".to_string();
+        if !is_transient_reconnect {
+            if self.in_game || self.started_at.is_some() {
+                self.left_match_for_lobby = true;
+            }
+            if self.in_game {
+                self.in_game = false;
+                self.phase = "IDLE".to_string();
+            }
         }
     }
 
@@ -255,11 +369,17 @@ impl GameState {
     }
 
     pub fn reset_for_new_game(&mut self) {
-        // If the previous game never recorded a result (i.e. in-game disconnect & reconnect),
-        // preserve match identity/start time/format/player names as fallback defaults so
-        // reconnect snapshots never lose BattleTags, local_player_id, or match duration.
-        let is_reconnect = !self.match_recorded && self.started_at.is_some();
+        // Only treat CREATE_GAME as an in-game disconnect/reconnect when the previous match
+        // neither recorded a result NOR returned to a non-gameplay lobby scene (HUB/TOURNAMENT/etc.).
+        let is_reconnect =
+            !self.match_recorded && !self.left_match_for_lobby && self.started_at.is_some();
+        self.left_match_for_lobby = false;
         let prev_started_at = if is_reconnect { self.started_at } else { None };
+        let prev_started_log = if is_reconnect {
+            self.match_started_log_secs
+        } else {
+            None
+        };
         let prev_names = if is_reconnect {
             self.player_names.clone()
         } else {
@@ -275,6 +395,11 @@ impl GameState {
         } else {
             None
         };
+        let prev_first_player_id = if is_reconnect {
+            self.first_player_id
+        } else {
+            None
+        };
         let prev_went_first = if is_reconnect { self.went_first } else { true };
         let prev_game_type = if is_reconnect {
             self.raw_game_type.clone()
@@ -286,6 +411,33 @@ impl GameState {
         } else {
             None
         };
+        let mut prev_origins: HashMap<i32, BaseEntityOrigin> = if is_reconnect {
+            self.pre_reconnect_origins.clone()
+        } else {
+            HashMap::new()
+        };
+        if is_reconnect {
+            for (&eid, ent) in &self.entities {
+                if ent.initial_in_deck && !ent.has_any_creator() {
+                    let was_drawn = self.drawn_from_base_entities.contains(&eid)
+                        || ent.zone != "DECK"
+                        || ent.controller != ent.effective_initial_controller();
+                    prev_origins.insert(
+                        eid,
+                        BaseEntityOrigin {
+                            original_card_id: ent
+                                .base_deck_card_id()
+                                .unwrap_or_default()
+                                .to_string(),
+                            initial_controller: ent.effective_initial_controller(),
+                            initial_in_deck: true,
+                            transformed: ent.transformed,
+                            was_drawn,
+                        },
+                    );
+                }
+            }
+        }
 
         self.in_game = true;
         self.scene = "GAMEPLAY".to_string();
@@ -309,23 +461,31 @@ impl GameState {
         self.player_fatigue.clear();
         self.player_timeouts.clear();
         self.player_playstates.clear();
+        self.first_player_id = prev_first_player_id;
         self.went_first = prev_went_first;
+        self.refresh_went_first();
         self.started_at = prev_started_at.or_else(|| Some(Instant::now()));
         self.turn_started_at = Some(Instant::now());
+        self.match_started_log_secs = prev_started_log.or(self.log_clock_secs);
+        self.turn_started_log_secs = self.log_clock_secs;
         self.suggested_deck = None;
         self.entities.clear();
         self.current_entity_id = None;
         self.block_stack.clear();
         self.drawn_from_base_entities.clear();
+        self.pre_reconnect_origins = prev_origins;
+        self.reconnected_match = is_reconnect;
         self.player_played_entities.clear();
         self.opponent_played_entities.clear();
         self.battlecry_played_entities.clear();
         self.battlecry_power_counts.clear();
         self.deck_orders.clear();
         self.pending_choice = None;
+        self.resolving_choice = None;
         self.recent_chosen_cthun = None;
         self.graveyards.clear();
         self.mechanic_states.clear();
+        self.sog_triggers.clear();
         self.match_recorded = false;
         self.secret_engine.reset();
         self.last_event = if is_reconnect {
@@ -407,6 +567,7 @@ impl GameState {
                 {
                     self.known_local_player_name = Some(name);
                 }
+                self.refresh_went_first();
             }
             PowerEvent::GameType(gt) => {
                 self.raw_game_type = Some(gt);
@@ -418,13 +579,39 @@ impl GameState {
             }
             PowerEvent::FullEntity { entity_id, card_id } => {
                 self.current_entity_id = Some(entity_id);
+                let restored_origin = self.pre_reconnect_origins.remove(&entity_id);
                 let ent = self.entities.entry(entity_id).or_insert_with(|| Entity {
                     id: entity_id,
                     ..Default::default()
                 });
+                if let Some(prev) = restored_origin {
+                    ent.initial_in_deck = prev.initial_in_deck;
+                    if prev.initial_controller > 0 && ent.initial_controller == 0 {
+                        ent.initial_controller = prev.initial_controller;
+                    }
+                    ent.transformed = prev.transformed;
+                    if !prev.original_card_id.is_empty() && ent.original_card_id.is_empty() {
+                        ent.original_card_id = prev.original_card_id;
+                    }
+                    if prev.was_drawn {
+                        self.drawn_from_base_entities.insert(entity_id);
+                    }
+                }
                 if !card_id.is_empty() {
+                    let is_sog = self.turn <= 1
+                        && card_db
+                            .get_by_id(&card_id)
+                            .map(is_start_of_game_card)
+                            .unwrap_or(false);
+                    if ent.original_card_id.is_empty() && !ent.transformed {
+                        ent.original_card_id = card_id.clone();
+                    }
                     ent.card_id = card_id.clone();
                     ent.remembered_card_id = card_id.clone();
+                    if is_sog && matches!(ent.zone.as_str(), "" | "DECK" | "HAND" | "SETASIDE") {
+                        ent.sog_revealed_card_id = Some(card_id.clone());
+                        ent.hide_from_opponent_hand = true;
+                    }
                     if let Some(cls) = hero_card_id_to_class(&card_id) {
                         if ent.controller > 0 {
                             self.player_classes
@@ -437,18 +624,36 @@ impl GameState {
             PowerEvent::ShowEntity { entity_id, card_id } => {
                 self.current_entity_id = Some(entity_id);
                 let turn = self.turn;
+                let is_sog = !card_id.is_empty()
+                    && card_db
+                        .get_by_id(&card_id)
+                        .map(is_start_of_game_card)
+                        .unwrap_or(false);
                 let ent = self.entities.entry(entity_id).or_insert_with(|| Entity {
                     id: entity_id,
                     ..Default::default()
                 });
                 if !card_id.is_empty() {
+                    if ent.original_card_id.is_empty() && !ent.transformed {
+                        ent.original_card_id = card_id.clone();
+                    }
                     ent.card_id = card_id.clone();
                     ent.remembered_card_id = card_id.clone();
+                    if is_sog
+                        && turn <= 1
+                        && matches!(ent.zone.as_str(), "" | "DECK" | "HAND" | "SETASIDE")
+                    {
+                        ent.sog_revealed_card_id = Some(card_id.clone());
+                        ent.hide_from_opponent_hand = true;
+                    } else if turn > 1 {
+                        ent.hide_from_opponent_hand = false;
+                    }
                 }
                 let controller = ent.controller;
                 // Detecting local player: during opening hand / mulligan (turn <= 1),
-                // SHOW_ENTITY is ONLY emitted for the local player's cards (even while ZONE is still DECK).
+                // SHOW_ENTITY is ONLY emitted for the local player's cards (except Start-of-Game triggers).
                 if !self.local_player_detected
+                    && !is_sog
                     && !card_id.is_empty()
                     && card_id != "GAME_005"
                     && controller > 0
@@ -456,6 +661,7 @@ impl GameState {
                 {
                     self.local_player_id = controller;
                     self.local_player_detected = true;
+                    self.refresh_went_first();
                     if let Some(name) = self.player_names.get(&controller) {
                         if !name.eq_ignore_ascii_case("UNKNOWN HUMAN PLAYER") {
                             self.known_local_player_name = Some(name.clone());
@@ -501,8 +707,18 @@ impl GameState {
                             left_deck = true;
                         }
                         if value == "DECK" {
-                            // Card returned to deck (e.g. Mulligan swap or Tradeable)
-                            self.drawn_from_base_entities.remove(&entity_id);
+                            // Card returned to deck (e.g. Mulligan swap or Tradeable):
+                            // Only restore original deck slot if the card was not transformed into a different card
+                            // and still belongs to its original owner.
+                            let still_original = !ent.transformed
+                                || ent.original_card_id.is_empty()
+                                || ent.card_id.is_empty()
+                                || ent.card_id == ent.original_card_id;
+                            if still_original
+                                && ent.controller == ent.effective_initial_controller()
+                            {
+                                self.drawn_from_base_entities.remove(&entity_id);
+                            }
                         }
                         // Note: keep ent.remembered_card_id on HIDE_ENTITY (e.g. bounced back to HAND)
                         // so opponent hand memory persists until CHANGE_ENTITY or SHUFFLE_DECK.
@@ -516,6 +732,7 @@ impl GameState {
                 if let Some(order) = self.deck_orders.get_mut(&player_id) {
                     order.known_top.clear();
                     order.known_bottom.clear();
+                    order.known_bottom_cards.clear();
                 }
                 // Clear remembered card IDs for cards currently hidden inside the shuffled deck
                 for ent in self.entities.values_mut() {
@@ -530,11 +747,50 @@ impl GameState {
                     id: entity_id,
                     ..Default::default()
                 });
+                if ent.original_card_id.is_empty() && !ent.transformed && !ent.card_id.is_empty() {
+                    ent.original_card_id = ent.card_id.clone();
+                }
+                ent.transformed = true;
                 ent.card_id = card_id.clone();
+                // Clear stale combat/keyword/stat tags so transformed minions never keep ghost
+                // TAUNT / STEALTH / DORMANT / FROZEN / WINDFURY / LAUNCHPAD tags from before transform.
+                for stale_tag in [
+                    "TAUNT",
+                    "STEALTH",
+                    "DORMANT",
+                    "IMMUNE",
+                    "UNTOUCHABLE",
+                    "CANT_BE_ATTACKED",
+                    "LAUNCHPAD",
+                    "TO_BE_DESTROYED",
+                    "FROZEN",
+                    "CANT_ATTACK",
+                    "CANT_ATTACK_HEROES",
+                    "WINDFURY",
+                    "MEGA_WINDFURY",
+                    "CHARGE",
+                    "RUSH",
+                    "TITAN",
+                    "TITAN_ABILITY_USED_1",
+                    "TITAN_ABILITY_USED_2",
+                    "TITAN_ABILITY_USED_3",
+                    "SILENCED",
+                    "DIVINE_SHIELD",
+                    "ATK",
+                    "HEALTH",
+                    "DAMAGE",
+                    "EXHAUSTED",
+                    "JUST_PLAYED",
+                ] {
+                    ent.tags.remove(stale_tag);
+                }
                 if card_id.is_empty() {
                     ent.remembered_card_id.clear();
                 } else {
                     ent.remembered_card_id = card_id;
+                }
+                if self.turn > 1 {
+                    ent.hide_from_opponent_hand = false;
                 }
             }
             PowerEvent::EntityChoicesStart {
@@ -560,10 +816,26 @@ impl GameState {
                     source_entity_id
                         .and_then(|eid| self.entities.get(&eid))
                         .map(|e| e.card_id.clone())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            self.block_stack.iter().rev().find_map(|f| {
+                                if !f.effect_card_id.is_empty() {
+                                    Some(f.effect_card_id.clone())
+                                } else {
+                                    f.entity_id
+                                        .and_then(|eid| self.entities.get(&eid))
+                                        .map(|e| e.card_id.clone())
+                                        .filter(|s| !s.is_empty())
+                                }
+                            })
+                        })
                         .unwrap_or_default()
                 };
-                let is_dredge = is_dredge_source(&src_cid, card_db);
+                let is_put_others_on_bottom =
+                    is_put_others_on_bottom_source(&src_cid, card_db);
+                let is_dredge = !is_put_others_on_bottom && is_dredge_source(&src_cid, card_db);
                 self.recent_chosen_cthun = None;
+                self.resolving_choice = None;
                 self.pending_choice = Some(PendingChoice {
                     choice_id,
                     player_id: resolved_pid,
@@ -572,6 +844,8 @@ impl GameState {
                     source_card_id: src_cid,
                     options: Vec::new(),
                     is_dredge,
+                    is_put_others_on_bottom,
+                    bottom_recorded: false,
                 });
             }
             PowerEvent::EntityChoicesSource { entity_id, card_id } => {
@@ -587,7 +861,13 @@ impl GameState {
                     };
                     if !resolved_cid.is_empty() {
                         pc.source_card_id = resolved_cid;
-                        pc.is_dredge = pc.is_dredge || is_dredge_source(&pc.source_card_id, card_db);
+                        if is_put_others_on_bottom_source(&pc.source_card_id, card_db) {
+                            pc.is_put_others_on_bottom = true;
+                            pc.is_dredge = false;
+                        } else if !pc.is_put_others_on_bottom {
+                            pc.is_dredge =
+                                pc.is_dredge || is_dredge_source(&pc.source_card_id, card_db);
+                        }
                     }
                 }
             }
@@ -598,6 +878,9 @@ impl GameState {
             } => {
                 if let Some(ent) = self.entities.get_mut(&entity_id) {
                     if !card_id.is_empty() {
+                        if ent.original_card_id.is_empty() && !ent.transformed {
+                            ent.original_card_id = card_id.clone();
+                        }
                         ent.card_id = card_id.clone();
                         ent.remembered_card_id = card_id.clone();
                     }
@@ -609,7 +892,7 @@ impl GameState {
                     .unwrap_or(false);
                 if let Some(ref mut pc) = self.pending_choice {
                     pc.options.push((index, entity_id, card_id));
-                    if in_deck && pc.choice_type == "GENERAL" {
+                    if in_deck && pc.choice_type == "GENERAL" && !pc.is_put_others_on_bottom {
                         // Options that currently reside in DECK during a GENERAL choice indicate Dredge
                         pc.is_dredge = true;
                     }
@@ -634,7 +917,10 @@ impl GameState {
                     .map(|pc| pc.choice_id == choice_id)
                     .unwrap_or(false)
                 {
-                    self.pending_choice = None;
+                    // Move into `resolving_choice` instead of dropping immediately so the
+                    // immediately-following `EntityChosenItem` lines can identify unselected options
+                    // (e.g. Waveshaping / `TIME_701` putting the other 2 options on the bottom of deck).
+                    self.resolving_choice = self.pending_choice.take();
                 }
             }
             PowerEvent::EntityChosenItem {
@@ -642,6 +928,33 @@ impl GameState {
                 card_id,
                 player_id,
             } => {
+                // Waveshaping (`TIME_701`) & similar "Discover from deck, put others on bottom" choices:
+                // record the unselected options onto the bottom of the player's deck.
+                let pending_bottom = self
+                    .resolving_choice
+                    .as_mut()
+                    .or(self.pending_choice.as_mut())
+                    .and_then(|pc| {
+                        if pc.is_put_others_on_bottom && !pc.bottom_recorded {
+                            pc.bottom_recorded = true;
+                            let pid = player_id
+                                .filter(|&p| p > 0)
+                                .unwrap_or(pc.player_id);
+                            let unselected: Vec<(i32, String)> = pc
+                                .options
+                                .iter()
+                                .filter(|(_, opt_eid, _)| *opt_eid != entity_id)
+                                .map(|(_, opt_eid, opt_cid)| (*opt_eid, opt_cid.clone()))
+                                .collect();
+                            Some((pid, unselected))
+                        } else {
+                            None
+                        }
+                    });
+                if let Some((pid, unselected)) = pending_bottom {
+                    self.record_unselected_choice_to_deck_bottom(pid, &unselected);
+                }
+
                 // Chosen choice option (e.g. Arcane Seal / C'Thun Ritual picking 1 of the 4 C'Thun abilities)
                 if self.phase != "MULLIGAN" {
                     let (ent_ctrl, ent_cid) = self
@@ -782,9 +1095,63 @@ impl GameState {
                     block_type: block_type.clone(),
                     entity_id,
                     target_id,
+                    effect_card_id: effect_card_id.clone(),
                     secret_triggered: false,
+                    opp_hero_damaged_non_lethal: false,
                     cthun_triggered_mask: 0,
                 });
+
+                // Track Start-of-Game effect triggers (so opponent SOG cards are recorded in opponent_known_deck
+                // and never leaked as known cards in opponent's hand).
+                if block_type == "TRIGGER" && self.turn <= 1 {
+                    let ent_meta = entity_id
+                        .and_then(|eid| self.entities.get(&eid))
+                        .map(|e| (e.controller, e.card_id.clone(), e.zone.clone()));
+                    let sog_cid = if !effect_card_id.is_empty()
+                        && card_db
+                            .get_by_id(&effect_card_id)
+                            .map(is_start_of_game_card)
+                            .unwrap_or(false)
+                    {
+                        Some(effect_card_id.clone())
+                    } else if let Some((_, ref cid, _)) = ent_meta {
+                        if !cid.is_empty()
+                            && card_db
+                                .get_by_id(cid)
+                                .map(is_start_of_game_card)
+                                .unwrap_or(false)
+                        {
+                            Some(cid.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(cid) = sog_cid {
+                        let owner_pid = ent_meta
+                            .as_ref()
+                            .map(|(c, _, _)| *c)
+                            .filter(|&c| c > 0)
+                            .unwrap_or(0);
+                        if owner_pid > 0
+                            && !self
+                                .sog_triggers
+                                .iter()
+                                .any(|(p, e, c)| *p == owner_pid && *e == entity_id && c == &cid)
+                        {
+                            self.sog_triggers.push((owner_pid, entity_id, cid.clone()));
+                        }
+                        if let Some(eid) = entity_id {
+                            if let Some(ent) = self.entities.get_mut(&eid) {
+                                if matches!(ent.zone.as_str(), "" | "DECK" | "HAND" | "SETASIDE") {
+                                    ent.sog_revealed_card_id = Some(cid);
+                                    ent.hide_from_opponent_hand = true;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Count ACTUALLY executed C'Thun abilities inside POWER/TRIGGER/PLAY blocks.
                 if matches!(block_type.as_str(), "POWER" | "TRIGGER" | "PLAY") {
@@ -934,19 +1301,27 @@ impl GameState {
                         if self.started_at.is_none() {
                             self.started_at = Some(Instant::now());
                         }
+                        if self.match_started_log_secs.is_none() {
+                            self.match_started_log_secs = self.log_clock_secs;
+                        }
                         self.phase = "MULLIGAN".to_string();
                         self.turn_started_at = Some(Instant::now());
+                        self.turn_started_log_secs = self.log_clock_secs;
                         self.last_event = "换牌阶段开始".to_string();
                     }
                     "MAIN_READY" => {
                         if self.started_at.is_none() {
                             self.started_at = Some(Instant::now());
                         }
+                        if self.match_started_log_secs.is_none() {
+                            self.match_started_log_secs = self.log_clock_secs;
+                        }
                         if self.phase != "PLAYING" {
                             self.phase = "PLAYING".to_string();
                             self.last_event = "对局正式开始".to_string();
                         }
                         self.turn_started_at = Some(Instant::now());
+                        self.turn_started_log_secs = self.log_clock_secs;
                     }
                     _ => {}
                 },
@@ -954,10 +1329,14 @@ impl GameState {
                     if self.started_at.is_none() {
                         self.started_at = Some(Instant::now());
                     }
+                    if self.match_started_log_secs.is_none() {
+                        self.match_started_log_secs = self.log_clock_secs;
+                    }
                     if let Ok(t) = value.parse::<i32>() {
                         self.turn = t;
                         if self.phase == "PLAYING" {
                             self.turn_started_at = Some(Instant::now());
+                            self.turn_started_log_secs = self.log_clock_secs;
                             self.last_event = format!("第 {} 回合", (t + 1) / 2);
                         }
                     }
@@ -1026,14 +1405,12 @@ impl GameState {
                     self.mechanic_states.entry(pid).or_default().on_new_turn();
                     if self.phase == "PLAYING" {
                         self.turn_started_at = Some(Instant::now());
+                        self.turn_started_log_secs = self.log_clock_secs;
                     }
                 }
                 "FIRST_PLAYER" if value == "1" => {
-                    if pid == self.local_player_id {
-                        self.went_first = true;
-                    } else {
-                        self.went_first = false;
-                    }
+                    self.first_player_id = Some(pid);
+                    self.refresh_went_first();
                 }
                 "FATIGUE" => {
                     if let Ok(f) = value.parse::<i32>() {
@@ -1071,7 +1448,23 @@ impl GameState {
         let turn = self.turn;
         let local_pid = self.local_player_id;
 
-        let (controller, card_id, new_zone, card_type, initial_in_deck, has_creator) = {
+        let prev_damage: i32 = self
+            .entities
+            .get(&entity_id)
+            .and_then(|e| e.tags.get("DAMAGE"))
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+
+        let (
+            controller,
+            initial_controller,
+            card_id,
+            new_zone,
+            card_type,
+            initial_in_deck,
+            has_creator,
+            transformed_different,
+        ) = {
             let ent = self.entities.entry(entity_id).or_insert_with(|| Entity {
                 id: entity_id,
                 ..Default::default()
@@ -1081,6 +1474,9 @@ impl GameState {
             match tag {
                 "CONTROLLER" => {
                     if let Ok(c) = value.parse::<i32>() {
+                        if ent.initial_controller == 0 && c > 0 {
+                            ent.initial_controller = c;
+                        }
                         ent.controller = c;
                         if let Some(cls) = resolve_hero_class(&ent.card_id, card_db) {
                             self.player_classes.insert(c, cls);
@@ -1100,13 +1496,18 @@ impl GameState {
                     if prev_zone.is_empty() && value == "DECK" {
                         ent.initial_in_deck = true;
                     }
+                    if value == "PLAY" && prev_zone != "PLAY" {
+                        ent.turn_entered_play = if prev_zone.is_empty() && self.reconnected_match {
+                            -1
+                        } else {
+                            turn
+                        };
+                    }
                     if value == "HAND" && prev_zone != "HAND" {
                         // On mid-game reconnect, Hearthstone dumps local player's hand via FULL_ENTITY with known CardID,
                         // while opponent's hand cards have empty CardID. Only use non-generated cards to avoid
                         // misidentifying face-up opponent tokens (e.g. Fire Fly Flame Elemental).
-                        let is_generated_card = ent.displayed_creator_id.is_some()
-                            || ent.creator_id.is_some()
-                            || ent.creator_dbf_id.is_some();
+                        let is_generated_card = ent.has_any_creator();
                         if !self.local_player_detected
                             && prev_zone.is_empty()
                             && !is_generated_card
@@ -1118,6 +1519,9 @@ impl GameState {
                         {
                             self.local_player_id = ent.controller;
                             self.local_player_detected = true;
+                            if let Some(fpid) = self.first_player_id {
+                                self.went_first = fpid == self.local_player_id;
+                            }
                             if let Some(name) = self.player_names.get(&ent.controller) {
                                 if !name.eq_ignore_ascii_case("UNKNOWN HUMAN PLAYER") {
                                     self.known_local_player_name = Some(name.clone());
@@ -1202,13 +1606,19 @@ impl GameState {
                 _ => {}
             }
 
+            let transformed_different = ent.transformed
+                && !ent.original_card_id.is_empty()
+                && !ent.card_id.is_empty()
+                && ent.card_id != ent.original_card_id;
             (
                 ent.controller,
+                ent.effective_initial_controller(),
                 ent.card_id.clone(),
                 ent.zone.clone(),
                 ent.card_type.clone(),
                 ent.initial_in_deck,
-                ent.creator_id.is_some(),
+                ent.has_any_creator(),
+                transformed_different,
             )
         };
 
@@ -1245,6 +1655,34 @@ impl GameState {
                     {
                         self.player_classes
                             .insert(effective_controller, info.card_class.to_uppercase());
+                    }
+                }
+            }
+        }
+
+        // C5: Detect confirmed non-lethal damage to the opponent HERO for post-block Evasion exclusion.
+        // Never excludes solely on raw META_DATA (which lacks target ID); requires confirmed opponent
+        // HERO entity DAMAGE increase with remaining health > 0, evaluated only after BLOCK_END.
+        if tag == "DAMAGE" && !self.secret_engine.active.is_empty() {
+            let opp_pid = if local_pid == 1 { 2 } else { 1 };
+            let is_opp_hero = self.hero_entity_ids.get(&opp_pid) == Some(&entity_id)
+                || (card_type == "HERO" && controller == opp_pid);
+            if is_opp_hero {
+                if let Ok(new_dmg) = value.parse::<i32>() {
+                    let hero_health = self
+                        .entities
+                        .get(&entity_id)
+                        .and_then(|e| e.tags.get("HEALTH"))
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .unwrap_or(30);
+                    let opp_alive = !matches!(
+                        self.player_playstates.get(&opp_pid).map(|s| s.as_str()),
+                        Some("LOST" | "CONCEDED" | "TIED")
+                    );
+                    if new_dmg > prev_damage && hero_health > 0 && new_dmg < hero_health && opp_alive {
+                        if let Some(frame) = self.block_stack.last_mut() {
+                            frame.opp_hero_damaged_non_lethal = true;
+                        }
                     }
                 }
             }
@@ -1293,12 +1731,27 @@ impl GameState {
 
         // Zone transition side-effects
         if tag == "ZONE" && prev_zone != new_zone {
-            // Local player's deck card left DECK -> deduct; returned to DECK (mulligan/trade) -> restore
-            if controller == local_pid && initial_in_deck && !has_creator {
+            // Once an entity enters a public zone (PLAY/GRAVEYARD/SECRET/REMOVEDFROMGAME) or bounces
+            // from PLAY back to HAND, clear the Start-of-Game hand-hide suppression.
+            if matches!(
+                new_zone.as_str(),
+                "PLAY" | "GRAVEYARD" | "SECRET" | "REMOVEDFROMGAME"
+            ) || (prev_zone == "PLAY" && new_zone == "HAND")
+            {
+                if let Some(ent) = self.entities.get_mut(&entity_id) {
+                    ent.hide_from_opponent_hand = false;
+                }
+            }
+
+            // Track base deck cards leaving/returning to DECK for any player (filtered by initial_controller at snapshot time
+            // so late local_player_id detection never drops mulligan/early draws).
+            if initial_in_deck && !has_creator {
                 if prev_zone == "DECK" && new_zone != "DECK" {
                     self.drawn_from_base_entities.insert(entity_id);
                 } else if new_zone == "DECK" {
-                    self.drawn_from_base_entities.remove(&entity_id);
+                    if !transformed_different && controller == initial_controller {
+                        self.drawn_from_base_entities.remove(&entity_id);
+                    }
                 }
             }
 
@@ -1513,20 +1966,37 @@ impl GameState {
                         .unwrap_or(false);
 
                 if !is_non_secret_tag && !is_face_up_non_secret {
-                    let opp_class = self
-                        .player_classes
-                        .get(&controller)
-                        .cloned()
-                        .unwrap_or_else(|| "MAGE".to_string());
+                    let secret_class_tag = self
+                        .entities
+                        .get(&entity_id)
+                        .and_then(|e| e.tags.get("CLASS"))
+                        .and_then(|v| parse_class_tag_value(v));
+                    let from_fyrakk = self.is_entity_or_block_from_fyrakk(entity_id, card_db);
                     let standard_only = self.is_standard_card_pool();
-                    self.secret_engine.add_secret(
-                        entity_id,
-                        &opp_class,
-                        (self.turn + 1) / 2,
-                        standard_only,
-                        card_db,
-                    );
-                    self.last_event = "对手挂上了一个奥秘".to_string();
+                    if from_fyrakk {
+                        self.secret_engine.add_secret_filtered(
+                            entity_id,
+                            secret_class_tag.as_deref(),
+                            Some("FIRE"),
+                            (self.turn + 1) / 2,
+                            standard_only,
+                            card_db,
+                        );
+                        self.last_event = "对手由菲莱克挂上了火焰奥秘".to_string();
+                    } else {
+                        let effective_class = secret_class_tag
+                            .or_else(|| self.player_classes.get(&controller).cloned())
+                            .unwrap_or_else(|| "MAGE".to_string());
+                        self.secret_engine.add_secret_filtered(
+                            entity_id,
+                            Some(&effective_class),
+                            None,
+                            (self.turn + 1) / 2,
+                            standard_only,
+                            card_db,
+                        );
+                        self.last_event = "对手挂上了一个奥秘".to_string();
+                    }
                 }
             }
 
@@ -1578,6 +2048,38 @@ impl GameState {
             }
         }
 
+        // Refine active opponent secret if CLASS or CREATOR (e.g. Fyrakk) arrives after ZONE=SECRET
+        if controller != local_pid && controller > 0 && new_zone == "SECRET" {
+            if tag == "CLASS" {
+                if let Some(cls) = parse_class_tag_value(value) {
+                    let standard_only = self.is_standard_card_pool();
+                    self.secret_engine.refine_secret(
+                        entity_id,
+                        Some(&cls),
+                        None,
+                        standard_only,
+                        card_db,
+                    );
+                }
+            } else if matches!(tag, "CREATOR" | "DISPLAYED_CREATOR" | "CREATOR_DBID") {
+                if self.is_entity_or_block_from_fyrakk(entity_id, card_db) {
+                    let secret_class_tag = self
+                        .entities
+                        .get(&entity_id)
+                        .and_then(|e| e.tags.get("CLASS"))
+                        .and_then(|v| parse_class_tag_value(v));
+                    let standard_only = self.is_standard_card_pool();
+                    self.secret_engine.refine_secret(
+                        entity_id,
+                        secret_class_tag.as_deref(),
+                        Some("FIRE"),
+                        standard_only,
+                        card_db,
+                    );
+                }
+            }
+        }
+
         // Deck order tracking on ZONE_POSITION updates while already inside DECK (e.g. Dredge put-on-top or sink-to-bottom)
         if tag == "ZONE_POSITION" && new_zone == "DECK" && controller > 0 {
             let new_pos = value.parse::<i32>().unwrap_or(0);
@@ -1603,13 +2105,116 @@ impl GameState {
                     && new_pos >= deck_size
                 {
                     self.push_deck_top(controller, entity_id);
-                } else if placement == DeckPlacement::Bottom && new_pos == 1 {
+                } else if placement == DeckPlacement::Bottom
+                    && (new_pos == 1 || (deck_size > 2 && new_pos <= 2))
+                {
                     self.push_deck_bottom(controller, entity_id);
                 }
             }
         }
 
         None
+    }
+
+    fn record_unselected_choice_to_deck_bottom(
+        &mut self,
+        player_id: i32,
+        unselected: &[(i32, String)],
+    ) {
+        if player_id <= 0 || unselected.is_empty() {
+            return;
+        }
+        for (opt_eid, opt_cid) in unselected {
+            let (in_deck, copied_from_in_deck, resolved_cid) = {
+                let ent = self.entities.get(opt_eid);
+                let cid = if !opt_cid.is_empty() {
+                    opt_cid.clone()
+                } else {
+                    ent.map(|e| {
+                        if !e.card_id.is_empty() {
+                            e.card_id.clone()
+                        } else {
+                            e.remembered_card_id.clone()
+                        }
+                    })
+                    .unwrap_or_default()
+                };
+                let direct_deck = ent
+                    .map(|e| e.zone == "DECK" && (e.controller == player_id || e.controller == 0))
+                    .unwrap_or(false);
+                let copied_id = ent
+                    .and_then(|e| e.tags.get("COPIED_FROM_ENTITY_ID"))
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .filter(|&id| id > 0)
+                    .filter(|id| {
+                        self.entities
+                            .get(id)
+                            .map(|re| {
+                                re.zone == "DECK"
+                                    && (re.controller == player_id || re.controller == 0)
+                            })
+                            .unwrap_or(false)
+                    });
+                (direct_deck, copied_id, cid)
+            };
+
+            if in_deck {
+                if !resolved_cid.is_empty() {
+                    if let Some(ent) = self.entities.get_mut(opt_eid) {
+                        ent.remembered_card_id = resolved_cid;
+                    }
+                }
+                self.push_deck_bottom(player_id, *opt_eid);
+            } else if let Some(real_eid) = copied_from_in_deck {
+                if !resolved_cid.is_empty() {
+                    if let Some(ent) = self.entities.get_mut(&real_eid) {
+                        ent.remembered_card_id = resolved_cid;
+                    }
+                }
+                self.push_deck_bottom(player_id, real_eid);
+            } else if !resolved_cid.is_empty() {
+                let order = self.deck_orders.entry(player_id).or_default();
+                order.known_bottom_cards.insert(0, resolved_cid);
+            }
+        }
+    }
+
+    fn is_entity_or_block_from_fyrakk(&self, entity_id: i32, card_db: &CardDb) -> bool {
+        // 1. Check active block stack (Fyrakk casts Fire spells inside its Battlecry POWER/TRIGGER block)
+        for frame in self.block_stack.iter().rev() {
+            if is_fyrakk_card_id(&frame.effect_card_id, card_db) {
+                return true;
+            }
+            if let Some(eid) = frame.entity_id {
+                if let Some(ent) = self.entities.get(&eid) {
+                    if is_fyrakk_card_id(&ent.card_id, card_db)
+                        || is_fyrakk_card_id(&ent.remembered_card_id, card_db)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        // 2. Check explicit creator references on the secret entity itself
+        if let Some(ent) = self.entities.get(&entity_id) {
+            for creator_eid in [ent.displayed_creator_id, ent.creator_id].into_iter().flatten() {
+                if let Some(ce) = self.entities.get(&creator_eid) {
+                    if is_fyrakk_card_id(&ce.card_id, card_db)
+                        || is_fyrakk_card_id(&ce.remembered_card_id, card_db)
+                    {
+                        return true;
+                    }
+                }
+            }
+            if let Some(dbf) = ent.creator_dbf_id {
+                if let Some(info) = card_db.get_by_dbf(dbf) {
+                    if is_fyrakk_card_id(&info.card_id, card_db) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn remove_from_deck_orders(&mut self, entity_id: i32) {
@@ -1660,6 +2265,11 @@ impl GameState {
     fn handle_block_end(&mut self, frame: BlockFrame, card_db: &CardDb) {
         if frame.secret_triggered || self.secret_engine.active.is_empty() {
             return;
+        }
+        // C5: If opponent hero suffered confirmed non-lethal damage inside this block and no secret
+        // triggered before block end, exclude hero-damage secrets (e.g. Evasion).
+        if frame.opp_hero_damaged_non_lethal {
+            self.secret_engine.on_opponent_hero_damaged();
         }
         let Some(eid) = frame.entity_id else {
             return;
@@ -1744,10 +2354,16 @@ impl GameState {
 
     fn build_match_record(&self, result: String) -> MatchRecord {
         let opp_pid = if self.local_player_id == 1 { 2 } else { 1 };
-        let duration_sec = self
+        let wall_dur = self
             .started_at
             .map(|s| s.elapsed().as_secs() as i32)
             .unwrap_or(0);
+        let duration_sec = match (self.log_clock_secs, self.match_started_log_secs) {
+            (Some(now_log), Some(start_log)) if now_log >= start_log => {
+                ((now_log - start_log).round() as i32).max(wall_dur)
+            }
+            _ => wall_dur,
+        };
         let played_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -1771,7 +2387,10 @@ impl GameState {
             opponent_name: self.player_names.get(&opp_pid).cloned(),
             game_format: self.game_format.clone(),
             result,
-            went_first: self.went_first,
+            went_first: self
+                .first_player_id
+                .map(|fpid| fpid == self.local_player_id)
+                .unwrap_or(self.went_first),
             turns: (self.turn + 1) / 2,
             duration_sec,
             played_at,
@@ -1779,6 +2398,11 @@ impl GameState {
         }
     }
 
+    /// C4: Compute face-reachable lethal board damage (`total` potential face damage across
+    /// non-blocked characters, `ready` immediately face-reachable damage this turn).
+    /// Excludes DORMANT, LAUNCHPAD (unlaunched Starships), CANT_ATTACK, FROZEN,
+    /// CANT_ATTACK_HEROES, UNTOUCHABLE, TO_BE_DESTROYED, dead minions, freshly-played
+    /// Rush-only minions (cannot hit hero on the turn played), and Titans with unused abilities.
     fn compute_board_attack(&self, player_id: i32, card_db: &CardDb) -> (i32, i32) {
         let mut total = 0;
         let mut ready = 0;
@@ -1786,11 +2410,45 @@ impl GameState {
             if ent.controller != player_id || ent.zone != "PLAY" {
                 continue;
             }
-            if !matches!(ent.card_type.as_str(), "MINION" | "HERO") {
+            let effective_type = if !ent.card_type.is_empty() {
+                ent.card_type.as_str()
+            } else {
+                card_db
+                    .get_by_id(&ent.card_id)
+                    .map(|c| c.card_type.as_str())
+                    .unwrap_or("")
+            };
+            if !matches!(effective_type, "MINION" | "HERO") {
                 continue;
             }
-            let is_tag_one = |k: &str| ent.tags.get(k).map(|v| v == "1").unwrap_or(false);
-            if is_tag_one("DORMANT") || is_tag_one("CANT_ATTACK") || is_tag_one("FROZEN") {
+            let is_pos = |k: &str| {
+                ent.tags
+                    .get(k)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .map(|n| n > 0)
+                    .unwrap_or(false)
+            };
+            if is_pos("DORMANT")
+                || is_pos("LAUNCHPAD")
+                || is_pos("CANT_ATTACK")
+                || is_pos("FROZEN")
+                || is_pos("CANT_ATTACK_HEROES")
+                || is_pos("UNTOUCHABLE")
+                || is_pos("TO_BE_DESTROYED")
+            {
+                continue;
+            }
+            let health = ent
+                .tags
+                .get("HEALTH")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            let damage = ent
+                .tags
+                .get("DAMAGE")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            if health > 0 && damage >= health {
                 continue;
             }
             let base_atk = ent
@@ -1802,9 +2460,14 @@ impl GameState {
             if base_atk <= 0 {
                 continue;
             }
-            let attacks_per_turn = if is_tag_one("MEGA_WINDFURY") {
+            let windfury_val = ent
+                .tags
+                .get("WINDFURY")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            let attacks_per_turn = if is_pos("MEGA_WINDFURY") || windfury_val >= 3 {
                 4
-            } else if is_tag_one("WINDFURY") {
+            } else if windfury_val >= 1 {
                 2
             } else {
                 1
@@ -1817,13 +2480,99 @@ impl GameState {
 
             total += base_atk * attacks_per_turn;
 
-            let exhausted = is_tag_one("EXHAUSTED");
-            if !exhausted {
+            let exhausted = is_pos("EXHAUSTED");
+            let has_charge = is_pos("CHARGE")
+                || (!is_pos("SILENCED")
+                    && card_db
+                        .get_by_id(&ent.card_id)
+                        .map(|c| c.mechanics.iter().any(|m| m.eq_ignore_ascii_case("CHARGE")))
+                        .unwrap_or(false));
+            let has_rush = is_pos("RUSH")
+                || (!is_pos("SILENCED")
+                    && card_db
+                        .get_by_id(&ent.card_id)
+                        .map(|c| c.mechanics.iter().any(|m| m.eq_ignore_ascii_case("RUSH")))
+                        .unwrap_or(false));
+            let entered_this_turn = is_pos("JUST_PLAYED")
+                || ent
+                    .tags
+                    .get("NUM_TURNS_IN_PLAY")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    == Some(0)
+                || (self.turn > 0 && ent.turn_entered_play == self.turn);
+            let rush_cant_hit_face =
+                effective_type == "MINION" && has_rush && !has_charge && entered_this_turn;
+
+            let titan_locked = is_pos("TITAN")
+                && !(is_pos("TITAN_ABILITY_USED_1")
+                    && is_pos("TITAN_ABILITY_USED_2")
+                    && is_pos("TITAN_ABILITY_USED_3"));
+
+            if !exhausted && !rush_cant_hit_face && !titan_locked {
                 let remaining_swings = (attacks_per_turn - num_attacks_this_turn).max(0);
                 ready += base_atk * remaining_swings;
             }
         }
         (total, ready)
+    }
+
+    fn has_active_taunt(&self, player_id: i32, card_db: &CardDb) -> bool {
+        self.entities.values().any(|ent| {
+            if ent.controller != player_id || ent.zone != "PLAY" {
+                return false;
+            }
+            let is_minion = ent.card_type == "MINION"
+                || (ent.card_type.is_empty()
+                    && !ent.card_id.is_empty()
+                    && card_db
+                        .get_by_id(&ent.card_id)
+                        .map(|c| c.card_type.eq_ignore_ascii_case("MINION"))
+                        .unwrap_or(false));
+            if !is_minion {
+                return false;
+            }
+            let is_pos = |k: &str| {
+                ent.tags
+                    .get(k)
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .map(|n| n > 0)
+                    .unwrap_or(false)
+            };
+            if is_pos("STEALTH")
+                || is_pos("DORMANT")
+                || is_pos("IMMUNE")
+                || is_pos("UNTOUCHABLE")
+                || is_pos("CANT_BE_ATTACKED")
+                || is_pos("LAUNCHPAD")
+                || is_pos("TO_BE_DESTROYED")
+            {
+                return false;
+            }
+            let health = ent
+                .tags
+                .get("HEALTH")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            let damage = ent
+                .tags
+                .get("DAMAGE")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(0);
+            if health > 0 && damage >= health {
+                return false;
+            }
+            match ent.tags.get("TAUNT") {
+                Some(v) => v.parse::<i32>().map(|n| n > 0).unwrap_or(false),
+                None => {
+                    !is_pos("SILENCED")
+                        && !ent.card_id.is_empty()
+                        && card_db
+                            .get_by_id(&ent.card_id)
+                            .map(|c| c.mechanics.iter().any(|m| m.eq_ignore_ascii_case("TAUNT")))
+                            .unwrap_or(false)
+                }
+            }
+        })
     }
 
     pub fn snapshot(&self, card_db: &CardDb) -> GameStateSnapshot {
@@ -1859,27 +2608,81 @@ impl GameState {
                 item.remaining += entry.count as i32;
             }
 
-            // Subtract drawn base entities (only those actually no longer in DECK)
-            for &eid in &self.drawn_from_base_entities {
-                if let Some(ent) = self.entities.get(&eid) {
-                    if ent.zone != "DECK" {
-                        if let Some(card) = player_deck_map.get_mut(&(ent.card_id.clone(), false)) {
-                            card.remaining = (card.remaining - 1).max(0);
-                        }
+            // Subtract drawn base entities using their original pre-transform deck identity,
+            // plus reconciled non-generated cards observed outside DECK after a reconnect snapshot.
+            let mut deducted_entities: HashSet<i32> = HashSet::new();
+            for (&eid, ent) in &self.entities {
+                if ent.effective_initial_controller() != local_pid || ent.has_any_creator() {
+                    continue;
+                }
+                if ent.card_id == "GAME_005"
+                    || matches!(
+                        ent.card_type.as_str(),
+                        "HERO" | "HERO_POWER" | "ENCHANTMENT" | "GAME" | "PLAYER"
+                    )
+                {
+                    continue;
+                }
+                let transformed_away = ent.transformed
+                    && !ent.original_card_id.is_empty()
+                    && !ent.card_id.is_empty()
+                    && ent.card_id != ent.original_card_id;
+                let left_local_deck =
+                    ent.zone != "DECK" || ent.controller != local_pid || transformed_away;
+                if !left_local_deck {
+                    continue;
+                }
+                let is_confirmed_base = self.drawn_from_base_entities.contains(&eid)
+                    || (ent.initial_in_deck && left_local_deck)
+                    || (self.reconnected_match
+                        && matches!(
+                            ent.zone.as_str(),
+                            "HAND" | "PLAY" | "GRAVEYARD" | "SECRET" | "REMOVEDFROMGAME"
+                        ));
+                if !is_confirmed_base {
+                    continue;
+                }
+                if let Some(deduct_id) = ent.base_deck_card_id() {
+                    if let Some(card) = player_deck_map.get_mut(&(deduct_id.to_string(), false)) {
+                        card.remaining = (card.remaining - 1).max(0);
+                        deducted_entities.insert(eid);
                     }
+                }
+            }
+            // Account for base entities drawn before reconnect that have not yet reappeared in the reconnect dump
+            for (&eid, origin) in &self.pre_reconnect_origins {
+                if deducted_entities.contains(&eid)
+                    || self.entities.contains_key(&eid)
+                    || !origin.was_drawn
+                    || !origin.initial_in_deck
+                    || origin.initial_controller != local_pid
+                    || origin.original_card_id.is_empty()
+                {
+                    continue;
+                }
+                if let Some(card) = player_deck_map.get_mut(&(origin.original_card_id.clone(), false))
+                {
+                    card.remaining = (card.remaining - 1).max(0);
                 }
             }
         }
 
-        // Add any shuffled / generated cards currently in local player's DECK
+        // Add any shuffled / generated / transformed cards currently in local player's DECK
         for ent in self.entities.values() {
+            let transformed_in_deck = ent.transformed
+                && !ent.original_card_id.is_empty()
+                && !ent.card_id.is_empty()
+                && ent.card_id != ent.original_card_id;
             if ent.controller == local_pid
                 && ent.zone == "DECK"
                 && !ent.card_id.is_empty()
-                && (ent.creator_id.is_some() || !ent.initial_in_deck || self.active_deck.is_none())
+                && (ent.has_any_creator()
+                    || !ent.initial_in_deck
+                    || transformed_in_deck
+                    || self.active_deck.is_none())
             {
                 let info = card_db.get_by_id(&ent.card_id);
-                let is_gen = ent.creator_id.is_some() || !ent.initial_in_deck;
+                let is_gen = ent.has_any_creator() || !ent.initial_in_deck || transformed_in_deck;
                 let item = player_deck_map
                     .entry((ent.card_id.clone(), is_gen))
                     .or_insert_with(|| {
@@ -1911,7 +2714,13 @@ impl GameState {
             .values()
             .filter(|e| e.controller == local_pid && e.zone == "DECK")
             .count() as i32;
-        let player_deck_count = if self.in_game && player_deck_entities > 0 {
+        let local_deck_synced = self.entities.values().any(|e| {
+            (e.effective_initial_controller() == local_pid || e.controller == local_pid)
+                && (e.initial_in_deck || e.zone == "DECK")
+        });
+        let player_deck_count = if self.in_game && local_deck_synced {
+            player_deck_entities
+        } else if self.in_game && player_deck_entities > 0 {
             player_deck_entities
         } else {
             player_deck.iter().map(|c| c.remaining).sum()
@@ -2047,7 +2856,9 @@ impl GameState {
             .values()
             .filter(|e| e.controller == opp_pid && e.zone == "HAND")
             .map(|e| {
-                let effective_cid = if !e.card_id.is_empty() {
+                let effective_cid = if e.hide_from_opponent_hand {
+                    None
+                } else if !e.card_id.is_empty() {
                     Some(e.card_id.as_str())
                 } else if !e.remembered_card_id.is_empty() {
                     Some(e.remembered_card_id.as_str())
@@ -2160,9 +2971,28 @@ impl GameState {
         let deck_status = self.compute_deck_status(&player_deck, local_pid, card_db);
 
         // 3ab. Known Deck Top / Bottom Order
-        let player_deck_top = self.resolve_deck_order_list(local_pid, true, card_db);
-        let player_deck_bottom = self.resolve_deck_order_list(local_pid, false, card_db);
-        let opponent_deck_top = self.resolve_deck_order_list(opp_pid, true, card_db);
+        let player_remaining_by_cid: HashMap<String, i32> = {
+            let mut m = HashMap::new();
+            for c in &player_deck {
+                if c.remaining > 0 {
+                    *m.entry(c.card_id.clone()).or_insert(0) += c.remaining;
+                }
+            }
+            m
+        };
+        let player_deck_top = self.resolve_deck_order_list(local_pid, true, None, card_db);
+        let player_deck_bottom = self.resolve_deck_order_list(
+            local_pid,
+            false,
+            if self.active_deck.is_some() || !player_remaining_by_cid.is_empty() {
+                Some(&player_remaining_by_cid)
+            } else {
+                None
+            },
+            card_db,
+        );
+        let opponent_deck_top = self.resolve_deck_order_list(opp_pid, true, None, card_db);
+        let opponent_known_deck = self.compute_opponent_known_deck(opp_pid, card_db);
 
         // 3ac. Graveyard Snapshots
         let player_graveyard = self
@@ -2244,6 +3074,7 @@ impl GameState {
             if pc.player_id != local_pid
                 || pc.choice_type != "GENERAL"
                 || pc.is_dredge
+                || pc.is_put_others_on_bottom
                 || pc.source_card_id.is_empty()
             {
                 return None;
@@ -2261,10 +3092,12 @@ impl GameState {
             }
         });
 
-        // 3b. Board Attack Calculator (minions + hero in PLAY, respecting Windfury/Frozen/CantAttack/Dormant/Exhausted)
+        // 3b. Face-reachable Board Attack Calculator (respects Windfury/Frozen/CantAttack/CantAttackHeroes/Rush/Charge/Dormant/Launchpad/Exhausted/Titan)
         let (player_board_attack, player_ready_attack) =
             self.compute_board_attack(local_pid, card_db);
         let (opponent_board_attack, _) = self.compute_board_attack(opp_pid, card_db);
+        let opponent_has_taunt = self.has_active_taunt(opp_pid, card_db);
+        let player_has_taunt = self.has_active_taunt(local_pid, card_db);
 
         // 4. Turn / Mulligan timer (driven by Power.log `tag=TIMEOUT`: T1=45s, T2=55s, T3+=75s; Mulligan=75s)
         let player_turn_num = (self.turn + 1) / 2;
@@ -2279,10 +3112,20 @@ impl GameState {
                 _ => 75,
             }
         };
-        let elapsed = self
+        let wall_elapsed = self
             .turn_started_at
             .map(|t| t.elapsed().as_secs() as i32)
             .unwrap_or(0);
+        let elapsed = match (self.log_clock_secs, self.turn_started_log_secs) {
+            (Some(now_log), Some(turn_log)) if now_log >= turn_log => {
+                let since_last_log = self
+                    .last_log_wall
+                    .map(|w| w.elapsed().as_secs_f64())
+                    .unwrap_or(0.0);
+                ((now_log - turn_log + since_last_log).floor() as i32).max(wall_elapsed)
+            }
+            _ => wall_elapsed,
+        };
         let turn_seconds_remaining = if self.in_game {
             (turn_duration - elapsed).max(0)
         } else {
@@ -2296,6 +3139,10 @@ impl GameState {
             game_format: self.game_format.clone(),
             turn: player_turn_num,
             is_player_turn: self.current_player_id == local_pid,
+            went_first: self
+                .first_player_id
+                .map(|fpid| fpid == local_pid)
+                .unwrap_or(self.went_first),
             turn_seconds_remaining,
             turn_duration,
             player_name: self
@@ -2333,11 +3180,14 @@ impl GameState {
             draw_prob_two,
             opponent_played,
             opponent_hand,
+            opponent_known_deck,
             opponent_deck_count,
             opponent_fatigue: *self.player_fatigue.get(&opp_pid).unwrap_or(&0),
             player_board_attack,
             player_ready_attack,
             opponent_board_attack,
+            opponent_has_taunt,
+            player_has_taunt,
             active_secrets: self.secret_engine.active.clone(),
             last_event: self.last_event.clone(),
             deck_status,
@@ -2351,6 +3201,133 @@ impl GameState {
             opponent_counters,
             active_discover_pool,
         }
+    }
+
+    fn compute_opponent_known_deck(&self, opp_pid: i32, card_db: &CardDb) -> Vec<ResolvedDeckCard> {
+        let mut real_entities_by_cid: HashMap<String, HashSet<i32>> = HashMap::new();
+        let mut triggered_cids: HashSet<String> = HashSet::new();
+
+        for e in self.entities.values() {
+            if e.controller != opp_pid {
+                continue;
+            }
+            let Some(ref cid) = e.sog_revealed_card_id else {
+                continue;
+            };
+            if cid.is_empty() {
+                continue;
+            }
+            // Cards that destroy/remove themselves at Start of Game (e.g. C'Thun the Shattered)
+            // without ever being played are no longer inside the opponent's deck.
+            if e.zone == "REMOVEDFROMGAME" && !self.opponent_played_entities.contains(&e.id) {
+                continue;
+            }
+            if matches!(
+                e.zone.as_str(),
+                "DECK" | "HAND" | "PLAY" | "GRAVEYARD" | "SECRET"
+            ) {
+                real_entities_by_cid
+                    .entry(cid.clone())
+                    .or_default()
+                    .insert(e.id);
+            } else {
+                triggered_cids.insert(cid.clone());
+            }
+        }
+
+        for (pid, eid_opt, cid) in &self.sog_triggers {
+            if *pid != opp_pid || cid.is_empty() {
+                continue;
+            }
+            if let Some(eid) = eid_opt {
+                if let Some(ent) = self.entities.get(eid) {
+                    if ent.zone == "REMOVEDFROMGAME"
+                        && !self.opponent_played_entities.contains(eid)
+                    {
+                        continue;
+                    }
+                }
+            }
+            triggered_cids.insert(cid.clone());
+        }
+
+        let mut all_cids: HashSet<String> = real_entities_by_cid.keys().cloned().collect();
+        all_cids.extend(triggered_cids.iter().cloned());
+
+        let mut out = Vec::new();
+        for cid in all_cids {
+            let info = card_db.get_by_id(&cid);
+            let max_copies = if info
+                .map(|i| i.rarity.eq_ignore_ascii_case("LEGENDARY"))
+                .unwrap_or(false)
+            {
+                1usize
+            } else {
+                2usize
+            };
+            let detected = if let Some(set) = real_entities_by_cid.get(&cid) {
+                set.len().min(max_copies)
+            } else if triggered_cids.contains(&cid) {
+                1
+            } else {
+                0
+            };
+            if detected == 0 {
+                continue;
+            }
+
+            // Deduct copies the opponent has already played, put on board/secret, or discarded/burned.
+            let mut used_ids: HashSet<i32> = HashSet::new();
+            for e in self.entities.values() {
+                if e.controller != opp_pid {
+                    continue;
+                }
+                let matches_cid = e.card_id == cid
+                    || e.remembered_card_id == cid
+                    || e.original_card_id == cid;
+                if !matches_cid {
+                    continue;
+                }
+                let is_used = self.opponent_played_entities.contains(&e.id)
+                    || matches!(
+                        e.zone.as_str(),
+                        "PLAY" | "GRAVEYARD" | "SECRET" | "REMOVEDFROMGAME"
+                    );
+                if is_used {
+                    used_ids.insert(e.id);
+                }
+            }
+
+            let remaining = (detected as i32 - used_ids.len() as i32).max(0);
+            if remaining <= 0 {
+                continue;
+            }
+
+            out.push(ResolvedDeckCard {
+                dbf_id: info.map(|i| i.dbf_id).unwrap_or(0),
+                card_id: cid.clone(),
+                name: info.map(|i| i.name.clone()).unwrap_or_else(|| cid.clone()),
+                cost: info.map(|i| i.cost).unwrap_or(0),
+                rarity: info
+                    .map(|i| i.rarity.clone())
+                    .unwrap_or_else(|| "COMMON".to_string()),
+                card_class: info
+                    .map(|i| i.card_class.clone())
+                    .unwrap_or_else(|| "NEUTRAL".to_string()),
+                count: remaining as u32,
+                remaining,
+                generated: false,
+                text: info.map(|i| i.text.clone()).unwrap_or_default(),
+                attack: info.and_then(|i| i.attack),
+                health: info.and_then(|i| i.health),
+                spell_school: info.and_then(|i| i.spell_school.clone()),
+                races: info.map(|i| i.races.clone()).unwrap_or_default(),
+                mechanics: info.map(|i| i.mechanics.clone()).unwrap_or_default(),
+            });
+        }
+
+        out.sort_by(|a, b| a.cost.cmp(&b.cost).then_with(|| a.name.cmp(&b.name)));
+        out
     }
 
     fn compute_player_sideboards(&self, local_pid: i32, card_db: &CardDb) -> Vec<SideboardGroup> {
@@ -2509,6 +3486,7 @@ impl GameState {
         &self,
         player_id: i32,
         top: bool,
+        remaining_by_cid: Option<&HashMap<String, i32>>,
         card_db: &CardDb,
     ) -> Vec<ResolvedDeckCard> {
         let Some(order) = self.deck_orders.get(&player_id) else {
@@ -2519,7 +3497,9 @@ impl GameState {
         } else {
             &order.known_bottom
         };
-        ids.iter()
+        let mut emitted_counts: HashMap<String, i32> = HashMap::new();
+        let mut result: Vec<ResolvedDeckCard> = ids
+            .iter()
             .filter_map(|eid| {
                 let ent = self.entities.get(eid)?;
                 if ent.zone != "DECK" {
@@ -2532,6 +3512,7 @@ impl GameState {
                 } else {
                     return None;
                 };
+                *emitted_counts.entry(cid.clone()).or_insert(0) += 1;
                 let info = card_db.get_by_id(cid);
                 Some(ResolvedDeckCard::from_card_info(
                     0,
@@ -2543,7 +3524,41 @@ impl GameState {
                     ent.creator_id.is_some() || !ent.initial_in_deck,
                 ))
             })
-            .collect()
+            .collect();
+
+        if !top && !order.known_bottom_cards.is_empty() {
+            let live_deck_count = self
+                .entities
+                .values()
+                .filter(|e| e.controller == player_id && e.zone == "DECK")
+                .count();
+            if live_deck_count > 0 {
+                for cid in &order.known_bottom_cards {
+                    if result.len() >= live_deck_count {
+                        break;
+                    }
+                    let already = *emitted_counts.get(cid).unwrap_or(&0);
+                    if let Some(rem_map) = remaining_by_cid {
+                        let rem = *rem_map.get(cid).unwrap_or(&0);
+                        if already >= rem {
+                            continue;
+                        }
+                    }
+                    *emitted_counts.entry(cid.clone()).or_insert(0) += 1;
+                    let info = card_db.get_by_id(cid);
+                    result.push(ResolvedDeckCard::from_card_info(
+                        0,
+                        cid.clone(),
+                        cid.clone(),
+                        info,
+                        1,
+                        1,
+                        false,
+                    ));
+                }
+            }
+        }
+        result
     }
 }
 
@@ -2596,6 +3611,78 @@ fn is_dredge_source(card_id: &str, card_db: &CardDb) -> bool {
         .get_by_id(card_id)
         .map(is_dredge_info)
         .unwrap_or(false)
+}
+
+/// Detect cards that let you Discover from your deck and place the unselected options
+/// on the bottom of your deck (e.g. Waveshaping / 波涛形塑 `TIME_701`).
+fn is_put_others_on_bottom_source(card_id: &str, card_db: &CardDb) -> bool {
+    if card_id.is_empty() {
+        return false;
+    }
+    if card_id.eq_ignore_ascii_case("TIME_701") {
+        return true;
+    }
+    if let Some(info) = card_db.get_by_id(card_id) {
+        if is_dredge_info(info) {
+            return false;
+        }
+        let lower_name = info.name.to_lowercase();
+        if info.name.contains("波涛形塑")
+            || info.name.contains("波动形塑")
+            || lower_name.contains("waveshaping")
+        {
+            return true;
+        }
+        let lower_text = info.text.to_lowercase();
+        let zh_match = (info.text.contains("其余")
+            || info.text.contains("其他")
+            || info.text.contains("剩下"))
+            && info.text.contains("牌库底");
+        let en_match = (lower_text.contains("the others")
+            || lower_text.contains("the rest")
+            || lower_text.contains("other cards"))
+            && lower_text.contains("bottom");
+        return zh_match || en_match;
+    }
+    false
+}
+
+/// Detect Fyrakk the Blazing (火光之龙菲莱克 `FIR_959`), which exclusively casts Fire spells.
+fn is_fyrakk_card_id(card_id: &str, card_db: &CardDb) -> bool {
+    if card_id.is_empty() {
+        return false;
+    }
+    if card_id.eq_ignore_ascii_case("FIR_959") {
+        return true;
+    }
+    if let Some(info) = card_db.get_by_id(card_id) {
+        return info.name.contains("火光之龙菲莱克")
+            || info.name.to_lowercase().contains("fyrakk");
+    }
+    false
+}
+
+/// Detect Start-of-Game effect cards (对战开始时 / Start of Game) so opponent reveals during
+/// Start-of-Game triggers are tracked inside `opponent_known_deck` rather than leaked in `opponent_hand`.
+fn is_start_of_game_card(info: &crate::models::CardInfo) -> bool {
+    if info.card_id == "GAME_005"
+        || matches!(
+            info.card_type.to_ascii_uppercase().as_str(),
+            "HERO" | "HERO_POWER" | "ENCHANTMENT"
+        )
+    {
+        return false;
+    }
+    if info.mechanics.iter().any(|m| {
+        let u = m.to_ascii_uppercase();
+        u == "START_OF_GAME" || u == "START_OF_GAME_KEYWORD"
+    }) {
+        return true;
+    }
+    let lower = info.text.to_ascii_lowercase();
+    info.text.contains("对战开始时")
+        || info.text.contains("对局开始时")
+        || lower.contains("start of game")
 }
 
 fn is_highlander_payoff_card(info: &crate::models::CardInfo) -> bool {
@@ -2669,6 +3756,8 @@ mod tests {
             ],
             created_at: 0,
             updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
         }));
 
         let lines = vec![
@@ -2804,6 +3893,8 @@ mod tests {
             ],
             created_at: 0,
             updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
         }));
 
         let lines = vec![
@@ -3086,6 +4177,8 @@ mod tests {
             ],
             created_at: 0,
             updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
         }));
 
         // Step 1: Game starts in Casual Standard (GT_CASUAL + FT_STANDARD -> Standard card pool!)
@@ -3596,5 +4689,602 @@ mod tests {
             .unwrap();
         assert_eq!(dw3.value, "-6费");
         assert_eq!(dw3.sub_text.as_deref(), Some("现4费"));
+    }
+
+    #[test]
+    fn test_a1_transform_two_copies_into_other_deck_card_reshuffle_generated_and_stolen() {
+        let db = CardDb::new(std::path::PathBuf::from("."), "zhCN");
+        let mut gs = GameState::default();
+        gs.set_active_deck(Some(Deck {
+            id: "deck-a1".into(),
+            name: "Deck A1".into(),
+            hero_class: "MAGE".into(),
+            format: 2,
+            deck_code: String::new(),
+            cards: vec![
+                crate::models::DeckCardEntry {
+                    dbf_id: 315, // CORE_CS2_029 Fireball x2
+                    count: 2,
+                    sideboard_owner: None,
+                },
+                crate::models::DeckCardEntry {
+                    dbf_id: 662, // CORE_CS2_024 Frostbolt x1
+                    count: 1,
+                    sideboard_owner: None,
+                },
+            ],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+
+        for line in [
+            "D 12:00:00.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=",
+            "D 12:00:00.006 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.007 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.008 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=11 CardID=",
+            "D 12:00:00.009 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.010 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.011 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=12 CardID=",
+            "D 12:00:00.012 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.013 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            // Draw Fireball #1 (ID=10)
+            "D 12:00:01.001 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=10 CardID=CORE_CS2_029",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            // Transform ID=10 in hand into Frostbolt (which is also in our deck!)
+            "D 12:00:02.001 GameState.DebugPrintPower() - CHANGE_ENTITY - Updating Entity=10 CardID=CORE_CS2_024",
+            // Create a generated copy of Fireball in hand (must NOT deduct base Fireball #2!)
+            "D 12:00:02.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=50 CardID=CORE_CS2_029",
+            "D 12:00:02.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.012 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:02.013 GameState.DebugPrintPower() -     tag=CREATOR value=10",
+        ] {
+            if let Some(ev) = parse_power_line(line) {
+                gs.apply_event(ev, &db, &[]);
+            }
+        }
+
+        let snap1 = gs.snapshot(&db);
+        let fb1 = snap1.player_deck.iter().find(|c| c.card_id == "CORE_CS2_029" && !c.generated).unwrap();
+        let fr1 = snap1.player_deck.iter().find(|c| c.card_id == "CORE_CS2_024" && !c.generated).unwrap();
+        assert_eq!(fb1.remaining, 1, "Fireball #1 transformed into Frostbolt must stay deducted");
+        assert_eq!(fr1.remaining, 1, "Frostbolt in deck must NOT be deducted by transformed Fireball");
+        assert_eq!(snap1.player_deck_count, 2);
+
+        // Draw Fireball #2 (ID=11), reshuffle it back to DECK (untransformed), then draw again
+        for line in [
+            "D 12:00:03.001 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=11 CardID=CORE_CS2_029",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(
+            gs.snapshot(&db)
+                .player_deck
+                .iter()
+                .find(|c| c.card_id == "CORE_CS2_029" && !c.generated)
+                .unwrap()
+                .remaining,
+            0
+        );
+
+        // Reshuffle untransformed Fireball #2 back into DECK -> remaining returns to 1
+        gs.apply_event(
+            parse_power_line("D 12:00:04.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=11 tag=ZONE value=DECK").unwrap(),
+            &db,
+            &[],
+        );
+        assert_eq!(
+            gs.snapshot(&db)
+                .player_deck
+                .iter()
+                .find(|c| c.card_id == "CORE_CS2_029" && !c.generated)
+                .unwrap()
+                .remaining,
+            1
+        );
+
+        // Opponent steals Fireball #2 from our deck -> controller becomes 2, must deduct again
+        gs.apply_event(
+            parse_power_line("D 12:00:05.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=11 tag=CONTROLLER value=2").unwrap(),
+            &db,
+            &[],
+        );
+        assert_eq!(
+            gs.snapshot(&db)
+                .player_deck
+                .iter()
+                .find(|c| c.card_id == "CORE_CS2_029" && !c.generated)
+                .unwrap()
+                .remaining,
+            0
+        );
+    }
+
+    #[test]
+    fn test_a2_reconnect_reconciles_hand_and_ignores_generated_copy() {
+        let db = CardDb::new(std::path::PathBuf::from("."), "zhCN");
+        let mut gs = GameState::default();
+        gs.set_active_deck(Some(Deck {
+            id: "deck-a2".into(),
+            name: "Deck A2".into(),
+            hero_class: "MAGE".into(),
+            format: 2,
+            deck_code: String::new(),
+            cards: vec![crate::models::DeckCardEntry {
+                dbf_id: 315, // CORE_CS2_029 Fireball x2
+                count: 2,
+                sideboard_owner: None,
+            }],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+        for line in [
+            "D 12:00:00.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=",
+            "D 12:00:00.006 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.007 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.008 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=11 CardID=",
+            "D 12:00:00.009 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.010 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:01.001 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=10 CardID=CORE_CS2_029",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs.snapshot(&db).player_deck[0].remaining, 1);
+
+        // Reconnect: ID=10 is in HAND (original), ID=11 is in DECK, ID=50 is generated copy in HAND
+        gs.set_scene("RESET".into());
+        for line in [
+            "D 12:00:10.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:10.002 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=CORE_CS2_029",
+            "D 12:00:10.003 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:10.004 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:10.005 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=11 CardID=",
+            "D 12:00:10.006 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:10.007 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:10.008 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=50 CardID=CORE_CS2_029",
+            "D 12:00:10.009 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:10.010 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:10.011 GameState.DebugPrintPower() -     tag=CREATOR value=10",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        let snap = gs.snapshot(&db);
+        assert_eq!(snap.player_deck[0].remaining, 1);
+        assert_eq!(snap.player_deck_count, 1);
+    }
+
+    #[test]
+    fn test_c4_face_attack_rush_charge_cant_attack_heroes_windfury_and_taunt() {
+        let db = CardDb::new(std::path::PathBuf::from("."), "zhCN");
+        let mut gs = GameState::default();
+        for line in [
+            "D 12:00:00.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_READY",
+            "D 12:00:00.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=3",
+            // 1) Freshly played Rush minion (ATK=5, RUSH=1, JUST_PLAYED=1, EXHAUSTED=0) -> 0 ready face, +5 total
+            "D 12:00:01.001 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=TEST_RUSH",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.004 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.005 GameState.DebugPrintPower() -     tag=ATK value=5",
+            "D 12:00:01.006 GameState.DebugPrintPower() -     tag=RUSH value=1",
+            "D 12:00:01.007 GameState.DebugPrintPower() -     tag=JUST_PLAYED value=1",
+            // 2) Freshly played Charge minion (ATK=4, CHARGE=1, JUST_PLAYED=1) -> +4 ready face, +4 total
+            "D 12:00:01.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=11 CardID=TEST_CHG",
+            "D 12:00:01.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.012 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.013 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.014 GameState.DebugPrintPower() -     tag=ATK value=4",
+            "D 12:00:01.015 GameState.DebugPrintPower() -     tag=CHARGE value=1",
+            "D 12:00:01.016 GameState.DebugPrintPower() -     tag=JUST_PLAYED value=1",
+            // 3) CANT_ATTACK_HEROES minion (ATK=10) -> 0 ready, 0 total
+            "D 12:00:01.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=12 CardID=TEST_NOFACE",
+            "D 12:00:01.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.022 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.023 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.024 GameState.DebugPrintPower() -     tag=ATK value=10",
+            "D 12:00:01.025 GameState.DebugPrintPower() -     tag=CANT_ATTACK_HEROES value=1",
+            // 4) Windfury minion that already attacked once (ATK=3, WINDFURY=1, NUM_ATTACKS_THIS_TURN=1) -> +3 ready, +6 total
+            "D 12:00:01.030 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=13 CardID=TEST_WF1",
+            "D 12:00:01.031 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.032 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.033 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.034 GameState.DebugPrintPower() -     tag=ATK value=3",
+            "D 12:00:01.035 GameState.DebugPrintPower() -     tag=WINDFURY value=1",
+            "D 12:00:01.036 GameState.DebugPrintPower() -     tag=NUM_ATTACKS_THIS_TURN value=1",
+            // 5) Opponent Taunt minion
+            "D 12:00:01.040 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=20 CardID=TEST_TAUNT",
+            "D 12:00:01.041 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.042 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.043 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.044 GameState.DebugPrintPower() -     tag=ATK value=2",
+            "D 12:00:01.045 GameState.DebugPrintPower() -     tag=TAUNT value=1",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        let snap = gs.snapshot(&db);
+        assert_eq!(snap.player_ready_attack, 7, "Charge(4) + Windfury remaining swing(3) = 7");
+        assert_eq!(snap.player_board_attack, 15, "Rush(5) + Charge(4) + Windfury(6) = 15 (CANT_ATTACK_HEROES excluded)");
+        assert!(snap.opponent_has_taunt);
+        assert!(!snap.player_has_taunt);
+    }
+
+    #[test]
+    fn test_c2_log_timestamp_recovery_across_midnight_and_c5_evasion_exclusion() {
+        let db = CardDb::new(std::path::PathBuf::from("."), "zhCN");
+        let mut gs = GameState::default();
+        let feed_ts = |g: &mut GameState, line: &str| -> Option<MatchRecord> {
+            if let Some(tod) = crate::parser::parse_log_timestamp_secs(line) {
+                g.observe_log_timestamp(tod);
+            }
+            let ev = parse_power_line(line).unwrap();
+            g.apply_event(ev, &db, &[])
+        };
+
+        for line in [
+            "D 23:55:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 23:55:00.001 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 23:55:00.002 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1",
+            "D 23:55:00.003 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2",
+            "D 23:55:00.004 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=64 CardID=HERO_03",
+            "D 23:55:00.005 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 23:55:00.006 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 23:55:00.007 GameState.DebugPrintPower() -     tag=HEALTH value=30",
+            "D 23:55:00.008 GameState.DebugPrintPower() - TAG_CHANGE Entity=3 tag=HERO_ENTITY value=64",
+            "D 23:55:00.009 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_READY",
+            // Opponent Rogue plays a secret (Wild pool includes Evasion CORE_LOOT_214 / LOOT_214)
+            "D 23:56:00.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=70 CardID=",
+            "D 23:56:00.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 23:56:00.002 GameState.DebugPrintPower() -     tag=ZONE value=SECRET",
+            // Player deals non-lethal damage to opponent hero inside a PLAY block without triggering secret
+            "D 23:57:00.000 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=10 EffectCardId= EffectIndex=0 Target=64 SubOption=-1",
+            "D 23:57:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=64 tag=DAMAGE value=3",
+            "D 23:57:00.200 GameState.DebugPrintPower() - BLOCK_END",
+        ] {
+            feed_ts(&mut gs, line);
+        }
+
+        // Evasion (LOOT_214 / CORE_LOOT_214) must be excluded if present in Rogue secret candidates
+        let sec_snap = gs.snapshot(&db);
+        if let Some(group) = sec_snap.active_secrets.first() {
+            for cand in &group.candidates {
+                if cand.card_id == "LOOT_214" || cand.card_id == "CORE_LOOT_214" {
+                    assert!(cand.excluded, "Non-lethal hero damage must exclude Evasion");
+                }
+            }
+        }
+
+        // Game ends after midnight at 00:03:00 -> 8 minutes = 480 seconds elapsed!
+        let rec = feed_ts(
+            &mut gs,
+            "D 00:03:00.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=PLAYSTATE value=WON",
+        )
+        .expect("Match record should be produced");
+        assert_eq!(rec.duration_sec, 480, "Cross-midnight 8-minute replay must recover 480s duration");
+    }
+
+    #[test]
+    fn test_taunt_excludes_launchpad_cant_be_attacked_dormant_and_transformed() {
+        let db = CardDb::new(PathBuf::from("target/test_cache_taunt_edge"), "zhCN");
+        let mut gs = GameState::default();
+        for line in [
+            "D 12:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.001 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 12:00:00.002 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2",
+            "D 12:00:00.010 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=5",
+            "D 12:00:00.011 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_READY",
+            // Unlaunched Starship (LAUNCHPAD=1) with TAUNT=1 and ATK=3 -> must NOT count as Taunt or face attack
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=21 CardID=GDB_905",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.004 GameState.DebugPrintPower() -     tag=ATK value=3",
+            "D 12:00:01.005 GameState.DebugPrintPower() -     tag=HEALTH value=4",
+            "D 12:00:01.006 GameState.DebugPrintPower() -     tag=TAUNT value=1",
+            "D 12:00:01.007 GameState.DebugPrintPower() -     tag=LAUNCHPAD value=1",
+            // CANT_BE_ATTACKED=1 + TAUNT=1 -> bypassed in Hearthstone rules
+            "D 12:00:01.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=22 CardID=TEST_CBA",
+            "D 12:00:01.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.012 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.013 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.014 GameState.DebugPrintPower() -     tag=TAUNT value=1",
+            "D 12:00:01.015 GameState.DebugPrintPower() -     tag=CANT_BE_ATTACKED value=1",
+            // DORMANT=2 + TAUNT=1 -> not active Taunt
+            "D 12:00:01.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=23 CardID=TEST_DORM",
+            "D 12:00:01.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.022 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.023 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.024 GameState.DebugPrintPower() -     tag=TAUNT value=1",
+            "D 12:00:01.025 GameState.DebugPrintPower() -     tag=DORMANT value=2",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        let snap1 = gs.snapshot(&db);
+        assert!(!snap1.opponent_has_taunt, "Launchpad/CantBeAttacked/Dormant must not trigger Taunt");
+        assert_eq!(snap1.opponent_board_attack, 0, "Unlaunched Starship must not add face attack");
+
+        // Real Taunt minion enters PLAY -> opponent_has_taunt becomes true
+        for line in [
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=24 CardID=TEST_REAL_TAUNT",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.004 GameState.DebugPrintPower() -     tag=ATK value=3",
+            "D 12:00:02.005 GameState.DebugPrintPower() -     tag=HEALTH value=5",
+            "D 12:00:02.006 GameState.DebugPrintPower() -     tag=TAUNT value=1",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert!(gs.snapshot(&db).opponent_has_taunt);
+
+        // Polymorph / CHANGE_ENTITY into 1/1 sheep (no TAUNT tag emitted!) -> stale TAUNT must clear!
+        for line in [
+            "D 12:00:03.000 GameState.DebugPrintPower() - CHANGE_ENTITY - Updating Entity=24 CardID=CS2_tk1",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.004 GameState.DebugPrintPower() -     tag=ATK value=1",
+            "D 12:00:03.005 GameState.DebugPrintPower() -     tag=HEALTH value=1",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert!(!gs.snapshot(&db).opponent_has_taunt, "CHANGE_ENTITY must clear stale TAUNT tag");
+    }
+
+    #[test]
+    fn test_waveshaping_places_unselected_two_cards_on_deck_bottom() {
+        let db = CardDb::new(PathBuf::from("target/test_cache_waveshaping"), "zhCN");
+        let mut gs = GameState::default();
+        for line in [
+            "D 12:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.001 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 12:00:00.002 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2",
+            "D 12:00:00.004 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Me#1234",
+            "D 12:00:00.005 GameState.DebugPrintGame() - PlayerID=2, PlayerName=UNKNOWN HUMAN PLAYER",
+            // Populate player 1's deck with 5 hidden cards + Waveshaping in hand
+            "D 12:00:00.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=",
+            "D 12:00:00.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.012 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.013 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=11 CardID=",
+            "D 12:00:00.014 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.015 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.016 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=12 CardID=",
+            "D 12:00:00.017 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.018 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.019 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=88 CardID=TIME_701",
+            "D 12:00:00.020 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.021 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:00.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:00.025 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_READY",
+            // Case A: Waveshaping creates 3 SETASIDE proxy choice entities (no COPIED_FROM_ENTITY_ID)
+            "D 12:00:01.000 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=[entityName=波涛形塑 id=88 zone=HAND zonePos=1 cardId=TIME_701 player=1] EffectCardId=TIME_701 EffectIndex=0 Target=0 SubOption=-1",
+            "D 12:00:01.001 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=101 CardID=CORE_CS2_029",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:01.004 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=102 CardID=CORE_CS2_024",
+            "D 12:00:01.005 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.006 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:01.007 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=103 CardID=CORE_CS2_023",
+            "D 12:00:01.008 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.009 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:01.010 GameState.DebugPrintEntityChoices() - id=5 Player=Me#1234 TaskList=12 ChoiceType=GENERAL CountMin=1 CountMax=1",
+            "D 12:00:01.011 GameState.DebugPrintEntityChoices() -   Source=[entityName=波涛形塑 id=88 zone=PLAY zonePos=0 cardId=TIME_701 player=1]",
+            "D 12:00:01.012 GameState.DebugPrintEntityChoices() -   Entities[0]=[entityName=火球术 id=101 zone=SETASIDE zonePos=0 cardId=CORE_CS2_029 player=1]",
+            "D 12:00:01.013 GameState.DebugPrintEntityChoices() -   Entities[1]=[entityName=寒冰箭 id=102 zone=SETASIDE zonePos=0 cardId=CORE_CS2_024 player=1]",
+            "D 12:00:01.014 GameState.DebugPrintEntityChoices() -   Entities[2]=[entityName=奥术智慧 id=103 zone=SETASIDE zonePos=0 cardId=CORE_CS2_023 player=1]",
+            // Player picks Fireball (101); SendChoices followed by duplicate DebugPrintEntitiesChosen
+            "D 12:00:02.000 GameState.SendChoices() - id=5 ChoiceType=GENERAL",
+            "D 12:00:02.001 GameState.SendChoices() -   m_chosenEntities[0]=[entityName=火球术 id=101 zone=SETASIDE zonePos=0 cardId=CORE_CS2_029 player=1]",
+            "D 12:00:02.010 GameState.DebugPrintEntitiesChosen() - id=5 Player=Me#1234 EntitiesCount=1",
+            "D 12:00:02.011 GameState.DebugPrintEntitiesChosen() -   Entities[0]=[entityName=火球术 id=101 zone=SETASIDE zonePos=0 cardId=CORE_CS2_029 player=1]",
+            "D 12:00:02.020 GameState.DebugPrintPower() - BLOCK_END",
+        ] {
+            if let Some(ev) = parse_power_line(line) {
+                gs.apply_event(ev, &db, &[]);
+            }
+        }
+        let snap = gs.snapshot(&db);
+        let bottom_ids: Vec<&str> = snap
+            .player_deck_bottom
+            .iter()
+            .map(|c| c.card_id.as_str())
+            .collect();
+        assert_eq!(bottom_ids.len(), 2, "Unselected 2 Waveshaping cards must appear on deck bottom");
+        assert!(bottom_ids.contains(&"CORE_CS2_024"), "Frostbolt must be on bottom");
+        assert!(bottom_ids.contains(&"CORE_CS2_023"), "Arcane Intellect must be on bottom");
+        assert!(!bottom_ids.contains(&"CORE_CS2_029"), "Chosen Fireball must NOT be on bottom");
+
+        // SHUFFLE_DECK clears known bottom cards
+        gs.apply_event(
+            parse_power_line("D 12:00:03.000 GameState.DebugPrintPower() - SHUFFLE_DECK PlayerID=1")
+                .unwrap(),
+            &db,
+            &[],
+        );
+        assert!(gs.snapshot(&db).player_deck_bottom.is_empty());
+    }
+
+    #[test]
+    fn test_fyrakk_secret_narrows_to_fire_secrets_only() {
+        let db = CardDb::new(PathBuf::from("target/test_cache_fyrakk"), "zhCN");
+        let mut gs = GameState::default();
+        for line in [
+            "D 12:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.001 GameState.DebugPrintGame() - FormatType=FT_STANDARD",
+            "D 12:00:00.002 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2",
+            // Opponent is WARRIOR (has zero class secrets of its own!)
+            "D 12:00:00.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=64 CardID=HERO_01",
+            "D 12:00:00.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:00.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 12:00:00.013 GameState.DebugPrintPower() - TAG_CHANGE Entity=3 tag=HERO_ENTITY value=64",
+            "D 12:00:00.015 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_READY",
+            // Opponent plays Fyrakk the Blazing (FIR_959)
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=90 CardID=FIR_959",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.010 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=[entityName=火光之龙菲莱克 id=90 zone=PLAY zonePos=1 cardId=FIR_959 player=2] EffectCardId=FIR_959 EffectIndex=0 Target=0 SubOption=-1",
+            // Fyrakk casts a hidden secret (ZONE=SECRET arrives BEFORE CLASS=HUNTER and CREATOR=90!)
+            "D 12:00:01.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=105 CardID=",
+            "D 12:00:01.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:01.023 GameState.DebugPrintPower() -     tag=ZONE value=SECRET",
+            "D 12:00:01.024 GameState.DebugPrintPower() -     tag=CLASS value=HUNTER",
+            "D 12:00:01.025 GameState.DebugPrintPower() -     tag=CREATOR value=90",
+            "D 12:00:01.030 GameState.DebugPrintPower() - BLOCK_END",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+
+        let snap = gs.snapshot(&db);
+        assert_eq!(snap.active_secrets.len(), 1);
+        let group = &snap.active_secrets[0];
+        assert_eq!(group.hero_class, "HUNTER");
+        assert_eq!(
+            group.candidates.len(),
+            1,
+            "Standard Fyrakk secret must narrow strictly to Explosive Trap, got: {:?}",
+            group.candidates
+        );
+        assert_eq!(group.candidates[0].card_id, "CORE_EX1_610");
+        assert_eq!(group.candidates[0].name, "爆炸陷阱");
+    }
+
+    #[test]
+    fn test_opponent_start_of_game_card_shows_in_deck_not_hand_and_clears_on_play() {
+        let mut db = CardDb::new(PathBuf::from("target/test_cache_sog_opp"), "zhCN");
+        db.insert_card_for_test(crate::models::CardInfo {
+            dbf_id: 79767,
+            card_id: "REV_018".to_string(),
+            name: "雷纳索尔王子".to_string(),
+            cost: 3,
+            card_class: "NEUTRAL".to_string(),
+            rarity: "LEGENDARY".to_string(),
+            card_type: "MINION".to_string(),
+            text: "对战开始时：你的套牌容量和初始生命值变为40。".to_string(),
+            attack: Some(3),
+            health: Some(4),
+            set: "REVENDRETH".to_string(),
+            mechanics: vec!["START_OF_GAME_KEYWORD".to_string()],
+            collectible: true,
+            spell_school: None,
+            races: Vec::new(),
+            classes: Vec::new(),
+            referenced_tags: Vec::new(),
+        });
+        db.insert_card_for_test(crate::models::CardInfo {
+            dbf_id: 69702,
+            card_id: "CS3_035".to_string(),
+            name: "永恒之龙诺兹多姆".to_string(),
+            cost: 7,
+            card_class: "NEUTRAL".to_string(),
+            rarity: "LEGENDARY".to_string(),
+            card_type: "MINION".to_string(),
+            text: "对战开始时：如果双方套牌中都有这张牌，每回合只有15秒！".to_string(),
+            attack: Some(8),
+            health: Some(8),
+            set: "CORE".to_string(),
+            mechanics: Vec::new(),
+            collectible: true,
+            spell_school: None,
+            races: vec!["DRAGON".to_string()],
+            classes: Vec::new(),
+            referenced_tags: Vec::new(),
+        });
+
+        let mut gs = GameState::default();
+        for line in [
+            "D 12:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() -     GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() -     Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() -     Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintGame() - PlayerID=1, PlayerName=LocalPlayer#1234",
+            "D 12:00:00.006 GameState.DebugPrintGame() - PlayerID=2, PlayerName=UNKNOWN HUMAN PLAYER",
+            // Case A: Opponent Start-of-Game card starts in opponent's opening HAND (entity 42)
+            "D 12:00:00.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=42 CardID=",
+            "D 12:00:00.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:00.012 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.013 GameState.DebugPrintPower() - TAG_CHANGE Entity=42 tag=ZONE value=HAND",
+            // Case B: Second opponent Start-of-Game card stays in DECK (entity 43)
+            "D 12:00:00.013 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=43 CardID=",
+            "D 12:00:00.013 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:00.013 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.014 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            // Start-of-Game triggers reveal entities 42 (in HAND) and 43 (in DECK)
+            "D 12:00:00.020 GameState.DebugPrintPower() - BLOCK_START BlockType=TRIGGER Entity=[entityName=雷纳索尔王子 id=42 zone=HAND zonePos=1 cardId=REV_018 player=2] EffectCardId=REV_018 EffectIndex=0 Target=0 SubOption=-1",
+            "D 12:00:00.021 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=42 CardID=REV_018",
+            "D 12:00:00.022 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:00.023 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:00.024 GameState.DebugPrintPower() - HIDE_ENTITY - Entity=42 tag=ZONE value=HAND",
+            "D 12:00:00.025 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:00.030 GameState.DebugPrintPower() - BLOCK_START BlockType=TRIGGER Entity=[entityName=永恒之龙诺兹多姆 id=43 zone=DECK zonePos=0 cardId=CS3_035 player=2] EffectCardId=CS3_035 EffectIndex=0 Target=0 SubOption=-1",
+            "D 12:00:00.031 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=43 CardID=CS3_035",
+            "D 12:00:00.032 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:00.033 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.034 GameState.DebugPrintPower() - HIDE_ENTITY - Entity=43 tag=ZONE value=DECK",
+            "D 12:00:00.035 GameState.DebugPrintPower() - BLOCK_END",
+            // Turn 2: Opponent draws entity 43 from DECK to HAND -> must STILL NOT leak in hand!
+            "D 12:00:30.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=4",
+            "D 12:00:30.010 GameState.DebugPrintPower() - TAG_CHANGE Entity=43 tag=ZONE value=HAND",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+
+        let snap1 = gs.snapshot(&db);
+        assert_eq!(snap1.opponent_hand.len(), 2);
+        assert!(
+            snap1.opponent_hand.iter().all(|h| h.revealed_card_id.is_none()),
+            "Start-of-Game cards must NOT be revealed inside opponent_hand, got: {:?}",
+            snap1.opponent_hand
+        );
+        assert_eq!(
+            snap1.opponent_known_deck.len(),
+            2,
+            "Both Start-of-Game cards must appear inside opponent_known_deck"
+        );
+        assert_eq!(snap1.opponent_known_deck[0].card_id, "REV_018");
+        assert_eq!(snap1.opponent_known_deck[1].card_id, "CS3_035");
+
+        // Turn 3: Opponent plays Renathal from HAND -> PLAY
+        for line in [
+            "D 12:01:00.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=6",
+            "D 12:01:00.010 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=[entityName=雷纳索尔王子 id=42 zone=HAND zonePos=1 cardId=REV_018 player=2] EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+            "D 12:01:00.011 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=42 CardID=REV_018",
+            "D 12:01:00.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:01:00.013 GameState.DebugPrintPower() - TAG_CHANGE Entity=42 tag=ZONE value=PLAY",
+            "D 12:01:00.014 GameState.DebugPrintPower() - BLOCK_END",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+
+        let snap2 = gs.snapshot(&db);
+        assert_eq!(
+            snap2.opponent_known_deck.len(),
+            1,
+            "Played Start-of-Game card must be removed while unplayed one remains"
+        );
+        assert_eq!(snap2.opponent_known_deck[0].card_id, "CS3_035");
+        assert_eq!(snap2.opponent_played.len(), 1);
+        assert_eq!(snap2.opponent_played[0].card_id, "REV_018");
     }
 }

@@ -12,11 +12,13 @@ import {
   Lock,
   Monitor,
   Moon,
+  Newspaper,
   RefreshCw,
   Settings,
   Sparkles,
   Sun,
   Unlock,
+  Users,
 } from "lucide-react";
 import { api, events } from "./lib/tauri";
 import {
@@ -39,13 +41,15 @@ import type {
   ThemeMode,
 } from "./types/tracker";
 import { BrandLogo } from "./components/BrandLogo";
+import { BnetAccountManager } from "./components/BnetAccountManager";
 import { DeckLibrary } from "./components/DeckLibrary";
 import { MatchStats } from "./components/MatchStats";
 import { MetaBrowser } from "./components/MetaBrowser";
+import { NewsBrowser, resetPersistedNewsReader } from "./components/NewsBrowser";
 import { SettingsPage } from "./components/SettingsPage";
 import { formatTime } from "./components/ReplayVideoModal";
 
-type TabId = "decks" | "meta" | "stats" | "settings";
+type TabId = "decks" | "meta" | "news" | "stats" | "accounts" | "settings";
 
 class TabErrorBoundary extends React.Component<
   { children: React.ReactNode; resetKey: string },
@@ -57,6 +61,14 @@ class TabErrorBoundary extends React.Component<
   }
   static getDerivedStateFromError(err: Error) {
     return { error: err?.message || String(err) };
+  }
+  componentDidCatch(err: Error, info: React.ErrorInfo) {
+    const stack = info?.componentStack ? ` | ${info.componentStack.slice(0, 600)}` : "";
+    void api.writeFrontendLog(
+      "ERROR",
+      `react-boundary:${this.props.resetKey}`,
+      `${err?.message || String(err)}${stack}`
+    );
   }
   componentDidUpdate(prevProps: { resetKey: string }) {
     if (prevProps.resetKey !== this.props.resetKey && this.state.error) {
@@ -107,6 +119,7 @@ export const App: React.FC = () => {
   const [clipboardPreview, setClipboardPreview] = useState<DecodedDeckPreview | null>(null);
   const [recorderStatus, setRecorderStatus] = useState<RecorderStatus | null>(null);
   const [recordingSummary, setRecordingSummary] = useState<RecordingStorageSummary | null>(null);
+  const [initErrors, setInitErrors] = useState<string[]>([]);
 
   // Sync resolved theme to DOM whenever mode or OS preference changes
   useEffect(() => {
@@ -163,19 +176,40 @@ export const App: React.FC = () => {
     setGameState(await api.getGameState());
   }, []);
 
+  const loadInitialData = useCallback(async () => {
+    const tasks: Array<{ label: string; run: () => Promise<void> }> = [
+      { label: "卡组库", run: () => api.listDecks().then(setDecks) },
+      { label: "对局状态", run: () => api.getGameState().then(setGameState) },
+      { label: "战绩总览", run: () => api.getMatchStats().then(setStats) },
+      { label: "近期战绩", run: () => api.listMatches(100).then(setMatches) },
+      { label: "应用设置", run: () => api.getSettings().then(setSettings) },
+      {
+        label: "炉石进程检测",
+        run: () => api.isHearthstoneRunning().then(setHearthstoneRunning),
+      },
+      { label: "日志配置状态", run: () => api.getLogConfigStatus().then(setLogConfig) },
+      { label: "卡牌数据库状态", run: () => api.getCardDbStatus().then(setCardDb) },
+      { label: "录屏状态", run: () => api.getRecorderStatus().then(setRecorderStatus) },
+      {
+        label: "录像空间统计",
+        run: () => api.getRecordingStorageSummary().then(setRecordingSummary),
+      },
+    ];
+    const results = await Promise.allSettled(tasks.map((t) => t.run()));
+    const failed: string[] = [];
+    results.forEach((res, idx) => {
+      if (res.status === "rejected") {
+        const label = tasks[idx].label;
+        console.error(`[HSBuddy] Init failed (${label}):`, res.reason);
+        void api.writeFrontendLog("ERROR", "main-init", `${label}: ${String(res.reason)}`);
+        failed.push(`${label}：${String(res.reason)}`);
+      }
+    });
+    setInitErrors(failed);
+  }, []);
+
   useEffect(() => {
-    Promise.allSettled([
-      api.listDecks().then(setDecks),
-      api.getGameState().then(setGameState),
-      api.getMatchStats().then(setStats),
-      api.listMatches(100).then(setMatches),
-      api.getSettings().then(setSettings),
-      api.isHearthstoneRunning().then(setHearthstoneRunning),
-      api.getLogConfigStatus().then(setLogConfig),
-      api.getCardDbStatus().then(setCardDb),
-      api.getRecorderStatus().then(setRecorderStatus),
-      api.getRecordingStorageSummary().then(setRecordingSummary),
-    ]).catch((err) => console.error("Init error:", err));
+    void loadInitialData();
 
     const unlisteners: Array<Promise<() => void>> = [
       events.onGameState(setGameState),
@@ -184,17 +218,21 @@ export const App: React.FC = () => {
       events.onSettingsUpdated(setSettings),
       events.onClipboardDeck((preview) => {
         setClipboardPreview(preview);
-        setTab("decks");
       }),
       events.onCardDbUpdated(setCardDb),
       events.onHearthstoneRunningChanged(setHearthstoneRunning),
       events.onRecorderStatus(setRecorderStatus),
+      events.onNewsStatusUpdated((st) => {
+        if (!st.active) {
+          resetPersistedNewsReader();
+        }
+      }),
     ];
 
     return () => {
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
-  }, [refreshDecks, refreshMatches]);
+  }, [loadInitialData, refreshDecks, refreshMatches]);
 
   const isOverlayLocked = settings?.overlayLocked ?? true;
   const canToggleOverlayLock = !isOverlayLocked || hearthstoneRunning;
@@ -249,14 +287,19 @@ export const App: React.FC = () => {
   const navItems: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: "decks", label: "卡组库", icon: <Layers className="h-4 w-4" /> },
     { id: "meta", label: "环境卡组", icon: <Globe className="h-4 w-4" /> },
+    { id: "news", label: "最新资讯", icon: <Newspaper className="h-4 w-4" /> },
     { id: "stats", label: "战绩统计", icon: <BarChart3 className="h-4 w-4" /> },
+    { id: "accounts", label: "战网账号", icon: <Users className="h-4 w-4" /> },
     { id: "settings", label: "系统设置", icon: <Settings className="h-4 w-4" /> },
   ];
 
-  // Ensure the native child WebView is strictly hidden whenever not on the Meta tab
+  // Ensure the native child WebViews are strictly hidden whenever not on their respective tabs
   useEffect(() => {
     if (tab !== "meta") {
       api.metaBrowserSync(false, 0, 0, 0, 0).catch(() => {});
+    }
+    if (tab !== "news") {
+      api.newsBrowserSync(false, 0, 0, 0, 0, null).catch(() => {});
     }
   }, [tab]);
 
@@ -391,11 +434,41 @@ export const App: React.FC = () => {
       {/* Main Content */}
       <main
         className={`flex-1 ${
-          tab === "meta" ? "flex flex-col overflow-hidden" : "overflow-y-auto p-6"
+          tab === "meta" || tab === "news"
+            ? "flex flex-col overflow-hidden"
+            : "overflow-y-auto p-6"
         }`}
       >
-        {/* Auto-suggested deck banner */}
+        {/* Startup partial-failure feedback banner (C12) */}
+        {tab !== "meta" && tab !== "news" && initErrors.length > 0 && (
+          <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs">
+            <div className="min-w-0 text-amber-600 dark:text-amber-300">
+              <span className="font-semibold">部分模块初始化失败：</span>
+              <span className="break-all">{initErrors.join("；")}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadInitialData()}
+                className="apple-btn-secondary rounded-lg px-2.5 py-1 font-semibold"
+              >
+                重试
+              </button>
+              <button
+                type="button"
+                onClick={() => setInitErrors([])}
+                className="text-[var(--text-tertiary)] hover:text-[var(--text-primary)] px-1"
+              >
+                忽略
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Auto-suggested deck banner (only offered outside active game so mid-game tracking never changes) */}
         {tab !== "meta" &&
+          tab !== "news" &&
+          !gameState?.inGame &&
           gameState?.suggestedDeckId &&
           gameState.suggestedDeckId !== gameState.activeDeckId && (
             <div className="mb-4 flex items-center justify-between rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-xs">
@@ -420,6 +493,7 @@ export const App: React.FC = () => {
             <DeckLibrary
               decks={decks}
               activeDeckId={gameState?.activeDeckId}
+              inGame={Boolean(gameState?.inGame)}
               clipboardPreview={clipboardPreview}
               onDismissClipboard={() => setClipboardPreview(null)}
               onDecksChanged={refreshDecks}
@@ -429,11 +503,13 @@ export const App: React.FC = () => {
           {tab === "meta" && (
             <MetaBrowser
               settings={settings}
+              inGame={Boolean(gameState?.inGame)}
               onSettingsChanged={setSettings}
               onDecksChanged={refreshDecks}
               onActiveDeckChanged={refreshGameState}
             />
           )}
+          {tab === "news" && <NewsBrowser />}
           {tab === "stats" && (
             <MatchStats
               stats={stats}
@@ -442,6 +518,14 @@ export const App: React.FC = () => {
               storageSummary={recordingSummary}
               maxRecordingCount={settings?.recordingMaxCount ?? 10}
               onRefresh={refreshMatches}
+            />
+          )}
+          {tab === "accounts" && (
+            <BnetAccountManager
+              settings={settings}
+              hearthstoneRunning={hearthstoneRunning}
+              inGame={Boolean(gameState?.inGame)}
+              onSettingsChanged={setSettings}
             />
           )}
           {tab === "settings" && (
