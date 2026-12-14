@@ -3,7 +3,9 @@ use regex::Regex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerEvent {
-    CreateGame,
+    CreateGame {
+        log_timestamp: Option<String>,
+    },
     GameEntity {
         entity_id: i32,
     },
@@ -173,7 +175,29 @@ fn extract_entity_id(raw: &str) -> Option<i32> {
     None
 }
 
-/// Parse a single line from Hearthstone `Power.log`.
+/// Extract the raw wall-clock timestamp token (`HH:MM:SS.fffffff`) from a Hearthstone log line.
+pub fn parse_log_timestamp_token(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 10 || bytes[1] != b' ' {
+        return None;
+    }
+    let rest = &trimmed[2..];
+    let ts_token = rest.split_whitespace().next()?;
+    let mut parts = ts_token.split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some()
+        || !(0.0..24.0).contains(&h)
+        || !(0.0..60.0).contains(&m)
+        || !(0.0..60.0).contains(&s)
+    {
+        return None;
+    }
+    Some(ts_token.to_string())
+}
+
 /// Parse Hearthstone log line wall-clock prefix (`D HH:MM:SS.fffffff ...`) into seconds since midnight.
 pub fn parse_log_timestamp_secs(line: &str) -> Option<f64> {
     let trimmed = line.trim_start();
@@ -340,7 +364,9 @@ pub fn parse_power_line(line: &str) -> Option<PowerEvent> {
     }
 
     if trimmed == "CREATE_GAME" {
-        return Some(PowerEvent::CreateGame);
+        return Some(PowerEvent::CreateGame {
+            log_timestamp: parse_log_timestamp_token(line),
+        });
     }
 
     if trimmed == "BLOCK_END" {
@@ -474,7 +500,12 @@ mod tests {
     #[test]
     fn test_parse_core_power_events() {
         let line1 = "D 20:10:01.1234567 GameState.DebugPrintPower() - CREATE_GAME";
-        assert_eq!(parse_power_line(line1), Some(PowerEvent::CreateGame));
+        assert_eq!(
+            parse_power_line(line1),
+            Some(PowerEvent::CreateGame {
+                log_timestamp: Some("20:10:01.1234567".to_string())
+            })
+        );
 
         let line2 = "D 20:10:01.1234567 GameState.DebugPrintPower() -     FULL_ENTITY - Creating ID=14 CardID=CORE_CS2_029";
         assert_eq!(

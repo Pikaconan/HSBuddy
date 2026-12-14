@@ -143,7 +143,7 @@ export const App: React.FC = () => {
       applyMainTheme(nextMode);
       if (settings) {
         try {
-          const saved = await api.saveSettings({ ...settings, themeMode: nextMode });
+          const saved = await api.patchSettings({ themeMode: nextMode });
           setSettings(saved);
         } catch (err) {
           console.error("Failed to persist themeMode:", err);
@@ -266,8 +266,7 @@ export const App: React.FC = () => {
     if (!settings || savingRecordingChoice) return;
     setSavingRecordingChoice(true);
     try {
-      const saved = await api.saveSettings({
-        ...settings,
+      const saved = await api.patchSettings({
         recordingEnabled: enable,
         recordingPrompted: true,
       });

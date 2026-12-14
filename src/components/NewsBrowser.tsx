@@ -172,12 +172,18 @@ export const NewsBrowser: React.FC = () => {
     }
   }, []);
 
-  // Lazily load each source when selected if not yet loaded
+  // Lazily load each source when selected if missing or expired (> 15 min TTL);
+  // stop auto-retrying after an error so offline/failing sources never spin in a loop.
   useEffect(() => {
-    if (!feeds[source] && !loadingMap[source]) {
-      void loadFeed(source, false);
+    const existing = feeds[source];
+    const nowSec = Math.floor(Date.now() / 1000);
+    const isExpired =
+      Boolean(existing) &&
+      (!existing?.updatedAt || nowSec - existing.updatedAt >= 15 * 60);
+    if ((!existing || isExpired) && !loadingMap[source] && !errorMap[source]) {
+      void loadFeed(source, isExpired);
     }
-  }, [source, feeds, loadingMap, loadFeed]);
+  }, [source, feeds, loadingMap, errorMap, loadFeed]);
 
   // Listen to backend news feed & status updates, and verify restored reader session
   useEffect(() => {
@@ -234,7 +240,11 @@ export const NewsBrowser: React.FC = () => {
     };
   }, []);
 
-  // Sync embedded child WebView position & visibility
+  // Pending explicit navigation URL; consumed once when opening/switching articles so
+  // subsequent window resizes only sync bounds & visibility without jumping back to an older URL.
+  const pendingNavUrlRef = useRef<string | null>(null);
+
+  // Sync embedded child WebView position & visibility (separate from navigation)
   const syncWebView = useCallback(async () => {
     if (!restoreVerified) return;
     if (!showWebView) {
@@ -245,7 +255,8 @@ export const NewsBrowser: React.FC = () => {
     if (!el) return;
     const rect = el.getBoundingClientRect();
     if (rect.width < 20 || rect.height < 20) return;
-    const targetUrl = readerUrl || currentTabMeta.url;
+    const navUrl = pendingNavUrlRef.current;
+    pendingNavUrlRef.current = null;
     try {
       const st = await api.newsBrowserSync(
         true,
@@ -253,7 +264,7 @@ export const NewsBrowser: React.FC = () => {
         Math.round(rect.top),
         Math.round(rect.width),
         Math.round(rect.height),
-        targetUrl
+        navUrl
       );
       setStatus(st);
     } catch (e) {
@@ -263,7 +274,7 @@ export const NewsBrowser: React.FC = () => {
         message: String(e),
       });
     }
-  }, [restoreVerified, showWebView, readerUrl, currentTabMeta.url, showToast]);
+  }, [restoreVerified, showWebView, showToast]);
 
   useEffect(() => {
     const rafId = window.requestAnimationFrame(() => {
@@ -305,8 +316,10 @@ export const NewsBrowser: React.FC = () => {
     setSearchQuery("");
     if (viewMode === "web") {
       const nextMeta = SOURCE_TABS.find((t) => t.id === next) ?? SOURCE_TABS[0];
+      pendingNavUrlRef.current = nextMeta.url;
       setReaderUrl(nextMeta.url);
       setReaderTitle(nextMeta.label);
+      void api.newsBrowserNavigate(nextMeta.url).catch(() => {});
     } else if (viewMode === "article") {
       setViewMode("list");
     }
@@ -314,6 +327,7 @@ export const NewsBrowser: React.FC = () => {
 
   const handleOpenArticle = (item: NewsItem) => {
     setRestoreVerified(true);
+    pendingNavUrlRef.current = item.url;
     setReaderUrl(item.url);
     setReaderTitle(item.title);
     setViewMode("article");
@@ -321,6 +335,7 @@ export const NewsBrowser: React.FC = () => {
 
   const handleOpenRawWeb = () => {
     setRestoreVerified(true);
+    pendingNavUrlRef.current = currentTabMeta.url;
     setReaderUrl(currentTabMeta.url);
     setReaderTitle(currentTabMeta.label);
     setViewMode("web");

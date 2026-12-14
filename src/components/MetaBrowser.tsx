@@ -441,8 +441,7 @@ export const MetaBrowser: React.FC<Props> = ({
   const handleToggleEnhanced = async () => {
     try {
       const base = settings ?? (await api.getSettings());
-      const saved = await api.saveSettings({
-        ...base,
+      const saved = await api.patchSettings({
         metaEnhancedStyle: !(base.metaEnhancedStyle ?? true),
       });
       onSettingsChanged(saved);
@@ -455,8 +454,7 @@ export const MetaBrowser: React.FC<Props> = ({
   const handleToggleTranslate = async () => {
     try {
       const base = settings ?? (await api.getSettings());
-      const saved = await api.saveSettings({
-        ...base,
+      const saved = await api.patchSettings({
         metaTranslateZh: !(base.metaTranslateZh ?? true),
       });
       onSettingsChanged(saved);

@@ -56,6 +56,9 @@ pub struct AppState {
     pub fps_monitor: Arc<Mutex<FpsMonitorManager>>,
     pub pending_stop_match: Arc<Mutex<Option<(Option<String>, Instant)>>>,
     pub pending_matches: Arc<Mutex<Vec<MatchRecord>>>,
+    pub pending_recordings: Arc<Mutex<Vec<RecordingInfo>>>,
+    pub pending_queue_path: PathBuf,
+    pub match_rec_coord: Arc<Mutex<()>>,
     pub last_meta_copied_code: Arc<Mutex<Option<(String, Instant)>>>,
     pub meta_decks: Arc<Mutex<MetaDecksSnapshot>>,
     pub meta_tiers: Arc<Mutex<MetaTierSnapshot>>,
@@ -201,13 +204,27 @@ fn sync_decks_from_log(entries: Vec<DecksLogEntry>, state: &AppState, card_db: &
 
             if storage.upsert_deck(&deck).is_ok() {
                 any_saved = true;
-                if let Some(pos) = existing.iter().position(|d| d.id == deck.id) {
-                    existing[pos] = deck.clone();
+                let saved_deck = storage
+                    .get_deck(&deck.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(deck);
+                if let Some(pos) = existing.iter().position(|d| d.id == saved_deck.id) {
+                    existing[pos] = saved_deck.clone();
                 } else {
-                    existing.push(deck.clone());
+                    existing.push(saved_deck.clone());
+                }
+                // Keep in-memory active_deck synced if its build/bindings changed in SQLite
+                if let Ok(mut gs) = state.game_state.lock() {
+                    if !gs.in_game
+                        && gs.active_deck.as_ref().map(|d| d.id.as_str())
+                            == Some(saved_deck.id.as_str())
+                    {
+                        gs.active_deck = Some(saved_deck.clone());
+                    }
                 }
                 if entry.is_selected && entry.is_live_event {
-                    selected_deck = Some(deck);
+                    selected_deck = Some(saved_deck);
                 }
             }
         }
@@ -318,17 +335,76 @@ fn prune_unpinned_recordings_safe(state: &AppState, max_keep: usize) {
     }
 }
 
-/// Retry persisting any match records whose initial SQLite insert failed.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedPendingQueue {
+    #[serde(default)]
+    matches: Vec<MatchRecord>,
+    #[serde(default)]
+    recordings: Vec<RecordingInfo>,
+}
+
+fn load_persisted_pending_queue(path: &std::path::Path) -> PersistedPendingQueue {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return PersistedPendingQueue::default();
+    };
+    match serde_json::from_str::<PersistedPendingQueue>(&raw) {
+        Ok(q) => q,
+        Err(e) => {
+            app_log::warn(
+                "storage",
+                format!("Failed to parse persisted pending queue {:?}: {}", path, e),
+            );
+            PersistedPendingQueue::default()
+        }
+    }
+}
+
+fn save_persisted_pending_queue(
+    path: &std::path::Path,
+    matches: &[MatchRecord],
+    recordings: &[RecordingInfo],
+) {
+    if matches.is_empty() && recordings.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let payload = PersistedPendingQueue {
+        matches: matches.to_vec(),
+        recordings: recordings.to_vec(),
+    };
+    let Ok(json) = serde_json::to_string_pretty(&payload) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_ok() {
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::write(path, &json);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::write(path, &json);
+    }
+}
+
+fn sync_pending_queue_disk(state: &AppState) {
+    let matches_snap = state.pending_matches.lock().unwrap().clone();
+    let recordings_snap = state.pending_recordings.lock().unwrap().clone();
+    save_persisted_pending_queue(&state.pending_queue_path, &matches_snap, &recordings_snap);
+}
+
+/// Retry persisting any match records & recording metadata whose initial SQLite insert failed.
 fn flush_pending_matches(state: &AppState, app: Option<&AppHandle>) {
     let batch: Vec<MatchRecord> = {
         let mut q = state.pending_matches.lock().unwrap();
-        if q.is_empty() {
-            return;
-        }
         std::mem::take(&mut *q)
     };
     let mut still_failed = Vec::new();
     let mut any_saved = false;
+    let had_matches = !batch.is_empty();
     for rec in batch {
         let res = state
             .storage
@@ -352,7 +428,55 @@ fn flush_pending_matches(state: &AppState, app: Option<&AppHandle>) {
         let mut q = state.pending_matches.lock().unwrap();
         q.extend(still_failed);
     }
-    if any_saved {
+
+    // D3 / B2: Also retry any recordings whose registration was deferred (e.g. while parent match
+    // insert was recovering) so they re-link cleanly as soon as the parent row succeeds.
+    let rec_batch: Vec<RecordingInfo> = {
+        let mut rq = state.pending_recordings.lock().unwrap();
+        std::mem::take(&mut *rq)
+    };
+    let had_recs = !rec_batch.is_empty();
+    let mut rec_still_failed = Vec::new();
+    let mut any_rec_saved = false;
+    for info in rec_batch {
+        let res = state
+            .storage
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|s| s.insert_recording(&info));
+        match res {
+            Ok(()) => {
+                any_rec_saved = true;
+            }
+            Err(e) if e == "MATCH_DELETED_WITH_RECORDING" => {
+                let _ = remove_file_idempotent(&info.file_path);
+                any_rec_saved = true;
+            }
+            Err(e) => {
+                app_log::error(
+                    "storage",
+                    format!("Retry save recording {} failed: {}", info.id, e),
+                );
+                rec_still_failed.push(info);
+            }
+        }
+    }
+    if !rec_still_failed.is_empty() {
+        let mut rq = state.pending_recordings.lock().unwrap();
+        rq.extend(rec_still_failed);
+    }
+    if had_matches || had_recs {
+        sync_pending_queue_disk(state);
+    }
+    if any_rec_saved {
+        let max_keep = state
+            .settings
+            .lock()
+            .map(|s| s.recording_max_count as usize)
+            .unwrap_or(5);
+        prune_unpinned_recordings_safe(state, max_keep);
+    }
+    if any_saved || any_rec_saved {
         if let Some(app) = app {
             let _ = app.emit("matches-updated", ());
         }
@@ -361,7 +485,7 @@ fn flush_pending_matches(state: &AppState, app: Option<&AppHandle>) {
 
 /// Shared one-shot recording finalizer used by both normal match completion and `RunEvent::Exit`.
 /// Atomically claims `pending_stop_match` so immediate exit after match settlement still binds
-/// the recording to its match and runs retention cleanup.
+/// the recording to its match and runs retention cleanup, serialized with `delete_match`.
 fn finalize_active_recording_sync(
     state: &AppState,
     explicit_match_id: Option<String>,
@@ -381,6 +505,12 @@ fn finalize_active_recording_sync(
         if finished.duration_sec < 15.0 {
             let _ = std::fs::remove_file(&finished.file_path);
         } else {
+            // D3: Serialize DB registration against concurrent `delete_match` for the same match_id.
+            let _coord = state.match_rec_coord.lock().unwrap();
+            // Flush any transiently failed parent match writes BEFORE registering this recording
+            // so a recoverable match row is present for FK linking.
+            flush_pending_matches(state, app);
+
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -419,13 +549,22 @@ fn finalize_active_recording_sync(
                         let _ = app.emit("matches-updated", ());
                     }
                 }
+                Err(e) if e == "MATCH_DELETED_WITH_RECORDING" => {
+                    // User deleted the match with "also delete recording" while the 4s tail was finalizing
+                    let _ = remove_file_idempotent(&info.file_path);
+                    if let Some(app) = app {
+                        let _ = app.emit("matches-updated", ());
+                    }
+                }
                 Err(e) => {
                     app_log::error(
                         "storage",
-                        format!("Failed to persist recording {}: {}", info.id, e),
+                        format!("Failed to persist recording {} (queued for retry): {}", info.id, e),
                     );
+                    state.pending_recordings.lock().unwrap().push(info);
+                    sync_pending_queue_disk(state);
                     if let Ok(mut rec) = state.recorder.lock() {
-                        rec.set_error(Some(format!("录像元数据写入失败: {}", e)));
+                        rec.set_error(Some(format!("录像元数据写入失败，将自动重试: {}", e)));
                     }
                 }
             }
@@ -540,6 +679,7 @@ fn process_log_line(
                     format!("Failed to save match {}: {}", rec.id, e),
                 );
                 state.pending_matches.lock().unwrap().push(rec);
+                sync_pending_queue_disk(state);
             }
         }
     }
@@ -748,31 +888,75 @@ async fn delete_match(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    if delete_recording.unwrap_or(false) {
-        let attached = state.storage.lock().unwrap().get_recordings_for_match(&id)?;
-        let compressing_id = state.recorder.lock().unwrap().status().compressing_id;
-        for rec in &attached {
-            if compressing_id.as_deref() == Some(rec.id.as_str()) {
-                return Err("该局关联的录像正在压缩中，请等待压缩完成后再删除".to_string());
+    let del_rec = delete_recording.unwrap_or(false);
+    // D3: Serialize against in-flight 4s post-game recording finalization and persist user's
+    // keep/delete intent so a recording finalizing right after delete is either cleanly
+    // registered with match_id = NULL or deleted from disk as requested.
+    {
+        let _coord = state.match_rec_coord.lock().unwrap();
+        if del_rec {
+            let attached = state.storage.lock().unwrap().get_recordings_for_match(&id)?;
+            let compressing_id = state.recorder.lock().unwrap().status().compressing_id;
+            for rec in &attached {
+                if compressing_id.as_deref() == Some(rec.id.as_str()) {
+                    return Err("该局关联的录像正在压缩中，请等待压缩完成后再删除".to_string());
+                }
             }
-        }
-        for rec in &attached {
-            remove_file_idempotent(&rec.file_path)?;
             state
                 .storage
                 .lock()
                 .unwrap()
-                .delete_recording_record(&rec.id)?;
+                .record_deleted_match_intent(&id, true)?;
+            for rec in &attached {
+                remove_file_idempotent(&rec.file_path)?;
+                state
+                    .storage
+                    .lock()
+                    .unwrap()
+                    .delete_recording_record(&rec.id)?;
+            }
+            // Also drop any pending retry recordings for this match and delete their files
+            let dropped: Vec<RecordingInfo> = {
+                let mut rq = state.pending_recordings.lock().unwrap();
+                let mut kept = Vec::new();
+                let mut removed = Vec::new();
+                for item in rq.drain(..) {
+                    if item.match_id.as_deref() == Some(id.as_str()) {
+                        removed.push(item);
+                    } else {
+                        kept.push(item);
+                    }
+                }
+                *rq = kept;
+                removed
+            };
+            for item in dropped {
+                let _ = remove_file_idempotent(&item.file_path);
+            }
+        } else {
+            // Keep the recording file and make it explicitly visible as unlinked in Recording Manager.
+            // `unlink_recordings_for_match` also persists `delete_recording = false` intent for any
+            // recording still finalizing its 4s post-game tail.
+            state
+                .storage
+                .lock()
+                .unwrap()
+                .unlink_recordings_for_match(&id)?;
+            let mut rq = state.pending_recordings.lock().unwrap();
+            for item in rq.iter_mut() {
+                if item.match_id.as_deref() == Some(id.as_str()) {
+                    item.match_id = None;
+                }
+            }
         }
-    } else {
-        // Keep the recording file and make it explicitly visible as unlinked in Recording Manager
         state
-            .storage
+            .pending_matches
             .lock()
             .unwrap()
-            .unlink_recordings_for_match(&id)?;
+            .retain(|m| m.id != id);
+        sync_pending_queue_disk(&state);
+        state.storage.lock().unwrap().delete_match(&id)?;
     }
-    state.storage.lock().unwrap().delete_match(&id)?;
     let _ = app.emit("matches-updated", ());
     Ok(())
 }
@@ -816,6 +1000,80 @@ fn apply_main_window_theme(app: &AppHandle, theme_mode: &str) {
         };
         let _ = main_win.set_theme(target);
     }
+}
+
+/// B3: Deep-merge a partial JSON settings patch into the authoritative `AppSettings`.
+/// Merges nested `layout` keys individually and strictly ignores `activeDeckId`
+/// (exclusively owned by deck-selection commands) so concurrent window updates never clobber each other.
+fn apply_settings_patch(
+    current: &AppSettings,
+    patch: &serde_json::Value,
+) -> Result<AppSettings, String> {
+    let mut base_val = serde_json::to_value(current).map_err(|e| e.to_string())?;
+    let Some(base_obj) = base_val.as_object_mut() else {
+        return Err("内部设置序列化异常".to_string());
+    };
+    let Some(patch_obj) = patch.as_object() else {
+        return Err("设置更新必须是 JSON 对象".to_string());
+    };
+    for (k, v) in patch_obj {
+        if k == "activeDeckId" || k == "active_deck_id" {
+            continue;
+        }
+        if k == "layout" {
+            if let Some(patch_layout) = v.as_object() {
+                let base_layout = base_obj
+                    .entry("layout".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(base_layout_obj) = base_layout.as_object_mut() {
+                    for (lk, lv) in patch_layout {
+                        base_layout_obj.insert(lk.clone(), lv.clone());
+                    }
+                } else {
+                    *base_layout = v.clone();
+                }
+            }
+            continue;
+        }
+        base_obj.insert(k.clone(), v.clone());
+    }
+    serde_json::from_value::<AppSettings>(base_val)
+        .map_err(|e| format!("无效的设置字段: {}", e))
+}
+
+#[tauri::command]
+async fn patch_settings(
+    patch: serde_json::Value,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<AppSettings, String> {
+    let (merged, theme_changed, lock_changed, meta_sync_needed) = {
+        let mut guard = state.settings.lock().unwrap();
+        let next = apply_settings_patch(&guard, &patch)?;
+        let theme_changed = next.theme_mode != guard.theme_mode;
+        let lock_changed = next.overlay_locked != guard.overlay_locked;
+        let meta_sync_needed = patch
+            .as_object()
+            .map(|o| o.contains_key("themeMode") || o.contains_key("locale"))
+            .unwrap_or(false);
+        state.storage.lock().unwrap().save_settings(&next)?;
+        *guard = next.clone();
+        (next, theme_changed, lock_changed, meta_sync_needed)
+    };
+
+    if theme_changed {
+        apply_main_window_theme(&app, &merged.theme_mode);
+    }
+    if lock_changed {
+        if let Some(overlay) = app.get_webview_window("overlay") {
+            let _ = overlay.set_ignore_cursor_events(merged.overlay_locked);
+        }
+    }
+    if meta_sync_needed {
+        let _ = meta_browser::eval_meta_action(&app, "sync_config").await;
+    }
+    let _ = app.emit("overlay-settings-updated", &merged);
+    Ok(merged)
 }
 
 #[tauri::command]
@@ -1397,13 +1655,14 @@ async fn save_current_bnet_account(
     let mut saved = {
         let storage = state.storage.lock().unwrap();
         let existing = storage.find_bnet_account_by_email_region(&email, &region)?;
+        let existing_count = storage.list_bnet_accounts().map(|v| v.len()).unwrap_or(0);
         let resolved_name = display_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| existing.as_ref().map(|e| e.display_name.clone()))
-            .unwrap_or_else(|| bnet_account::default_display_name_from_email(&email));
+            .unwrap_or_else(|| bnet_account::default_neutral_display_name(existing_count));
         let resolved_remark = match remark {
             Some(r) => {
                 let t = r.trim();
@@ -1440,8 +1699,8 @@ async fn save_current_bnet_account(
     app_log::info(
         "bnet",
         format!(
-            "Saved Battle.net account '{}' (region={})",
-            saved.display_name,
+            "Saved Battle.net account id={} (region={})",
+            saved.id,
             if saved.region.is_empty() { "-" } else { &saved.region }
         ),
     );
@@ -1590,8 +1849,8 @@ async fn switch_bnet_account(
     app_log::info(
         "bnet",
         format!(
-            "Switch Battle.net account '{}' result: switched={}, already_current={}",
-            target.display_name, result.switched, result.already_current
+            "Switch Battle.net account id={} result: switched={}, already_current={}",
+            target.id, result.switched, result.already_current
         ),
     );
     let _ = app.emit("bnet-accounts-updated", ());
@@ -2127,12 +2386,16 @@ fn spawn_background_tasks(app: AppHandle) {
             // C1: Resolve newest Hearthstone session directory ONCE per poll tick for all 3 tailers
             let (_, latest_session) = find_latest_session_dir();
             if let Some(ref session_dir) = latest_session {
-                // Sync Hearthstone LoadingScreen.log scene transitions (HUB / TOURNAMENT / GAMEPLAY)
-                if let Some(scene) = loading_tailer.poll_latest_scene_in(session_dir) {
+                // D2: Process ALL Hearthstone LoadingScreen.log scene transitions in order so
+                // same-poll HUB -> GAMEPLAY never drops the lobby-exit boundary (coalesce UI emit).
+                let scene_transitions = loading_tailer.poll_scene_transitions_in(session_dir);
+                if !scene_transitions.is_empty() {
                     let db = state.card_db.read().await;
                     let snap = {
                         let mut gs = state.game_state.lock().unwrap();
-                        gs.set_scene(scene);
+                        for tr in scene_transitions {
+                            gs.apply_scene_transition(tr.prev_scene.as_deref(), tr.curr_scene);
+                        }
                         gs.snapshot(&db)
                     };
                     let _ = app_log.emit("game-state-updated", &snap);
@@ -2146,12 +2409,26 @@ fn spawn_background_tasks(app: AppHandle) {
                 }
             }
 
-            // Live Power.log polling
-            let new_lines = if let Some(ref session_dir) = latest_session {
-                tailer.poll_new_lines_in(session_dir)
+            // Live Power.log polling (D1: carry session_id & reset signal to GameState)
+            let power_batch = if let Some(ref session_dir) = latest_session {
+                tailer.poll_batch_in(session_dir)
             } else {
-                Vec::new()
+                log_watcher::PowerPollBatch::default()
             };
+            if power_batch.session_id.is_some() || power_batch.was_reset {
+                let mut gs = state.game_state.lock().unwrap();
+                if power_batch.session_id.is_some() {
+                    gs.set_log_session_id(power_batch.session_id.clone());
+                }
+                if power_batch.was_reset {
+                    app_log::warn(
+                        "log_watcher",
+                        "Power.log truncated or replaced; reset signal delivered to GameState",
+                    );
+                    gs.note_power_log_reset();
+                }
+            }
+            let new_lines = power_batch.lines;
             if !new_lines.is_empty() {
                 let db = state.card_db.read().await;
                 let mut saved_decks_cache: Option<Vec<Deck>> = None;
@@ -2796,6 +3073,19 @@ pub fn run() {
         let _ = storage.save_settings(&settings);
     }
 
+    let pending_queue_path = root.join("pending_persist_queue.json");
+    let restored_queue = load_persisted_pending_queue(&pending_queue_path);
+    if !restored_queue.matches.is_empty() || !restored_queue.recordings.is_empty() {
+        app_log::info(
+            "storage",
+            format!(
+                "Restored {} pending match(es) and {} pending recording(s) from disk queue",
+                restored_queue.matches.len(),
+                restored_queue.recordings.len()
+            ),
+        );
+    }
+
     let startup_theme_mode = settings.theme_mode.clone();
     let state = AppState {
         storage: Arc::new(Mutex::new(storage)),
@@ -2805,11 +3095,16 @@ pub fn run() {
         recorder: Arc::new(Mutex::new(RecorderManager::default())),
         fps_monitor: Arc::new(Mutex::new(FpsMonitorManager::default())),
         pending_stop_match: Arc::new(Mutex::new(None)),
-        pending_matches: Arc::new(Mutex::new(Vec::new())),
+        pending_matches: Arc::new(Mutex::new(restored_queue.matches)),
+        pending_recordings: Arc::new(Mutex::new(restored_queue.recordings)),
+        pending_queue_path,
+        match_rec_coord: Arc::new(Mutex::new(())),
         last_meta_copied_code: Arc::new(Mutex::new(None)),
         meta_decks: Arc::new(Mutex::new(MetaDecksSnapshot::default())),
         meta_tiers: Arc::new(Mutex::new(MetaTierSnapshot::default())),
     };
+    // Immediately flush any persisted pending writes from a previous crashed/locked exit
+    flush_pending_matches(&state, None);
 
     let app = tauri::Builder::default()
         .manage(state)
@@ -2860,6 +3155,7 @@ pub fn run() {
             get_match_stats,
             get_daily_report,
             get_settings,
+            patch_settings,
             save_settings,
             get_overlay_visible,
             set_overlay_visible,
@@ -2932,6 +3228,116 @@ pub fn run() {
             // one-shot path so `pending_stop_match` links cleanly even on immediate app exit.
             flush_pending_matches(&state, None);
             finalize_active_recording_sync(&state, None, None);
+            sync_pending_queue_disk(&state);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PanelPosition;
+
+    #[test]
+    fn test_b2_persisted_pending_queue_roundtrip_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("hsbuddy-b2-queue-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let queue_path = dir.join("pending_persist_queue.json");
+
+        let match_rec = MatchRecord {
+            id: "b2-match-1".into(),
+            deck_id: None,
+            deck_name: Some("节奏法".into()),
+            player_class: "MAGE".into(),
+            opponent_class: "HUNTER".into(),
+            opponent_name: Some("Foe#1234".into()),
+            game_format: "STANDARD".into(),
+            result: "WIN".into(),
+            went_first: true,
+            turns: 9,
+            duration_sec: 240,
+            played_at: 1_700_000_010,
+            recording: None,
+        };
+        let rec_info = RecordingInfo {
+            id: "b2-rec-1".into(),
+            match_id: Some("b2-match-1".into()),
+            file_path: "b2-rec-1.mp4".into(),
+            file_size_bytes: 4096,
+            duration_sec: 244.0,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            has_audio: true,
+            pinned: false,
+            compressed: false,
+            markers: vec![],
+            created_at: 1_700_000_014,
+        };
+
+        save_persisted_pending_queue(&queue_path, &[match_rec.clone()], &[rec_info.clone()]);
+        assert!(queue_path.exists());
+
+        // Simulate app restart loading from disk
+        let restored = load_persisted_pending_queue(&queue_path);
+        assert_eq!(restored.matches.len(), 1);
+        assert_eq!(restored.recordings.len(), 1);
+        assert_eq!(restored.matches[0].id, "b2-match-1");
+        assert_eq!(restored.recordings[0].match_id.as_deref(), Some("b2-match-1"));
+
+        // Flushing into recovered SQLite succeeds for both match and linked recording
+        let storage = Storage::open_in_memory().unwrap();
+        storage.insert_match(&restored.matches[0]).unwrap();
+        storage.insert_recording(&restored.recordings[0]).unwrap();
+        assert_eq!(storage.list_recordings().unwrap()[0].match_id.as_deref(), Some("b2-match-1"));
+
+        // Empty save deletes the disk file cleanly
+        save_persisted_pending_queue(&queue_path, &[], &[]);
+        assert!(!queue_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_b3_apply_settings_patch_merges_fields_and_layout_without_clobber() {
+        let mut base = AppSettings::default();
+        base.active_deck_id = Some("deck-authoritative".into());
+        base.theme_mode = "light".into();
+        base.overlay_opacity = 0.85;
+        base.layout.player_deck = PanelPosition { x: 100.0, y: 200.0 };
+        base.layout.opponent_panel = PanelPosition { x: 800.0, y: 120.0 };
+
+        // Patch 1: Main window toggles theme & tries (maliciously/stalely) to overwrite activeDeckId
+        let after_theme = apply_settings_patch(
+            &base,
+            &serde_json::json!({
+                "themeMode": "dark",
+                "activeDeckId": "stale-deck"
+            }),
+        )
+        .unwrap();
+        assert_eq!(after_theme.theme_mode, "dark");
+        assert_eq!(
+            after_theme.active_deck_id.as_deref(),
+            Some("deck-authoritative"),
+            "activeDeckId must NEVER be overwritten by settings patch"
+        );
+        assert_eq!(after_theme.overlay_opacity, 0.85);
+
+        // Patch 2: Overlay drags ONLY playerDeck position -> preserves themeMode & opponentPanel
+        let after_drag = apply_settings_patch(
+            &after_theme,
+            &serde_json::json!({
+                "layout": {
+                    "playerDeck": { "x": 350.0, "y": 420.0 }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(after_drag.theme_mode, "dark");
+        assert_eq!(after_drag.layout.player_deck.x, 350.0);
+        assert_eq!(after_drag.layout.player_deck.y, 420.0);
+        assert_eq!(after_drag.layout.opponent_panel.x, 800.0);
+        assert_eq!(after_drag.layout.opponent_panel.y, 120.0);
+    }
 }

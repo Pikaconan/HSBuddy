@@ -294,8 +294,7 @@ export const SettingsPage: React.FC<Props> = ({
     if (patch.themeMode) {
       applyMainTheme(patch.themeMode);
     }
-    const next = { ...settings, ...patch };
-    const saved = await api.saveSettings(next);
+    const saved = await api.patchSettings(patch);
     onSettingsChanged(saved);
   };
 

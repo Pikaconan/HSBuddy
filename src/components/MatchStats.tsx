@@ -102,8 +102,11 @@ export const MatchStats: React.FC<Props> = ({
 
   const [activeReplayMatch, setActiveReplayMatch] = useState<MatchRecord | null>(null);
   const [rowMessage, setRowMessage] = useState<string | null>(null);
+  const matchPageSeqRef = React.useRef(0);
+  const recordingsSeqRef = React.useRef(0);
 
   const fetchMatchPage = useCallback(async () => {
+    const seq = ++matchPageSeqRef.current;
     setLoadingPage(true);
     try {
       const now = new Date();
@@ -124,26 +127,35 @@ export const MatchStats: React.FC<Props> = ({
         page,
         pageSize: 25,
       });
+      if (seq !== matchPageSeqRef.current) return;
       setMatchPage(res);
       if (res.page !== page) {
         setPage(res.page);
       }
     } catch (e) {
+      if (seq !== matchPageSeqRef.current) return;
       console.error("Failed to query matches:", e);
     } finally {
-      setLoadingPage(false);
+      if (seq === matchPageSeqRef.current) {
+        setLoadingPage(false);
+      }
     }
   }, [formatFilter, dateRangeFilter, deckFilter, resultFilter, page]);
 
   const fetchAllRecordings = useCallback(async () => {
+    const seq = ++recordingsSeqRef.current;
     setLoadingRecordings(true);
     try {
       const list = await api.listRecordingsWithMatch();
+      if (seq !== recordingsSeqRef.current) return;
       setAllRecordings(list);
     } catch (e) {
+      if (seq !== recordingsSeqRef.current) return;
       console.error("Failed to list recordings:", e);
     } finally {
-      setLoadingRecordings(false);
+      if (seq === recordingsSeqRef.current) {
+        setLoadingRecordings(false);
+      }
     }
   }, []);
 

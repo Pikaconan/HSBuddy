@@ -102,11 +102,34 @@ function maskEmailAddress(email: string, masked: boolean): string {
   return `${trimmed.slice(0, 2)}***${trimmed.slice(-1)}`;
 }
 
-function defaultDisplayName(email?: string | null): string {
-  const t = (email || "").trim();
-  if (!t) return "";
-  const at = t.indexOf("@");
-  return at > 0 ? t.slice(0, at) : t;
+function defaultDisplayName(_email?: string | null, existingCount = 0): string {
+  return `账号 ${Math.max(0, existingCount) + 1}`;
+}
+
+function formatAccountDisplayName(
+  acc: { displayName: string; accountEmail: string },
+  masked: boolean
+): string {
+  const name = (acc.displayName || "").trim();
+  if (!masked || !name) return name;
+  const email = (acc.accountEmail || "").trim();
+  const atIdx = email.indexOf("@");
+  const local = atIdx > 0 ? email.slice(0, atIdx) : email;
+  if (!local) return name;
+  const lowerName = name.toLowerCase();
+  const lowerEmail = email.toLowerCase();
+  const lowerLocal = local.toLowerCase();
+  // Legacy accounts may have stored the full email or email local-part as default displayName;
+  // mask it consistently whenever privacy masking is enabled so email cannot be reconstructed.
+  if (lowerName === lowerEmail || lowerName === lowerLocal) {
+    return maskEmailAddress(name, true);
+  }
+  if (lowerLocal.length >= 3 && lowerName.includes(lowerLocal)) {
+    const idx = lowerName.indexOf(lowerLocal);
+    const maskedPart = maskEmailAddress(local, true);
+    return `${name.slice(0, idx)}${maskedPart}${name.slice(idx + local.length)}`;
+  }
+  return name;
 }
 
 function formatSwitchTime(tsSec?: number | null): string {
@@ -216,8 +239,7 @@ export const BnetAccountManager: React.FC<Props> = ({
   }, [refreshAll]);
 
   const updateSettingsPatch = async (patch: Partial<AppSettings>) => {
-    const base = settings ?? (await api.getSettings());
-    const saved = await api.saveSettings({ ...base, ...patch });
+    const saved = await api.patchSettings(patch);
     onSettingsChanged(saved);
     return saved;
   };
@@ -269,7 +291,10 @@ export const BnetAccountManager: React.FC<Props> = ({
 
   const openSaveCurrentModal = () => {
     const matched = accounts.find((a) => a.id === status?.matchedAccountId);
-    setSaveName(matched?.displayName || defaultDisplayName(status?.liveState.currentEmail));
+    setSaveName(
+      matched?.displayName ||
+        defaultDisplayName(status?.liveState.currentEmail, accounts.length)
+    );
     setSaveRemark(matched?.remark || "");
     setSaveCloseBnet(!effectiveInGame);
     setSaveModalOpen(true);
@@ -287,7 +312,7 @@ export const BnetAccountManager: React.FC<Props> = ({
       setSaveModalOpen(false);
       setNotice({
         tone: "success",
-        text: `已保存战网账号「${saved.displayName}」（${regionMeta(saved.region).label}）`,
+        text: `已保存战网账号「${formatAccountDisplayName(saved, maskEmail)}」（${regionMeta(saved.region).label}）`,
       });
       await refreshAll(true);
     } catch (e) {
@@ -308,9 +333,13 @@ export const BnetAccountManager: React.FC<Props> = ({
     try {
       const res = await api.switchBnetAccount(account.id, forceIfHsRunning);
       setPendingHsConfirm(null);
+      const safeLabel = formatAccountDisplayName(account, maskEmail);
+      const noticeText = res.alreadyCurrent
+        ? `已是当前账号「${safeLabel}」，已为你直接启动战网`
+        : `已切换至「${safeLabel}」并正在启动战网`;
       setNotice({
         tone: res.alreadyCurrent ? "info" : "success",
-        text: res.message,
+        text: noticeText,
       });
       await refreshAll(true);
     } catch (e) {
@@ -392,7 +421,10 @@ export const BnetAccountManager: React.FC<Props> = ({
         editRegion
       );
       setEditingAccount(null);
-      setNotice({ tone: "success", text: `已更新账号「${updated.displayName}」` });
+      setNotice({
+        tone: "success",
+        text: `已更新账号「${formatAccountDisplayName(updated, maskEmail)}」`,
+      });
       await refreshAll(true);
     } catch (e) {
       setNotice({ tone: "error", text: String(e) });
@@ -406,7 +438,7 @@ export const BnetAccountManager: React.FC<Props> = ({
     setBusyAction("delete");
     setNotice(null);
     try {
-      const name = deletingAccount.displayName;
+      const name = formatAccountDisplayName(deletingAccount, maskEmail);
       await api.deleteBnetAccount(deletingAccount.id);
       setDeletingAccount(null);
       setNotice({ tone: "info", text: `已从列表移除「${name}」（不影响战网本地登录凭证）` });
@@ -836,7 +868,7 @@ export const BnetAccountManager: React.FC<Props> = ({
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="truncate text-sm font-bold text-[var(--text-primary)]">
-                            {acc.displayName}
+                            {formatAccountDisplayName(acc, maskEmail)}
                           </span>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -1151,7 +1183,7 @@ export const BnetAccountManager: React.FC<Props> = ({
           <div className="apple-card w-full max-w-sm rounded-2xl p-5 shadow-2xl space-y-4">
             <div className="space-y-2">
               <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                删除「{deletingAccount.displayName}」？
+                删除「{formatAccountDisplayName(deletingAccount, maskEmail)}」？
               </h3>
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
                 确认后将从 HSBuddy 的切换列表中移除该记录。

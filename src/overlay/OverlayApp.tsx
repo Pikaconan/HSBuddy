@@ -356,7 +356,12 @@ export const OverlayApp: React.FC = () => {
   const [mulliganLookup, setMulliganLookup] = useState<MulliganLookupResult | null>(null);
   const [mulliganRev, setMulliganRev] = useState(0);
   const [mulliganRankMenuOpen, setMulliganRankMenuOpen] = useState(false);
+  const [mulliganRefreshNote, setMulliganRefreshNote] = useState<{
+    status: "not_ready" | "error";
+    text: string;
+  } | null>(null);
   const mulliganLiveAttemptRef = useRef<string | null>(null);
+  const mulliganLookupSeqRef = useRef(0);
 
   // Sync overlay theme (defaults to graphite dark; supports independent light or follow-main)
   useEffect(() => {
@@ -563,7 +568,31 @@ export const OverlayApp: React.FC = () => {
         setCardDbVersion((v) => v + 1);
       }),
       events.onMulliganGuideUpdated(() => {
+        setMulliganRefreshNote(null);
         setMulliganRev((v) => v + 1);
+      }),
+      events.onMulliganRefreshStatus((ev) => {
+        if (ev.status === "success") {
+          setMulliganRefreshNote(null);
+          setMulliganLookup((prev) =>
+            prev ? { ...prev, refreshingMatchup: false } : prev
+          );
+          setMulliganRev((v) => v + 1);
+        } else {
+          // Terminal not_ready / error state: clear spinner & allow controlled retry
+          mulliganLiveAttemptRef.current = null;
+          setMulliganLookup((prev) =>
+            prev ? { ...prev, refreshingMatchup: false } : prev
+          );
+          setMulliganRefreshNote({
+            status: ev.status,
+            text:
+              ev.error ||
+              (ev.status === "not_ready"
+                ? "请先打开一次「环境卡组」页面"
+                : "留牌刷新失败，可稍后重试"),
+          });
+        }
       }),
       events.onCursorPos((cursor) => {
         if (!cursor.inside) {
@@ -637,7 +666,10 @@ export const OverlayApp: React.FC = () => {
     };
   }, []);
 
+  const pendingLayoutPatchRef = useRef<Partial<OverlayLayout>>({});
+
   const handlePanelMove = (key: keyof OverlayLayout, pos: PanelPosition) => {
+    pendingLayoutPatchRef.current = { ...pendingLayoutPatchRef.current, [key]: pos };
     setSettings((prev) => {
       if (!prev) return prev;
       const next: AppSettings = {
@@ -646,7 +678,11 @@ export const OverlayApp: React.FC = () => {
       };
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = window.setTimeout(() => {
-        api.saveSettings(next).catch(console.error);
+        const layoutPatch = pendingLayoutPatchRef.current;
+        pendingLayoutPatchRef.current = {};
+        if (Object.keys(layoutPatch).length > 0) {
+          api.patchSettings({ layout: layoutPatch }).catch(console.error);
+        }
       }, 250);
       return next;
     });
@@ -692,6 +728,7 @@ export const OverlayApp: React.FC = () => {
     ) {
       if (state?.phase !== "MULLIGAN") {
         setMulliganLookup(null);
+        setMulliganRefreshNote(null);
         setMulliganRankMenuOpen(false);
         mulliganLiveAttemptRef.current = null;
       }
@@ -705,9 +742,7 @@ export const OverlayApp: React.FC = () => {
       state.gameFormat === "WILD" ? 1 : state.gameFormat === "STANDARD" ? 2 : null;
     const reqKey = `${state.activeDeckId}|${formatOverride ?? "auto"}|${mulliganRank}|${coinMode}|${oppClass}`;
     const shouldAllowLiveFetch = mulliganLiveAttemptRef.current !== reqKey;
-    if (shouldAllowLiveFetch) {
-      mulliganLiveAttemptRef.current = reqKey;
-    }
+    const seq = ++mulliganLookupSeqRef.current;
 
     let active = true;
     api
@@ -719,10 +754,17 @@ export const OverlayApp: React.FC = () => {
         allowLiveFetch: shouldAllowLiveFetch,
       })
       .then((res) => {
-        if (active) setMulliganLookup(res);
+        if (!active || seq !== mulliganLookupSeqRef.current) return;
+        // Only mark this reqKey as attempted when a background fetch actually launched
+        if (shouldAllowLiveFetch && res.refreshingMatchup) {
+          mulliganLiveAttemptRef.current = reqKey;
+          setMulliganRefreshNote(null);
+        }
+        setMulliganLookup(res);
       })
       .catch(() => {
-        if (active) setMulliganLookup(null);
+        if (!active || seq !== mulliganLookupSeqRef.current) return;
+        setMulliganLookup(null);
       });
 
     return () => {
@@ -858,7 +900,8 @@ export const OverlayApp: React.FC = () => {
     };
     const next: AppSettings = { ...settings, layout: defaultLayout };
     setSettings(next);
-    await api.saveSettings(next).catch(console.error);
+    pendingLayoutPatchRef.current = {};
+    await api.patchSettings({ layout: defaultLayout }).catch(console.error);
   }, [settings]);
 
   useEffect(() => {
@@ -2128,12 +2171,26 @@ export const OverlayApp: React.FC = () => {
                           : "换牌阶段自动显示"}
                       </span>
                     )}
-                    {mulliganLookup?.refreshingMatchup && (
+                    {mulliganLookup?.refreshingMatchup ? (
                       <span className="inline-flex items-center gap-1 shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9px] text-sky-200">
                         <RefreshCw className="h-2.5 w-2.5 animate-spin" />
                         同步中
                       </span>
-                    )}
+                    ) : mulliganRefreshNote ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          mulliganLiveAttemptRef.current = null;
+                          setMulliganRefreshNote(null);
+                          setMulliganRev((v) => v + 1);
+                        }}
+                        title={mulliganRefreshNote.text}
+                        className="inline-flex items-center gap-1 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200 hover:bg-amber-500/30 transition"
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" />
+                        {mulliganRefreshNote.status === "not_ready" ? "未就绪·重试" : "刷新失败·重试"}
+                      </button>
+                    ) : null}
                   </div>
                 </div>
 

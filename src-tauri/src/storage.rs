@@ -7,8 +7,38 @@ use crate::models::{
 };
 use chrono::{Duration as ChronoDuration, Local, TimeZone, Timelike};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Compute a canonical build signature for a deck from its normalized hero class,
+/// format, and multiset of mainboard + sideboard cards (preserving sideboard owner).
+/// Renaming the deck or reordering cards keeps the signature identical; changing any
+/// card, count, sideboard relation, hero class, or format produces a different signature.
+pub fn compute_deck_signature(hero_class: &str, format: u32, cards: &[DeckCardEntry]) -> String {
+    let mut multiset: BTreeMap<(Option<u32>, u32), u32> = BTreeMap::new();
+    for c in cards {
+        if c.count == 0 {
+            continue;
+        }
+        *multiset.entry((c.sideboard_owner, c.dbf_id)).or_insert(0) += c.count;
+    }
+    let mut out = format!("{}|{}|", hero_class.trim().to_uppercase(), format);
+    for (idx, ((owner, dbf_id), count)) in multiset.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match owner {
+            Some(owner_dbf) => {
+                out.push_str(&format!("sb{}:{}:{}", owner_dbf, dbf_id, count));
+            }
+            None => {
+                out.push_str(&format!("{}:{}", dbf_id, count));
+            }
+        }
+    }
+    out
+}
 
 pub struct Storage {
     conn: Connection,
@@ -129,6 +159,12 @@ impl Storage {
                     items_json  TEXT NOT NULL,
                     updated_at  INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS deleted_match_recording_intents (
+                    match_id          TEXT PRIMARY KEY,
+                    delete_recording  INTEGER NOT NULL DEFAULT 0,
+                    created_at        INTEGER NOT NULL
+                );
                 ",
             )
             .map_err(|e| e.to_string())?;
@@ -139,6 +175,9 @@ impl Storage {
         let _ = self
             .conn
             .execute("ALTER TABLE decks ADD COLUMN hsguru_archetype TEXT", []);
+        let _ = self
+            .conn
+            .execute("ALTER TABLE decks ADD COLUMN deck_signature TEXT", []);
         // Migrate legacy mulligan_guides (without rank_bracket in PRIMARY KEY) seamlessly
         let has_rank_col: bool = {
             let mut stmt = self
@@ -188,13 +227,73 @@ impl Storage {
 
     pub fn upsert_deck(&self, deck: &Deck) -> Result<(), String> {
         let cards_json = serde_json::to_string(&deck.cards).map_err(|e| e.to_string())?;
+        let new_sig = compute_deck_signature(&deck.hero_class, deck.format, &deck.cards);
+
+        // D4: Compare canonical build signature against existing row.
+        // Same build (rename / card reorder) preserves existing HSGuru bindings;
+        // modified cards / hero class / format invalidates stale exact deck ID & archetype.
+        let existing_meta: Option<(
+            String,
+            u32,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = self
+            .conn
+            .query_row(
+                "SELECT hero_class, format, cards_json, deck_signature, hsguru_deck_id, hsguru_archetype
+                 FROM decks WHERE id = ?1",
+                params![deck.id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .ok();
+
+        let (effective_did, effective_arch) = if let Some((
+            old_hero,
+            old_fmt,
+            old_cards_json,
+            old_sig,
+            old_did,
+            old_arch,
+        )) = existing_meta
+        {
+            let prev_sig = old_sig
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let old_cards: Vec<DeckCardEntry> =
+                        serde_json::from_str(&old_cards_json).unwrap_or_default();
+                    compute_deck_signature(&old_hero, old_fmt, &old_cards)
+                });
+            if prev_sig == new_sig {
+                (
+                    deck.hsguru_deck_id.clone().or(old_did),
+                    deck.hsguru_archetype.clone().or(old_arch),
+                )
+            } else {
+                // Build changed: drop stale bindings unless caller explicitly supplied new ones.
+                (deck.hsguru_deck_id.clone(), deck.hsguru_archetype.clone())
+            }
+        } else {
+            (deck.hsguru_deck_id.clone(), deck.hsguru_archetype.clone())
+        };
+
         self.conn
             .execute(
                 "INSERT INTO decks (
                     id, name, hero_class, format, deck_code, cards_json,
-                    created_at, updated_at, hsguru_deck_id, hsguru_archetype
+                    created_at, updated_at, hsguru_deck_id, hsguru_archetype, deck_signature
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     hero_class = excluded.hero_class,
@@ -202,8 +301,9 @@ impl Storage {
                     deck_code = excluded.deck_code,
                     cards_json = excluded.cards_json,
                     updated_at = excluded.updated_at,
-                    hsguru_deck_id = COALESCE(excluded.hsguru_deck_id, decks.hsguru_deck_id),
-                    hsguru_archetype = COALESCE(excluded.hsguru_archetype, decks.hsguru_archetype)",
+                    hsguru_deck_id = excluded.hsguru_deck_id,
+                    hsguru_archetype = excluded.hsguru_archetype,
+                    deck_signature = excluded.deck_signature",
                 params![
                     deck.id,
                     deck.name,
@@ -213,8 +313,9 @@ impl Storage {
                     cards_json,
                     deck.created_at,
                     deck.updated_at,
-                    deck.hsguru_deck_id,
-                    deck.hsguru_archetype,
+                    effective_did,
+                    effective_arch,
+                    new_sig,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -227,7 +328,31 @@ impl Storage {
         hsguru_deck_id: Option<&str>,
         hsguru_archetype: Option<&str>,
     ) -> Result<(), String> {
-        self.conn
+        self.update_deck_hsguru_link_if_signature(deck_id, None, hsguru_deck_id, hsguru_archetype)?;
+        Ok(())
+    }
+
+    /// D4: Guarded HSGuru link update. When `expected_signature` is provided (from an async
+    /// background match/fetch), refuses to write back if the deck's build has changed meanwhile.
+    pub fn update_deck_hsguru_link_if_signature(
+        &self,
+        deck_id: &str,
+        expected_signature: Option<&str>,
+        hsguru_deck_id: Option<&str>,
+        hsguru_archetype: Option<&str>,
+    ) -> Result<bool, String> {
+        if let Some(expected) = expected_signature {
+            let current = self.get_deck(deck_id)?;
+            let Some(cur) = current else {
+                return Ok(false);
+            };
+            let cur_sig = compute_deck_signature(&cur.hero_class, cur.format, &cur.cards);
+            if cur_sig != expected {
+                return Ok(false);
+            }
+        }
+        let changed = self
+            .conn
             .execute(
                 "UPDATE decks
                  SET hsguru_deck_id = ?2,
@@ -236,7 +361,7 @@ impl Storage {
                 params![deck_id, hsguru_deck_id, hsguru_archetype],
             )
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     pub fn list_decks(&self) -> Result<Vec<Deck>, String> {
@@ -579,6 +704,7 @@ impl Storage {
     }
 
     pub fn insert_match(&self, record: &MatchRecord) -> Result<(), String> {
+        let _ = self.clear_deleted_match_intent(&record.id);
         self.conn
             .execute(
                 "INSERT INTO matches (
@@ -596,7 +722,7 @@ impl Storage {
                     went_first = excluded.went_first,
                     turns = excluded.turns,
                     duration_sec = excluded.duration_sec,
-                    played_at = excluded.played_at",
+                    played_at = MIN(matches.played_at, excluded.played_at)",
                 params![
                     record.id,
                     record.deck_id,
@@ -611,6 +737,55 @@ impl Storage {
                     record.duration_sec,
                     record.played_at
                 ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn record_deleted_match_intent(
+        &self,
+        match_id: &str,
+        delete_recording: bool,
+    ) -> Result<(), String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.conn
+            .execute(
+                "INSERT INTO deleted_match_recording_intents (match_id, delete_recording, created_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(match_id) DO UPDATE SET
+                    delete_recording = excluded.delete_recording,
+                    created_at = excluded.created_at",
+                params![match_id, if delete_recording { 1 } else { 0 }, now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_deleted_match_intent(&self, match_id: &str) -> Result<Option<bool>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT delete_recording FROM deleted_match_recording_intents WHERE match_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![match_id], |row| Ok(row.get::<_, i32>(0)? != 0))
+            .map_err(|e| e.to_string())?;
+        if let Some(r) = rows.next() {
+            Ok(Some(r.map_err(|e| e.to_string())?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn clear_deleted_match_intent(&self, match_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM deleted_match_recording_intents WHERE match_id = ?1",
+                params![match_id],
             )
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -776,6 +951,38 @@ impl Storage {
     }
 
     pub fn insert_recording(&self, rec: &RecordingInfo) -> Result<(), String> {
+        // D3: Resolve parent match existence & persisted user deletion intent BEFORE insert:
+        // - Parent match exists -> insert linked to match_id.
+        // - Parent match was deleted with KEEP intent (delete_recording = false) -> insert with match_id = NULL.
+        // - Parent match was deleted with DELETE intent (delete_recording = true) -> reject with explicit sentinel
+        //   so the caller deletes the finalized file instead of registering an orphan.
+        // - Parent match missing with NO deletion intent (transient match insert failure) -> do NOT swallow FK error;
+        //   let SQLite/error propagate so the retry queue can re-link once the parent match recovers!
+        let effective_match_id: Option<String> = match rec.match_id {
+            Some(ref mid) => {
+                let parent_exists: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM matches WHERE id = ?1)",
+                        params![mid],
+                        |row| Ok(row.get::<_, i32>(0)? != 0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if parent_exists {
+                    Some(mid.clone())
+                } else {
+                    match self.get_deleted_match_intent(mid)? {
+                        Some(false) => None,
+                        Some(true) => {
+                            return Err("MATCH_DELETED_WITH_RECORDING".to_string());
+                        }
+                        None => Some(mid.clone()),
+                    }
+                }
+            }
+            None => None,
+        };
+
         let markers_json = serde_json::to_string(&rec.markers).map_err(|e| e.to_string())?;
         self.conn
             .execute(
@@ -797,7 +1004,7 @@ impl Storage {
                     markers_json = excluded.markers_json",
                 params![
                     rec.id,
-                    rec.match_id,
+                    effective_match_id,
                     rec.file_path,
                     rec.file_size_bytes as i64,
                     rec.duration_sec,
@@ -967,6 +1174,9 @@ impl Storage {
                 params![match_id],
             )
             .map_err(|e| e.to_string())?;
+        // Persist user's "keep recording unlinked" intent so a recording still in its
+        // 4s post-game tail finalization registers cleanly with match_id = NULL instead of failing FK.
+        self.record_deleted_match_intent(match_id, false)?;
         Ok(())
     }
 
@@ -2610,5 +2820,118 @@ mod tests {
 
         storage.delete_bnet_account("bnet-us-1").unwrap();
         assert_eq!(storage.list_bnet_accounts().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_d4_deck_signature_preserves_rename_and_invalidates_card_edit() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut deck = Deck {
+            id: "hs-1001".into(),
+            name: "旧名称".into(),
+            hero_class: "MAGE".into(),
+            format: 2,
+            deck_code: "AAEC-v1".into(),
+            cards: vec![
+                DeckCardEntry { dbf_id: 315, count: 2, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 662, count: 1, sideboard_owner: Some(102983) },
+            ],
+            created_at: 1000,
+            updated_at: 1000,
+            hsguru_deck_id: Some("43673340".into()),
+            hsguru_archetype: Some("Elemental Mage".into()),
+        };
+        storage.upsert_deck(&deck).unwrap();
+        let orig_sig = compute_deck_signature(&deck.hero_class, deck.format, &deck.cards);
+
+        // 1. Rename + reorder cards with empty bindings -> must preserve existing HSGuru bindings
+        let mut renamed = deck.clone();
+        renamed.name = "新名称".into();
+        renamed.cards.reverse();
+        renamed.hsguru_deck_id = None;
+        renamed.hsguru_archetype = None;
+        renamed.updated_at = 2000;
+        storage.upsert_deck(&renamed).unwrap();
+        let loaded = storage.get_deck("hs-1001").unwrap().unwrap();
+        assert_eq!(loaded.name, "新名称");
+        assert_eq!(loaded.hsguru_deck_id.as_deref(), Some("43673340"));
+        assert_eq!(loaded.hsguru_archetype.as_deref(), Some("Elemental Mage"));
+
+        // 2. Edit a card -> must invalidate stale exact ID & archetype
+        deck.cards[0].dbf_id = 777;
+        deck.deck_code = "AAEC-v2".into();
+        deck.hsguru_deck_id = None;
+        deck.hsguru_archetype = None;
+        deck.updated_at = 3000;
+        storage.upsert_deck(&deck).unwrap();
+        let edited = storage.get_deck("hs-1001").unwrap().unwrap();
+        assert_eq!(edited.hsguru_deck_id, None);
+        assert_eq!(edited.hsguru_archetype, None);
+
+        // 3. Stale async link update carrying the old build signature must be rejected
+        let written = storage
+            .update_deck_hsguru_link_if_signature(
+                "hs-1001",
+                Some(&orig_sig),
+                Some("43673340"),
+                Some("Elemental Mage"),
+            )
+            .unwrap();
+        assert!(!written, "Stale async response must NOT write back after deck edit");
+        assert_eq!(storage.get_deck("hs-1001").unwrap().unwrap().hsguru_deck_id, None);
+    }
+
+    #[test]
+    fn test_d3_deleted_match_recording_intents_and_fk_preservation() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mk_rec = |id: &str, match_id: Option<&str>| RecordingInfo {
+            id: id.into(),
+            match_id: match_id.map(str::to_string),
+            file_path: format!("{}.mp4", id),
+            file_size_bytes: 2048,
+            duration_sec: 95.0,
+            width: 1280,
+            height: 720,
+            fps: 60,
+            has_audio: true,
+            pinned: false,
+            compressed: false,
+            markers: vec![],
+            created_at: 1_700_000_000,
+        };
+
+        // Case 1: Match deleted with KEEP recording intent -> recording inserts cleanly with match_id = NULL
+        let m1 = MatchRecord {
+            id: "m-keep".into(),
+            deck_id: None,
+            deck_name: None,
+            player_class: "MAGE".into(),
+            opponent_class: "PRIEST".into(),
+            opponent_name: None,
+            game_format: "STANDARD".into(),
+            result: "WIN".into(),
+            went_first: true,
+            turns: 7,
+            duration_sec: 180,
+            played_at: 1_700_000_001,
+            recording: None,
+        };
+        storage.insert_match(&m1).unwrap();
+        storage.unlink_recordings_for_match(&m1.id).unwrap();
+        storage.delete_match(&m1.id).unwrap();
+        storage.insert_recording(&mk_rec("rec-keep", Some(&m1.id))).unwrap();
+        let saved_keep = storage.get_recording("rec-keep").unwrap().unwrap();
+        assert_eq!(saved_keep.match_id, None);
+
+        // Case 2: Match deleted with DELETE recording intent -> insert_recording returns sentinel error
+        storage.record_deleted_match_intent("m-del", true).unwrap();
+        let err_del = storage
+            .insert_recording(&mk_rec("rec-del", Some("m-del")))
+            .unwrap_err();
+        assert_eq!(err_del, "MATCH_DELETED_WITH_RECORDING");
+
+        // Case 3: Parent match never persisted (transient write failure, NO delete intent) -> FK error NOT swallowed
+        let _ = storage.conn.execute("PRAGMA foreign_keys = ON", []);
+        let err_missing = storage.insert_recording(&mk_rec("rec-orphan", Some("m-transient-missing")));
+        assert!(err_missing.is_err(), "Missing parent without delete intent must NOT silently swallow FK error");
     }
 }

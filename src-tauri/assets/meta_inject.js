@@ -612,34 +612,66 @@
 
   function parseCardStatsMetricCell(td) {
     if (!td) return { val: null, count: 0 };
+    const normalizeSigns = (s) =>
+      String(s || "")
+        .replace(/[\u2212\u2013\u2014\uFF0D]/g, "-")
+        .replace(/\uFF0B/g, "+")
+        .replace(/\u00A0/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
     let val = null;
     let count = 0;
     try {
-      const tagEl = td.querySelector(".tag");
+      const tagEl = td.querySelector && td.querySelector(".tag");
       if (tagEl) {
-        const tm = (tagEl.textContent || "").trim().match(/([+-]?\d+(?:\.\d+)?)/);
+        const tagText = normalizeSigns(tagEl.textContent);
+        const tm = tagText.match(/([+-]?\d+(?:\.\d+)?)\s*%?/);
         if (tm) {
           const v = parseFloat(tm[1]);
           if (Number.isFinite(v)) val = v;
         }
       }
-      const cntEl = td.querySelector(".tw-text-xs, .text-xs");
+      const cntEl = td.querySelector && td.querySelector(".tw-text-xs, .text-xs");
       if (cntEl) {
-        const cm = (cntEl.textContent || "").trim().match(/([\d,]+)/);
+        const cntText = normalizeSigns(cntEl.textContent);
+        const cm = cntText.match(/\b(\d{1,3}(?:,\d{3})+|\d+)\b/);
         if (cm) {
           const c = parseInt(cm[1].replace(/,/g, ""), 10);
           if (Number.isFinite(c) && c >= 0) count = c;
         }
       }
       if (val === null) {
-        const raw = (td.textContent || "").replace(/\s+/g, " ").trim();
-        const nums = raw.match(/[+-]?\d+(?:\.\d+)?/g);
-        if (nums && nums.length > 0) {
-          const v = parseFloat(nums[0]);
+        const raw = normalizeSigns(td.textContent);
+        if (!raw) return { val: null, count: 0 };
+        // Prefer explicit percentage metric token (`+2.5%`, `-2.5%`) and extract thousands-grouped sample count separately
+        const pctMatch = raw.match(/([+-]?\d+(?:\.\d+)?)\s*%/);
+        if (pctMatch) {
+          const v = parseFloat(pctMatch[1]);
           if (Number.isFinite(v)) val = v;
-          if (count === 0 && nums.length > 1) {
-            const c = parseInt(nums[1].replace(/,/g, ""), 10);
-            if (Number.isFinite(c) && c >= 0) count = c;
+          if (count === 0) {
+            const rest = (raw.slice(0, pctMatch.index) + " " + raw.slice(pctMatch.index + pctMatch[0].length)).trim();
+            const cm = rest.match(/\b(\d{1,3}(?:,\d{3})+|\d+)\b/);
+            if (cm) {
+              const c = parseInt(cm[1].replace(/,/g, ""), 10);
+              if (Number.isFinite(c) && c >= 0) count = c;
+            }
+          }
+        } else {
+          // Strict fallback when '%' is omitted: require clean token format (1 metric + optional sample int)
+          const tokens = raw.split(" ").filter(Boolean);
+          if (tokens.length >= 1 && tokens.length <= 2) {
+            const m0 = tokens[0].match(/^([+-]?\d+(?:\.\d+)?)$/);
+            if (m0) {
+              const v = parseFloat(m0[1]);
+              if (Number.isFinite(v)) val = v;
+              if (count === 0 && tokens.length === 2) {
+                const m1 = tokens[1].match(/^(\d{1,3}(?:,\d{3})+|\d+)$/);
+                if (m1) {
+                  const c = parseInt(m1[1].replace(/,/g, ""), 10);
+                  if (Number.isFinite(c) && c >= 0) count = c;
+                }
+              }
+            }
           }
         }
       }

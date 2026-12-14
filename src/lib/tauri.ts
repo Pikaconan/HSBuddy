@@ -67,6 +67,11 @@ export const api = {
     }),
 
   getSettings: () => invoke<AppSettings>("get_settings"),
+  patchSettings: (
+    patch: Omit<Partial<AppSettings>, "layout"> & {
+      layout?: Partial<AppSettings["layout"]>;
+    }
+  ) => invoke<AppSettings>("patch_settings", { patch }),
   saveSettings: (settings: AppSettings) =>
     invoke<AppSettings>("save_settings", { settings }),
   getOverlayVisible: () => invoke<boolean>("get_overlay_visible"),
@@ -310,6 +315,24 @@ export const events = {
     listen<boolean>("meta-cf-state", (e) => cb(e.payload)),
   onMulliganGuideUpdated: (cb: (guide: MulliganGuide) => void): Promise<UnlistenFn> =>
     listen<MulliganGuide>("mulligan-guide-updated", (e) => cb(e.payload)),
+  onMulliganRefreshStatus: (
+    cb: (payload: {
+      deckId: string;
+      rankBracket: string;
+      coinMode: string;
+      opponentClass: string;
+      status: "success" | "not_ready" | "error";
+      error?: string | null;
+    }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{
+      deckId: string;
+      rankBracket: string;
+      coinMode: string;
+      opponentClass: string;
+      status: "success" | "not_ready" | "error";
+      error?: string | null;
+    }>("mulligan-refresh-status", (e) => cb(e.payload)),
   onBnetAccountsUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen("bnet-accounts-updated", () => cb()),
   onNewsFeedUpdated: (cb: (snap: NewsFeedSnapshot) => void): Promise<UnlistenFn> =>

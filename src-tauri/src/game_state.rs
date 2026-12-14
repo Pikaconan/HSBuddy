@@ -161,7 +161,11 @@ pub struct GameState {
     drawn_from_base_entities: HashSet<i32>,
     pre_reconnect_origins: HashMap<i32, BaseEntityOrigin>,
     reconnected_match: bool,
+    reconnect_snapshot_complete: bool,
     pub left_match_for_lobby: bool,
+    log_session_id: Option<String>,
+    current_create_game_ts: Option<String>,
+    recorded_match_keys: HashSet<String>,
     player_played_entities: HashSet<i32>,
     opponent_played_entities: HashSet<i32>,
     battlecry_played_entities: HashSet<i32>,
@@ -217,7 +221,11 @@ impl Default for GameState {
             drawn_from_base_entities: HashSet::new(),
             pre_reconnect_origins: HashMap::new(),
             reconnected_match: false,
+            reconnect_snapshot_complete: true,
             left_match_for_lobby: false,
+            log_session_id: None,
+            current_create_game_ts: None,
+            recorded_match_keys: HashSet::new(),
             player_played_entities: HashSet::new(),
             opponent_played_entities: HashSet::new(),
             battlecry_played_entities: HashSet::new(),
@@ -275,15 +283,43 @@ impl GameState {
         }
     }
 
+    pub fn set_log_session_id(&mut self, session_id: Option<String>) {
+        self.log_session_id = session_id;
+    }
+
+    pub fn note_power_log_reset(&mut self) {
+        // File truncation/rewrite detected by PowerLogTailer.
+        // Keep `recorded_match_keys` intact so replayed completed matches are never emitted twice.
+        self.current_entity_id = None;
+        self.block_stack.clear();
+    }
+
+    fn is_transient_reconnect_scene(scene: &str) -> bool {
+        matches!(
+            scene,
+            "GAMEPLAY" | "LOGIN" | "RESET" | "STARTUP" | "INVALID" | "UNKNOWN"
+        )
+    }
+
     pub fn set_scene(&mut self, scene: String) {
-        self.scene = scene.clone();
+        self.apply_scene_transition(None, scene);
+    }
+
+    pub fn apply_scene_transition(&mut self, prev_scene: Option<&str>, curr_scene: String) {
+        // If Hearthstone explicitly reports transitioning FROM a non-gameplay lobby menu
+        // (e.g. prevMode=HUB currMode=GAMEPLAY), preserve the match-exit boundary even if
+        // an intermediate HUB event was in the same poll batch.
+        if let Some(prev) = prev_scene {
+            if !Self::is_transient_reconnect_scene(prev)
+                && (self.in_game || self.started_at.is_some())
+            {
+                self.left_match_for_lobby = true;
+            }
+        }
+        self.scene = curr_scene.clone();
         // Do NOT wipe in_game on transient reconnect scenes (LOGIN / RESET / STARTUP / INVALID);
         // only confirmed non-gameplay UI menus clear in_game and close any unfinished match boundary.
-        let is_transient_reconnect = matches!(
-            scene.as_str(),
-            "GAMEPLAY" | "LOGIN" | "RESET" | "STARTUP" | "INVALID" | "UNKNOWN"
-        );
-        if !is_transient_reconnect {
+        if !Self::is_transient_reconnect_scene(&curr_scene) {
             if self.in_game || self.started_at.is_some() {
                 self.left_match_for_lobby = true;
             }
@@ -369,6 +405,10 @@ impl GameState {
     }
 
     pub fn reset_for_new_game(&mut self) {
+        self.reset_for_new_game_with_ts(None);
+    }
+
+    fn reset_for_new_game_with_ts(&mut self, create_game_ts: Option<String>) {
         // Only treat CREATE_GAME as an in-game disconnect/reconnect when the previous match
         // neither recorded a result NOR returned to a non-gameplay lobby scene (HUB/TOURNAMENT/etc.).
         let is_reconnect =
@@ -377,6 +417,11 @@ impl GameState {
         let prev_started_at = if is_reconnect { self.started_at } else { None };
         let prev_started_log = if is_reconnect {
             self.match_started_log_secs
+        } else {
+            None
+        };
+        let prev_create_game_ts = if is_reconnect {
+            self.current_create_game_ts.clone()
         } else {
             None
         };
@@ -475,6 +520,8 @@ impl GameState {
         self.drawn_from_base_entities.clear();
         self.pre_reconnect_origins = prev_origins;
         self.reconnected_match = is_reconnect;
+        self.reconnect_snapshot_complete = !is_reconnect;
+        self.current_create_game_ts = prev_create_game_ts.or(create_game_ts);
         self.player_played_entities.clear();
         self.opponent_played_entities.clear();
         self.battlecry_played_entities.clear();
@@ -503,8 +550,8 @@ impl GameState {
         saved_decks: &[Deck],
     ) -> Option<MatchRecord> {
         match event {
-            PowerEvent::CreateGame => {
-                self.reset_for_new_game();
+            PowerEvent::CreateGame { log_timestamp } => {
+                self.reset_for_new_game_with_ts(log_timestamp);
             }
             PowerEvent::GameEntity { entity_id } => {
                 self.game_entity_id = entity_id;
@@ -622,6 +669,9 @@ impl GameState {
                 }
             }
             PowerEvent::ShowEntity { entity_id, card_id } => {
+                if self.reconnected_match {
+                    self.reconnect_snapshot_complete = true;
+                }
                 self.current_entity_id = Some(entity_id);
                 let turn = self.turn;
                 let is_sog = !card_id.is_empty()
@@ -742,6 +792,9 @@ impl GameState {
                 }
             }
             PowerEvent::ChangeEntity { entity_id, card_id } => {
+                if self.reconnected_match {
+                    self.reconnect_snapshot_complete = true;
+                }
                 self.current_entity_id = Some(entity_id);
                 let ent = self.entities.entry(entity_id).or_insert_with(|| Entity {
                     id: entity_id,
@@ -1013,6 +1066,9 @@ impl GameState {
                 tag,
                 value,
             } => {
+                if self.reconnected_match {
+                    self.reconnect_snapshot_complete = true;
+                }
                 // If an unknown opponent player's real BattleTag appears in TAG_CHANGE (e.g. MULLIGAN_STATE / TIMEOUT / TURN),
                 // replace "UNKNOWN HUMAN PLAYER" with their actual name.
                 if entity_id.is_none()
@@ -1046,6 +1102,9 @@ impl GameState {
                 target_id,
                 effect_card_id,
             } => {
+                if self.reconnected_match {
+                    self.reconnect_snapshot_complete = true;
+                }
                 if block_type == "PLAY" {
                     self.recent_chosen_cthun = None;
                 }
@@ -1364,9 +1423,8 @@ impl GameState {
                             },
                         };
                         if let Some(res) = inferred_result {
-                            self.match_recorded = true;
                             self.last_event = format!("对局结束：{}", res);
-                            return Some(self.build_match_record(res.to_string()));
+                            return self.finalize_match_record(res.to_string());
                         }
                     }
                 }
@@ -1423,7 +1481,6 @@ impl GameState {
                         && !self.match_recorded
                         && matches!(value, "WON" | "LOST" | "TIED")
                     {
-                        self.match_recorded = true;
                         self.in_game = false;
                         let result = match value {
                             "WON" => "WIN",
@@ -1432,7 +1489,7 @@ impl GameState {
                         }
                         .to_string();
                         self.last_event = format!("对局结束：{}", result);
-                        return Some(self.build_match_record(result));
+                        return self.finalize_match_record(result);
                     }
                 }
                 _ => {
@@ -2352,7 +2409,62 @@ impl GameState {
         }
     }
 
-    fn build_match_record(&self, result: String) -> MatchRecord {
+    fn current_match_key(&self) -> Option<String> {
+        let cg_ts = self.current_create_game_ts.as_deref()?;
+        let mut players: Vec<(i32, i32)> = self
+            .player_entity_ids
+            .iter()
+            .map(|(&pid, &eid)| (pid, eid))
+            .collect();
+        players.sort_unstable();
+        let players_sig = players
+            .into_iter()
+            .map(|(pid, eid)| format!("{}:{}", pid, eid))
+            .collect::<Vec<_>>()
+            .join(",");
+        let session = self.log_session_id.as_deref().unwrap_or("");
+        Some(format!(
+            "s={}|cg={}|ge={}|pe={}",
+            session, cg_ts, self.game_entity_id, players_sig
+        ))
+    }
+
+    fn deterministic_match_id(match_key: &str) -> String {
+        fn fnv1a_64(seed: u64, bytes: &[u8]) -> u64 {
+            let mut h = seed;
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            h
+        }
+        let h1 = fnv1a_64(0xcbf2_9ce4_8422_2325, match_key.as_bytes());
+        let h2 = fnv1a_64(0x8422_2325_cbf2_9ce4, match_key.as_bytes());
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&h1.to_be_bytes());
+        bytes[8..].copy_from_slice(&h2.to_be_bytes());
+        // RFC 4122 v5/variant bit markers for clean UUID formatting
+        bytes[6] = (bytes[6] & 0x0f) | 0x50;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        Uuid::from_bytes(bytes).to_string()
+    }
+
+    fn finalize_match_record(&mut self, result: String) -> Option<MatchRecord> {
+        self.match_recorded = true;
+        let match_key = self.current_match_key();
+        if let Some(ref key) = match_key {
+            if !self.recorded_match_keys.insert(key.clone()) {
+                return None;
+            }
+        }
+        let id = match_key
+            .as_deref()
+            .map(Self::deterministic_match_id)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        Some(self.build_match_record(result, id))
+    }
+
+    fn build_match_record(&self, result: String, id: String) -> MatchRecord {
         let opp_pid = if self.local_player_id == 1 { 2 } else { 1 };
         let wall_dur = self
             .started_at
@@ -2370,7 +2482,7 @@ impl GameState {
             .unwrap_or(0);
 
         MatchRecord {
-            id: Uuid::new_v4().to_string(),
+            id,
             deck_id: self.active_deck.as_ref().map(|d| d.id.clone()),
             deck_name: self.active_deck.as_ref().map(|d| d.name.clone()),
             player_class: self
@@ -2714,16 +2826,33 @@ impl GameState {
             .values()
             .filter(|e| e.controller == local_pid && e.zone == "DECK")
             .count() as i32;
-        let local_deck_synced = self.entities.values().any(|e| {
-            (e.effective_initial_controller() == local_pid || e.controller == local_pid)
-                && (e.initial_in_deck || e.zone == "DECK")
-        });
-        let player_deck_count = if self.in_game && local_deck_synced {
+        let ledger_remaining: i32 = player_deck.iter().map(|c| c.remaining).sum();
+        let unrestored_local_deck = if self.reconnected_match {
+            self.pre_reconnect_origins
+                .values()
+                .filter(|o| o.initial_controller == local_pid && !o.was_drawn)
+                .count() as i32
+        } else {
+            0
+        };
+        let reconnect_partial = self.reconnected_match
+            && !self.reconnect_snapshot_complete
+            && (unrestored_local_deck > 0 || (player_deck_entities == 0 && ledger_remaining > 0));
+        let local_deck_synced = !reconnect_partial
+            && self.entities.values().any(|e| {
+                (e.effective_initial_controller() == local_pid || e.controller == local_pid)
+                    && (e.initial_in_deck || e.zone == "DECK")
+            });
+        let player_deck_count = if reconnect_partial {
+            player_deck_entities
+                .max(ledger_remaining)
+                .max(unrestored_local_deck)
+        } else if self.in_game && local_deck_synced {
             player_deck_entities
         } else if self.in_game && player_deck_entities > 0 {
             player_deck_entities
         } else {
-            player_deck.iter().map(|c| c.remaining).sum()
+            ledger_remaining
         };
 
         let mut player_hand_entities: Vec<&Entity> = self
@@ -5286,5 +5415,165 @@ mod tests {
         assert_eq!(snap2.opponent_known_deck[0].card_id, "CS3_035");
         assert_eq!(snap2.opponent_played.len(), 1);
         assert_eq!(snap2.opponent_played[0].card_id, "REV_018");
+    }
+
+    #[test]
+    fn test_d1_replay_dedup_vs_two_consecutive_same_opponent_matches() {
+        let db = CardDb::new(std::path::PathBuf::from("."), "zhCN");
+        let mut gs = GameState::default();
+        gs.set_log_session_id(Some("Hearthstone_2026_12_14_12_00_00".into()));
+
+        let run_match = |gs: &mut GameState, start_ts: &str, end_ts: &str| -> Option<MatchRecord> {
+            let mut out = None;
+            for line in [
+                format!("D {} GameState.DebugPrintPower() - CREATE_GAME", start_ts),
+                format!("D {} GameState.DebugPrintPower() - GameEntity EntityID=1", start_ts),
+                format!("D {} GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1", start_ts),
+                format!("D {} GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2", start_ts),
+                format!("D {} GameState.DebugPrintGame() - PlayerID=1, PlayerName=Me#1111", start_ts),
+                format!("D {} GameState.DebugPrintGame() - PlayerID=2, PlayerName=Rival#2222", start_ts),
+                format!("D {} GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=PLAYSTATE value=WON", end_ts),
+                format!("D {} GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STATE value=COMPLETE", end_ts),
+            ] {
+                if let Some(ev) = parse_power_line(&line) {
+                    out = gs.apply_event(ev, &db, &[]).or(out);
+                }
+            }
+            out
+        };
+
+        let first = run_match(&mut gs, "12:00:00.001", "12:04:00.001")
+            .expect("first match must produce record");
+        // Replaying the exact same match (e.g. truncated/rewritten Power.log) must produce None
+        let replay = run_match(&mut gs, "12:00:00.001", "12:04:00.001");
+        assert!(replay.is_none(), "Replayed completed match must NOT emit a second record");
+
+        // Fresh GameState (simulating app restart) replaying the same log produces identical deterministic ID
+        let mut gs_restarted = GameState::default();
+        gs_restarted.set_log_session_id(Some("Hearthstone_2026_12_14_12_00_00".into()));
+        let after_restart = run_match(&mut gs_restarted, "12:00:00.001", "12:04:00.001")
+            .expect("restarted GameState emits record for DB upsert");
+        assert_eq!(after_restart.id, first.id, "Deterministic ID prevents DB duplicates across restarts");
+
+        // Consecutive second match vs the SAME opponent with the SAME result gets a distinct ID
+        let second = run_match(&mut gs, "12:06:15.320", "12:11:02.001")
+            .expect("second consecutive match vs same opponent must produce record");
+        assert_ne!(second.id, first.id, "Distinct consecutive match must have distinct ID");
+    }
+
+    #[test]
+    fn test_d2_scene_transitions_preserve_lobby_boundary_and_true_reconnect() {
+        let db = CardDb::new(std::path::PathBuf::from("."), "zhCN");
+        let mut gs = GameState::default();
+        for line in [
+            "D 12:00:00.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintGame() - PlayerID=1, PlayerName=UNKNOWN HUMAN PLAYER",
+            "D 12:00:00.006 GameState.DebugPrintGame() - PlayerID=2, PlayerName=Me#1234",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert!(gs.local_player_detected);
+
+        // Even if only prevMode=HUB currMode=GAMEPLAY is observed (or HUB + GAMEPLAY in same batch),
+        // the lobby boundary is preserved and next CREATE_GAME starts fresh MULLIGAN.
+        gs.apply_scene_transition(Some("GAMEPLAY"), "HUB".into());
+        gs.apply_scene_transition(Some("HUB"), "GAMEPLAY".into());
+        assert!(gs.left_match_for_lobby);
+        gs.apply_event(
+            parse_power_line("D 12:05:00.001 GameState.DebugPrintPower() - CREATE_GAME").unwrap(),
+            &db,
+            &[],
+        );
+        assert_eq!(gs.phase, "MULLIGAN");
+        assert!(!gs.local_player_detected);
+        assert!(gs.player_names.is_empty());
+
+        // Now establish a match and test genuine RESET -> GAMEPLAY reconnect
+        for line in [
+            "D 12:05:00.002 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 12:05:00.003 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 12:05:00.004 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 12:05:00.005 GameState.DebugPrintGame() - PlayerID=1, PlayerName=UNKNOWN HUMAN PLAYER",
+            "D 12:05:00.006 GameState.DebugPrintGame() - PlayerID=2, PlayerName=Me#1234",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        gs.apply_scene_transition(Some("GAMEPLAY"), "RESET".into());
+        gs.apply_scene_transition(Some("RESET"), "GAMEPLAY".into());
+        assert!(!gs.left_match_for_lobby);
+        gs.apply_event(
+            parse_power_line("D 12:07:00.001 GameState.DebugPrintPower() - CREATE_GAME").unwrap(),
+            &db,
+            &[],
+        );
+        assert_eq!(gs.phase, "PLAYING");
+        assert!(gs.local_player_detected);
+        assert_eq!(gs.local_player_id, 2);
+    }
+
+    #[test]
+    fn test_d5_reconnect_partial_vs_confirmed_empty_deck() {
+        let db = CardDb::new(std::path::PathBuf::from("."), "zhCN");
+        let mut gs = GameState::default();
+        gs.set_active_deck(Some(Deck {
+            id: "d5-deck".into(),
+            name: "D5".into(),
+            hero_class: "MAGE".into(),
+            format: 2,
+            deck_code: String::new(),
+            cards: vec![crate::models::DeckCardEntry {
+                dbf_id: 315,
+                count: 2,
+                sideboard_owner: None,
+            }],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+        for line in [
+            "D 12:00:00.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=",
+            "D 12:00:00.006 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.007 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.008 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=10 CardID=CORE_CS2_029",
+            "D 12:00:00.009 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:00.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=11 CardID=",
+            "D 12:00:00.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:00.012 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs.snapshot(&db).player_deck_count, 1);
+
+        // Reconnect: only HAND entity 10 has arrived so far; deck entity 11 hasn't arrived yet
+        gs.set_scene("RESET".into());
+        for line in [
+            "D 12:02:00.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:02:00.002 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=CORE_CS2_029",
+            "D 12:02:00.003 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:02:00.004 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        let partial_snap = gs.snapshot(&db);
+        assert_eq!(partial_snap.player_deck_count, 1);
+        assert_eq!(partial_snap.draw_prob_one, 100.0);
+
+        // Once reconnect snapshot completes (post-dump TAG_CHANGE) with 0 DECK entities, deck is confirmed empty (0)
+        gs.apply_event(
+            parse_power_line("D 12:02:01.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_ACTION").unwrap(),
+            &db,
+            &[],
+        );
+        let done_snap = gs.snapshot(&db);
+        assert_eq!(done_snap.player_deck_count, 0);
+        assert_eq!(done_snap.draw_prob_one, 0.0);
     }
 }

@@ -510,6 +510,7 @@ pub(crate) struct RecorderInitInfo {
     pub has_audio: bool,
     pub codec: VideoCodec,
     pub zero_copy: bool,
+    pub zero_copy_live: Option<Arc<AtomicBool>>,
 }
 
 struct ActiveSession {
@@ -520,7 +521,7 @@ struct ActiveSession {
     fps: u32,
     has_audio: bool,
     codec: VideoCodec,
-    zero_copy: bool,
+    zero_copy: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     markers: Arc<Mutex<Vec<TurnMarker>>>,
     fps_tracker: Arc<FpsTracker>,
@@ -586,7 +587,7 @@ impl RecorderManager {
                 height: sess.height,
                 fps: sess.fps,
                 codec: sess.codec.as_str().to_string(),
-                zero_copy: sess.zero_copy,
+                zero_copy: sess.zero_copy.load(Ordering::Relaxed),
                 last_error: self.last_error.clone(),
                 compressing_id: self.compressing_id.clone(),
             }
@@ -741,7 +742,9 @@ impl RecorderManager {
                     fps: info.fps,
                     has_audio: info.has_audio,
                     codec: info.codec,
-                    zero_copy: info.zero_copy,
+                    zero_copy: info
+                        .zero_copy_live
+                        .unwrap_or_else(|| Arc::new(AtomicBool::new(info.zero_copy))),
                     stop_flag,
                     markers: Arc::new(Mutex::new(init_markers)),
                     fps_tracker,
@@ -2382,6 +2385,7 @@ mod platform {
         let (enc_ready_tx, enc_ready_rx) = mpsc::channel::<Result<EncReadyInfo, String>>();
         let dxgi_sample_rejected = Arc::new(AtomicBool::new(false));
         let dxgi_sample_rejected_enc = dxgi_sample_rejected.clone();
+        let stop_flag_enc = stop_flag.clone();
         let out_path_buf = output_path.to_path_buf();
         let frame_duration_hns = (10_000_000i64) / (fps as i64);
         let fps_for_enc = fps_tracker.clone();
@@ -2610,6 +2614,10 @@ mod platform {
                 }
             };
 
+            const MAX_CONSECUTIVE_WRITE_ERRS: u32 = 30;
+            let mut consecutive_write_errs: u32 = 0;
+            let mut fatal_write_err: Option<String> = None;
+
             loop {
                 drain_audio(&mut audio_frames_written);
                 match video_rx.recv_timeout(Duration::from_millis(8)) {
@@ -2624,6 +2632,7 @@ mod platform {
                             ) {
                                 Ok(()) => {
                                     video_frames_written += 1;
+                                    consecutive_write_errs = 0;
                                     fps_for_enc.record_encoded_frame(Instant::now());
                                 }
                                 Err(e) => {
@@ -2636,12 +2645,30 @@ mod platform {
                                             ),
                                         );
                                         dxgi_sample_rejected_enc.store(true, Ordering::SeqCst);
-                                    } else if !logged_write_err {
-                                        logged_write_err = true;
-                                        crate::app_log::error(
-                                            "recorder",
-                                            format!("DXGI WriteSample error: {}", e),
-                                        );
+                                    } else {
+                                        consecutive_write_errs += 1;
+                                        if !logged_write_err {
+                                            logged_write_err = true;
+                                            crate::app_log::error(
+                                                "recorder",
+                                                format!(
+                                                    "DXGI WriteSample error mid-recording ({}); falling back to staging",
+                                                    e
+                                                ),
+                                            );
+                                            dxgi_sample_rejected_enc.store(true, Ordering::SeqCst);
+                                        }
+                                        if consecutive_write_errs >= MAX_CONSECUTIVE_WRITE_ERRS {
+                                            let msg = format!(
+                                                "录制中途持续写帧失败（连续 {} 帧）: {}",
+                                                consecutive_write_errs, e
+                                            );
+                                            crate::app_log::error("recorder", msg.clone());
+                                            fatal_write_err = Some(msg);
+                                            stop_flag_enc.store(true, Ordering::SeqCst);
+                                            drop(send_tex);
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -2657,15 +2684,28 @@ mod platform {
                             ) {
                                 Ok(()) => {
                                     video_frames_written += 1;
+                                    consecutive_write_errs = 0;
                                     fps_for_enc.record_encoded_frame(Instant::now());
                                 }
                                 Err(e) => {
+                                    consecutive_write_errs += 1;
                                     if !logged_write_err {
                                         logged_write_err = true;
                                         crate::app_log::error(
                                             "recorder",
                                             format!("Staging WriteSample error: {}", e),
                                         );
+                                    }
+                                    if consecutive_write_errs >= MAX_CONSECUTIVE_WRITE_ERRS {
+                                        let msg = format!(
+                                            "录制中途持续写帧失败（连续 {} 帧）: {}",
+                                            consecutive_write_errs, e
+                                        );
+                                        crate::app_log::error("recorder", msg.clone());
+                                        fatal_write_err = Some(msg);
+                                        stop_flag_enc.store(true, Ordering::SeqCst);
+                                        let _ = recycle_tx_enc.try_send(buf);
+                                        break;
                                     }
                                 }
                             }
@@ -2675,6 +2715,12 @@ mod platform {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+            }
+
+            if let Some(err_msg) = fatal_write_err {
+                drop(writer);
+                drop(dxgi_mgr_opt);
+                return Err(err_msg);
             }
 
             // Drain any remaining trailing audio packets
@@ -2729,6 +2775,7 @@ mod platform {
             None
         };
         let mut zero_copy_active = enc_info.zero_copy && gpu_pool.is_some();
+        let zero_copy_live = Arc::new(AtomicBool::new(zero_copy_active));
 
         if stop_flag.load(Ordering::SeqCst) {
             audio_stop_flag.store(true, Ordering::SeqCst);
@@ -2835,6 +2882,7 @@ mod platform {
                     has_audio: final_has_audio,
                     codec: active_codec,
                     zero_copy: zero_copy_active,
+                    zero_copy_live: Some(zero_copy_live.clone()),
                 }))
                 .is_err()
         {
@@ -2926,6 +2974,7 @@ mod platform {
         while !stop_flag.load(Ordering::Relaxed) {
             if zero_copy_active && dxgi_sample_rejected.load(Ordering::Relaxed) {
                 zero_copy_active = false;
+                zero_copy_live.store(false, Ordering::SeqCst);
                 gpu_pool = None;
             }
 
@@ -3454,6 +3503,7 @@ mod tests {
                         has_audio: false,
                         codec: VideoCodec::H264,
                         zero_copy: true,
+                        zero_copy_live: None,
                     }))
                     .is_err()
                 {
@@ -3481,6 +3531,7 @@ mod tests {
                     has_audio: false,
                     codec: VideoCodec::Hevc,
                     zero_copy: true,
+                    zero_copy_live: None,
                 }));
                 Ok(0)
             },

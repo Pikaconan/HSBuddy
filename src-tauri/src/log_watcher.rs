@@ -197,18 +197,19 @@ fn update_tail_fingerprint(fp: &mut Vec<u8>, bytes: &[u8]) {
 /// in-place truncation (`end_pos < offset`) and equal-or-longer in-place replacement
 /// (via a 32-byte boundary fingerprint). Transient 0-byte `end_pos` reads do NOT reset
 /// `offset` so NTFS glitches never cause full-match replays.
+/// Returns `(complete_lines, was_reset, has_trailing_partial_line)`.
 fn read_tail_lines(
     path: &Path,
     offset: &mut u64,
     tail_fingerprint: &mut Vec<u8>,
-) -> (Vec<String>, bool) {
+) -> (Vec<String>, bool, bool) {
     let Ok(mut file) = File::open(path) else {
-        return (Vec::new(), false);
+        return (Vec::new(), false, false);
     };
 
     let end_pos = file.seek(SeekFrom::End(0)).unwrap_or(0);
     if end_pos == 0 {
-        return (Vec::new(), false);
+        return (Vec::new(), false, false);
     }
 
     let mut was_reset = false;
@@ -241,12 +242,14 @@ fn read_tail_lines(
     let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
     let mut buf = String::new();
+    let mut has_partial = false;
     while let Ok(bytes_read) = reader.read_line(&mut buf) {
         if bytes_read == 0 {
             break;
         }
         // Wait for complete newline-terminated lines so partial writes aren't misparsed
         if !buf.ends_with('\n') {
+            has_partial = true;
             break;
         }
         *offset += bytes_read as u64;
@@ -254,7 +257,14 @@ fn read_tail_lines(
         lines.push(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
         buf.clear();
     }
-    (lines, was_reset)
+    (lines, was_reset, has_partial)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PowerPollBatch {
+    pub lines: Vec<String>,
+    pub was_reset: bool,
+    pub session_id: Option<String>,
 }
 
 /// Incremental file tailer that follows `Power.log` strictly inside the newest Hearthstone session directory,
@@ -280,15 +290,26 @@ impl Default for PowerLogTailer {
 
 impl PowerLogTailer {
     pub fn poll_new_lines(&mut self) -> Vec<String> {
+        self.poll_batch().lines
+    }
+
+    pub fn poll_batch(&mut self) -> PowerPollBatch {
         let (_, latest_session) = find_latest_session_dir();
         let Some(session_dir) = latest_session else {
-            return Vec::new();
+            return PowerPollBatch::default();
         };
-        self.poll_new_lines_in(&session_dir)
+        self.poll_batch_in(&session_dir)
     }
 
     pub fn poll_new_lines_in(&mut self, session_dir: &Path) -> Vec<String> {
+        self.poll_batch_in(session_dir).lines
+    }
+
+    pub fn poll_batch_in(&mut self, session_dir: &Path) -> PowerPollBatch {
         let power_path = session_dir.join("Power.log");
+        let session_id = session_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string());
 
         // Detect session directory rollover (Hearthstone restarted -> new Hearthstone_YYYY_MM_DD_... folder)
         if self.current_session_dir.as_deref() != Some(session_dir) {
@@ -302,7 +323,11 @@ impl PowerLogTailer {
                 self.current_path = None;
                 self.offset = 0;
                 self.tail_fingerprint.clear();
-                return Vec::new();
+                return PowerPollBatch {
+                    lines: Vec::new(),
+                    was_reset: false,
+                    session_id,
+                };
             }
         } else if self.current_path.is_none() {
             // Same active session: Power.log just appeared when the first match started -> read from byte 0
@@ -311,14 +336,27 @@ impl PowerLogTailer {
                 self.offset = 0;
                 self.tail_fingerprint.clear();
             } else {
-                return Vec::new();
+                return PowerPollBatch {
+                    lines: Vec::new(),
+                    was_reset: false,
+                    session_id,
+                };
             }
         }
 
         let Some(path) = self.current_path.clone() else {
-            return Vec::new();
+            return PowerPollBatch {
+                lines: Vec::new(),
+                was_reset: false,
+                session_id,
+            };
         };
-        self.read_from_offset(&path)
+        let (lines, was_reset) = self.read_from_offset_with_reset(&path);
+        PowerPollBatch {
+            lines,
+            was_reset,
+            session_id,
+        }
     }
 
     /// If `Power.log` currently has an active (unfinished) game AND Hearthstone is live in `GAMEPLAY`,
@@ -363,9 +401,15 @@ impl PowerLogTailer {
         content.len() as u64
     }
 
+    #[allow(dead_code)]
     fn read_from_offset(&mut self, path: &Path) -> Vec<String> {
-        let (lines, _) = read_tail_lines(path, &mut self.offset, &mut self.tail_fingerprint);
-        lines
+        self.read_from_offset_with_reset(path).0
+    }
+
+    fn read_from_offset_with_reset(&mut self, path: &Path) -> (Vec<String>, bool) {
+        let (lines, was_reset, _) =
+            read_tail_lines(path, &mut self.offset, &mut self.tail_fingerprint);
+        (lines, was_reset)
     }
 }
 
@@ -382,13 +426,16 @@ pub struct DecksLogEntry {
 /// Tailer for Hearthstone `Decks.log`:
 /// - On `Deck Contents Received:` / `Finished Editing Deck:`, reads all decks & deduplicates them.
 /// - On `Finding Game With Deck:` (or `Selected`), marks that deck as `is_selected = true` so HSBuddy auto-activates it
-///   ONLY when the event occurs live (never overwriting user selection from historical startup replay).
+///   ONLY when the event occurs live (never overwriting user selection from historical startup replay or split lines).
 pub struct DecksLogTailer {
     current_path: Option<PathBuf>,
     offset: u64,
     tail_fingerprint: Vec<u8>,
     initialized_once: bool,
     in_selected_block: bool,
+    block_is_live: bool,
+    pending_entry_is_live: Option<bool>,
+    trailing_partial_is_historical: bool,
     pending_name: Option<String>,
     pending_deck_id: Option<String>,
 }
@@ -401,6 +448,9 @@ impl Default for DecksLogTailer {
             tail_fingerprint: Vec::new(),
             initialized_once: false,
             in_selected_block: false,
+            block_is_live: true,
+            pending_entry_is_live: None,
+            trailing_partial_is_historical: false,
             pending_name: None,
             pending_deck_id: None,
         }
@@ -431,31 +481,51 @@ impl DecksLogTailer {
             self.offset = 0;
             self.tail_fingerprint.clear();
             self.in_selected_block = false;
+            self.block_is_live = !is_initial_backfill;
+            self.pending_entry_is_live = None;
+            self.trailing_partial_is_historical = false;
             self.pending_name = None;
             self.pending_deck_id = None;
         }
         self.initialized_once = true;
 
-        let (lines, was_reset) =
+        let (lines, was_reset, has_partial) =
             read_tail_lines(&decks_path, &mut self.offset, &mut self.tail_fingerprint);
+        // Any lines coming from initial startup backfill or file truncation/reset replay are historical.
+        let poll_is_live = !is_initial_backfill && !was_reset;
         if was_reset {
             self.in_selected_block = false;
+            self.block_is_live = false;
+            self.pending_entry_is_live = None;
+            self.trailing_partial_is_historical = false;
             self.pending_name = None;
             self.pending_deck_id = None;
         }
         let mut entries = Vec::new();
-        for line in lines {
-            if let Some(mut entry) = self.feed_line(&line) {
-                if is_initial_backfill {
-                    entry.is_live_event = false;
-                }
+        for (idx, line) in lines.into_iter().enumerate() {
+            let line_is_live = if idx == 0 && self.trailing_partial_is_historical {
+                self.trailing_partial_is_historical = false;
+                false
+            } else {
+                poll_is_live
+            };
+            if let Some(entry) = self.feed_line_with_live(&line, line_is_live) {
                 entries.push(entry);
             }
+        }
+        if has_partial && !poll_is_live {
+            self.trailing_partial_is_historical = true;
+        } else if !has_partial {
+            self.trailing_partial_is_historical = false;
         }
         entries
     }
 
     pub fn feed_line(&mut self, line: &str) -> Option<DecksLogEntry> {
+        self.feed_line_with_live(line, true)
+    }
+
+    fn feed_line_with_live(&mut self, line: &str, line_is_live: bool) -> Option<DecksLogEntry> {
         // Strip leading timestamp prefix like `I 21:52:00.6399102 `
         let payload = strip_log_prefix(line);
         if payload.is_empty() {
@@ -464,6 +534,8 @@ impl DecksLogTailer {
 
         if payload.starts_with("Deck Contents Received:") {
             self.in_selected_block = false;
+            self.block_is_live = line_is_live;
+            self.pending_entry_is_live = None;
             self.pending_name = None;
             self.pending_deck_id = None;
             return None;
@@ -475,6 +547,8 @@ impl DecksLogTailer {
             || payload.starts_with("Selected Deck:")
         {
             self.in_selected_block = true;
+            self.block_is_live = line_is_live;
+            self.pending_entry_is_live = None;
             self.pending_name = None;
             self.pending_deck_id = None;
             return None;
@@ -483,11 +557,15 @@ impl DecksLogTailer {
         if let Some(name) = payload.strip_prefix("### ") {
             self.pending_name = Some(name.trim().to_string());
             self.pending_deck_id = None;
+            self.pending_entry_is_live = Some(line_is_live && self.block_is_live);
             return None;
         }
 
         if let Some(id_str) = payload.strip_prefix("# Deck ID:") {
             self.pending_deck_id = Some(id_str.trim().to_string());
+            if self.pending_entry_is_live.is_none() {
+                self.pending_entry_is_live = Some(line_is_live && self.block_is_live);
+            }
             return None;
         }
 
@@ -499,12 +577,16 @@ impl DecksLogTailer {
                 .unwrap_or_else(|| "炉石套牌".to_string());
             let hs_deck_id = self.pending_deck_id.take();
             let is_selected = self.in_selected_block;
+            let entry_origin_live = self
+                .pending_entry_is_live
+                .take()
+                .unwrap_or(self.block_is_live);
             return Some(DecksLogEntry {
                 hs_deck_id,
                 name,
                 deck_code: code,
                 is_selected,
-                is_live_event: true,
+                is_live_event: entry_origin_live && line_is_live,
             });
         }
 
@@ -544,17 +626,25 @@ impl Default for LoadingScreenTailer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneTransition {
+    pub prev_scene: Option<String>,
+    pub curr_scene: String,
+}
+
 impl LoadingScreenTailer {
-    pub fn poll_latest_scene(&mut self) -> Option<String> {
+    pub fn poll_scene_transitions(&mut self) -> Vec<SceneTransition> {
         let (_, latest_session) = find_latest_session_dir();
-        let session_dir = latest_session?;
-        self.poll_latest_scene_in(&session_dir)
+        let Some(session_dir) = latest_session else {
+            return Vec::new();
+        };
+        self.poll_scene_transitions_in(&session_dir)
     }
 
-    pub fn poll_latest_scene_in(&mut self, session_dir: &Path) -> Option<String> {
+    pub fn poll_scene_transitions_in(&mut self, session_dir: &Path) -> Vec<SceneTransition> {
         let ls_path = session_dir.join("LoadingScreen.log");
         if !ls_path.exists() {
-            return None;
+            return Vec::new();
         }
 
         if self.current_path.as_ref() != Some(&ls_path) {
@@ -563,15 +653,58 @@ impl LoadingScreenTailer {
             self.tail_fingerprint.clear();
         }
 
-        let (lines, _) = read_tail_lines(&ls_path, &mut self.offset, &mut self.tail_fingerprint);
-        let mut latest_scene: Option<String> = None;
+        let (lines, _, _) =
+            read_tail_lines(&ls_path, &mut self.offset, &mut self.tail_fingerprint);
+        let mut transitions = Vec::new();
         for line in lines {
-            if let Some(scene) = parse_loading_screen_scene(&line) {
-                latest_scene = Some(scene);
+            if let Some(tr) = parse_loading_screen_transition(&line) {
+                transitions.push(tr);
             }
         }
-        latest_scene
+        transitions
     }
+
+    pub fn poll_scenes(&mut self) -> Vec<String> {
+        self.poll_scene_transitions()
+            .into_iter()
+            .map(|t| t.curr_scene)
+            .collect()
+    }
+
+    pub fn poll_scenes_in(&mut self, session_dir: &Path) -> Vec<String> {
+        self.poll_scene_transitions_in(session_dir)
+            .into_iter()
+            .map(|t| t.curr_scene)
+            .collect()
+    }
+
+    pub fn poll_latest_scene(&mut self) -> Option<String> {
+        self.poll_scenes().into_iter().last()
+    }
+
+    pub fn poll_latest_scene_in(&mut self, session_dir: &Path) -> Option<String> {
+        self.poll_scenes_in(session_dir).into_iter().last()
+    }
+}
+
+pub fn parse_loading_screen_transition(line: &str) -> Option<SceneTransition> {
+    if !line.contains("LoadingScreen.OnSceneLoaded()") {
+        return None;
+    }
+    let curr_scene = parse_loading_screen_scene(line)?;
+    let prev_scene = line.find("prevMode=").and_then(|idx| {
+        let rest = &line[idx + "prevMode=".len()..];
+        let s = rest.split_whitespace().next()?.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_uppercase())
+        }
+    });
+    Some(SceneTransition {
+        prev_scene,
+        curr_scene,
+    })
 }
 
 pub fn parse_loading_screen_scene(line: &str) -> Option<String> {
@@ -744,6 +877,77 @@ I 12:05:00.003 AAECAf0EBMABoIoE8dMEvO0EDfyeBP+iBPuiBMagBI2yBKqYBeDDBf3EBfPyBfGAB
         assert_eq!(live.len(), 1);
         assert!(live[0].is_selected);
         assert!(live[0].is_live_event, "Newly appended live selection MUST activate deck");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_d6_historical_selection_split_across_polls_stays_non_live() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("hsbuddy-decks-d6-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let decks_log = dir.join("Decks.log");
+
+        // Initial historical selection missing trailing newline
+        fs::write(
+            &decks_log,
+            "I 12:00:00.000 Finding Game With Deck:\n\
+             I 12:00:00.001 ### Historical Deck\n\
+             I 12:00:00.002 # Deck ID: 1001\n\
+             I 12:00:00.003 AAECAf0EBMABoIoE8dMEvO0EDfyeBP+iBPuiBMagBI2yBKqYBeDDBf3EBfPyBfGABoWOBgAA",
+        )
+        .unwrap();
+
+        let mut tailer = DecksLogTailer::default();
+        assert!(tailer.poll_entries_in(&dir).is_empty());
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&decks_log)
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        let entries = tailer.poll_entries_in(&dir);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_live_event);
+
+        // Subsequent brand-new selection block MUST be live
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&decks_log)
+            .unwrap()
+            .write_all(
+                b"I 12:05:00.000 Finding Game With Deck:\n\
+                  I 12:05:00.001 ### Live Deck\n\
+                  I 12:05:00.002 # Deck ID: 1002\n\
+                  I 12:05:00.003 AAECAf0EBMABoIoE8dMEvO0EDfyeBP+iBPuiBMagBI2yBKqYBeDDBf3EBfPyBfGABoWOBgAA\n",
+            )
+            .unwrap();
+        let live_entries = tailer.poll_entries_in(&dir);
+        assert_eq!(live_entries.len(), 1);
+        assert!(live_entries[0].is_live_event);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_d2_loading_screen_poll_scene_transitions_preserves_order() {
+        let dir = std::env::temp_dir().join(format!("hsbuddy-ls-d2-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("LoadingScreen.log"),
+            "D 12:00:00.001 LoadingScreen.OnSceneLoaded() - prevMode=GAMEPLAY currMode=HUB\n\
+             D 12:00:09.001 LoadingScreen.OnSceneLoaded() - prevMode=HUB currMode=GAMEPLAY\n",
+        )
+        .unwrap();
+
+        let mut tailer = LoadingScreenTailer::default();
+        let transitions = tailer.poll_scene_transitions_in(&dir);
+        assert_eq!(transitions.len(), 2);
+        assert_eq!(transitions[0].prev_scene.as_deref(), Some("GAMEPLAY"));
+        assert_eq!(transitions[0].curr_scene, "HUB");
+        assert_eq!(transitions[1].prev_scene.as_deref(), Some("HUB"));
+        assert_eq!(transitions[1].curr_scene, "GAMEPLAY");
 
         let _ = fs::remove_dir_all(&dir);
     }

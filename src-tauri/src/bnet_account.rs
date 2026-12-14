@@ -913,15 +913,14 @@ pub fn detect_bnet_exe_path(custom_path: Option<&str>) -> BnetPathDetectResult {
     }
 }
 
-/// Derive a clean default display name from an email or login string.
-pub fn default_display_name_from_email(email: &str) -> String {
-    let trimmed = email.trim();
-    if let Some((prefix, _)) = trimmed.split_once('@') {
-        if !prefix.trim().is_empty() {
-            return prefix.trim().to_string();
-        }
-    }
-    trimmed.to_string()
+/// Derive a neutral privacy-safe default display name (never exposing email local-part).
+pub fn default_neutral_display_name(existing_count: usize) -> String {
+    format!("账号 {}", existing_count + 1)
+}
+
+/// Fallback neutral display name that never leaks the email prefix.
+pub fn default_display_name_from_email(_email: &str) -> String {
+    "战网账号".to_string()
 }
 
 #[cfg(test)]

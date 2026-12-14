@@ -1541,20 +1541,31 @@ fn resolve_and_persist_deck_hsguru(
     if deck.hsguru_deck_id.is_some() || deck.hsguru_archetype.is_some() {
         return (deck.hsguru_deck_id.clone(), deck.hsguru_archetype.clone());
     }
+    let deck_sig = crate::storage::compute_deck_signature(&deck.hero_class, deck.format, &deck.cards);
     let state = app.state::<AppState>();
     let matched = {
         let snap = state.meta_decks.lock().unwrap();
         match_deck_to_hsguru(deck, &snap)
     };
     if matched.0.is_some() || matched.1.is_some() {
-        if let Ok(storage) = state.storage.lock() {
-            let _ = storage.update_deck_hsguru_link(
-                &deck.id,
-                matched.0.as_deref(),
-                matched.1.as_deref(),
-            );
+        let written = state
+            .storage
+            .lock()
+            .ok()
+            .and_then(|storage| {
+                storage
+                    .update_deck_hsguru_link_if_signature(
+                        &deck.id,
+                        Some(&deck_sig),
+                        matched.0.as_deref(),
+                        matched.1.as_deref(),
+                    )
+                    .ok()
+            })
+            .unwrap_or(false);
+        if written {
+            let _ = app.emit("decks-updated", ());
         }
-        let _ = app.emit("decks-updated", ());
     }
     matched
 }
@@ -1615,6 +1626,7 @@ pub async fn sync_deck_mulligan(
             .ok_or_else(|| "卡组不存在".to_string())?
     };
 
+    let deck_sig = crate::storage::compute_deck_signature(&deck.hero_class, deck.format, &deck.cards);
     let (did, arch) = resolve_and_persist_deck_hsguru(app, &deck);
     if did.is_none() && arch.is_none() {
         return Err("该卡组尚未关联驴子网 ID：请先在「环境卡组」浏览或导入对应卡组，或在下方点击「绑定驴子网ID」粘贴链接/数字ID".to_string());
@@ -1646,16 +1658,27 @@ pub async fn sync_deck_mulligan(
         match fetch_card_stats_via_webview(app, &url).await {
             Ok(guide) => {
                 // If HSGuru's card-stats page revealed the official archetype, persist it onto the deck
+                // ONLY if the deck build signature hasn't changed while fetching.
                 if deck.hsguru_archetype.is_none() {
                     if let Some(ref discovered_arch) = guide.archetype {
-                        if let Ok(storage) = state.storage.lock() {
-                            let _ = storage.update_deck_hsguru_link(
-                                &deck.id,
-                                did.as_deref(),
-                                Some(discovered_arch.as_str()),
-                            );
+                        let written = state
+                            .storage
+                            .lock()
+                            .ok()
+                            .and_then(|storage| {
+                                storage
+                                    .update_deck_hsguru_link_if_signature(
+                                        &deck.id,
+                                        Some(&deck_sig),
+                                        did.as_deref(),
+                                        Some(discovered_arch.as_str()),
+                                    )
+                                    .ok()
+                            })
+                            .unwrap_or(false);
+                        if written {
+                            let _ = app.emit("decks-updated", ());
                         }
-                        let _ = app.emit("decks-updated", ());
                     }
                 }
                 fetched.push(guide);
@@ -1707,6 +1730,7 @@ pub async fn lookup_mulligan_guide_for_deck(
         });
     };
 
+    let deck_sig_bg = crate::storage::compute_deck_signature(&deck.hero_class, deck.format, &deck.cards);
     let (did, arch) = resolve_and_persist_deck_hsguru(app, &deck);
     let mut source_keys = Vec::new();
     if let Some(ref d) = did {
@@ -1782,7 +1806,7 @@ pub async fn lookup_mulligan_guide_for_deck(
         && !state.meta_decks.lock().unwrap().cf_challenge;
 
     let mut refreshing_matchup = false;
-    if allow_live_fetch && webview_ready_and_clean {
+    if allow_live_fetch {
         let need_deck_fetch = has_specific_opp && did.is_some() && !is_fresh(&deck_exact_cached);
         let deck_is_reliable = deck_exact_cached
             .as_ref()
@@ -1797,112 +1821,173 @@ pub async fn lookup_mulligan_guide_for_deck(
                 .unwrap_or(true);
 
         if need_deck_fetch || need_arch_fetch || need_base_fetch {
-            let target_key = if need_deck_fetch {
-                format!("deck:{}", did.as_deref().unwrap_or(""))
-            } else if need_arch_fetch {
-                format!("arch:{}", arch.as_deref().unwrap_or(""))
+            if !webview_ready_and_clean {
+                // Emit explicit terminal `not_ready` status so overlay/UI never assumes refresh ran
+                // or gets stuck in a spinner, and can retry once Meta Browser is opened/verified.
+                let _ = app.emit(
+                    "mulligan-refresh-status",
+                    serde_json::json!({
+                        "deckId": deck.id,
+                        "rankBracket": rank,
+                        "coinMode": coin_mode,
+                        "opponentClass": if has_specific_opp { opp_up.as_str() } else { "ALL" },
+                        "status": "not_ready",
+                        "error": "请先打开一次「环境卡组」页面完成页面就绪后可刷新留牌数据"
+                    }),
+                );
             } else {
-                format!("base:{}", source_keys.first().map(|s| s.as_str()).unwrap_or(""))
-            };
-            let cooldown_key = (
-                target_key,
-                fmt,
-                rank.clone(),
-                coin_mode.to_string(),
-                if has_specific_opp { opp_up.clone() } else { "ALL".to_string() },
-            );
-            let should_fetch = {
-                let mut map = LIVE_MULLIGAN_COOLDOWN.lock().unwrap();
-                let recent = map
-                    .get(&cooldown_key)
-                    .map(|t| t.elapsed() < std::time::Duration::from_secs(300))
-                    .unwrap_or(false);
-                if !recent {
-                    map.insert(cooldown_key, Instant::now());
-                    true
+                let target_key = if need_deck_fetch {
+                    format!("deck:{}", did.as_deref().unwrap_or(""))
+                } else if need_arch_fetch {
+                    format!("arch:{}", arch.as_deref().unwrap_or(""))
                 } else {
-                    false
-                }
-            };
-            if should_fetch {
-                let deck_url = if need_deck_fetch {
-                    build_card_stats_url(did.as_deref(), None, fmt, &rank, coin_mode, &opp_up)
-                } else {
-                    None
+                    format!("base:{}", source_keys.first().map(|s| s.as_str()).unwrap_or(""))
                 };
-                let arch_for_bg = arch.clone();
-                let deck_id_bg = deck.id.clone();
-                let did_bg = did.clone();
-                let rank_bg = rank.clone();
-                let coin_bg = coin_mode.to_string();
-                let opp_bg = opp_up.clone();
-                let app_bg = app.clone();
-                if deck_url.is_some() || need_arch_fetch || need_base_fetch {
-                    refreshing_matchup = true;
-                    tauri::async_runtime::spawn(async move {
-                        let mut resolved_arch = arch_for_bg;
-                        let mut reliable_found = deck_is_reliable;
-                        let mut did_any_fetch = false;
-                        if let Some(url) = deck_url {
-                            did_any_fetch = true;
-                            match fetch_card_stats_via_webview(&app_bg, &url).await {
-                                Ok(fetched) => {
-                                    if resolved_arch.is_none() {
-                                        if let Some(ref discovered) = fetched.archetype {
-                                            resolved_arch = Some(discovered.clone());
-                                            let st = app_bg.state::<AppState>();
-                                            if let Ok(storage) = st.storage.lock() {
-                                                let _ = storage.update_deck_hsguru_link(
-                                                    &deck_id_bg,
-                                                    did_bg.as_deref(),
-                                                    Some(discovered.as_str()),
-                                                );
-                                            };
+                let cooldown_key = (
+                    target_key,
+                    fmt,
+                    rank.clone(),
+                    coin_mode.to_string(),
+                    if has_specific_opp { opp_up.clone() } else { "ALL".to_string() },
+                );
+                let should_fetch = {
+                    let mut map = LIVE_MULLIGAN_COOLDOWN.lock().unwrap();
+                    let recent = map
+                        .get(&cooldown_key)
+                        .map(|t| t.elapsed() < std::time::Duration::from_secs(300))
+                        .unwrap_or(false);
+                    if !recent {
+                        map.insert(cooldown_key.clone(), Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_fetch {
+                    let deck_url = if need_deck_fetch {
+                        build_card_stats_url(did.as_deref(), None, fmt, &rank, coin_mode, &opp_up)
+                    } else {
+                        None
+                    };
+                    let arch_for_bg = arch.clone();
+                    let deck_id_bg = deck.id.clone();
+                    let did_bg = did.clone();
+                    let rank_bg = rank.clone();
+                    let coin_bg = coin_mode.to_string();
+                    let opp_bg = opp_up.clone();
+                    let opp_label_bg = if has_specific_opp {
+                        opp_up.clone()
+                    } else {
+                        "ALL".to_string()
+                    };
+                    let app_bg = app.clone();
+                    if deck_url.is_some() || need_arch_fetch || need_base_fetch {
+                        refreshing_matchup = true;
+                        tauri::async_runtime::spawn(async move {
+                            let mut resolved_arch = arch_for_bg;
+                            let mut reliable_found = deck_is_reliable;
+                            let mut did_any_fetch = false;
+                            let mut any_succeeded = false;
+                            let mut last_error: Option<String> = None;
+
+                            if let Some(url) = deck_url {
+                                did_any_fetch = true;
+                                match fetch_card_stats_via_webview(&app_bg, &url).await {
+                                    Ok(fetched) => {
+                                        any_succeeded = true;
+                                        if resolved_arch.is_none() {
+                                            if let Some(ref discovered) = fetched.archetype {
+                                                resolved_arch = Some(discovered.clone());
+                                                let st = app_bg.state::<AppState>();
+                                                if let Ok(storage) = st.storage.lock() {
+                                                    let _ = storage
+                                                        .update_deck_hsguru_link_if_signature(
+                                                            &deck_id_bg,
+                                                            Some(&deck_sig_bg),
+                                                            did_bg.as_deref(),
+                                                            Some(discovered.as_str()),
+                                                        );
+                                                };
+                                            }
                                         }
+                                        reliable_found =
+                                            crate::storage::Storage::guide_has_reliable_samples(
+                                                &fetched,
+                                            );
                                     }
-                                    reliable_found =
-                                        crate::storage::Storage::guide_has_reliable_samples(
-                                            &fetched,
+                                    Err(e) => {
+                                        last_error = Some(e.clone());
+                                        crate::app_log::warn(
+                                            "mulligan",
+                                            format!(
+                                                "Background deck matchup mulligan fetch skipped/failed: {}",
+                                                e
+                                            ),
                                         );
-                                }
-                                Err(e) => {
-                                    crate::app_log::warn(
-                                        "mulligan",
-                                        format!(
-                                            "Background deck matchup mulligan fetch skipped/failed: {}",
-                                            e
-                                        ),
-                                    );
+                                    }
                                 }
                             }
-                        }
-                        if has_specific_opp && !reliable_found {
-                            if let Some(ref arch_name) = resolved_arch {
-                                if let Some(arch_url) = build_card_stats_url(
-                                    None,
-                                    Some(arch_name.as_str()),
+                            if has_specific_opp && !reliable_found {
+                                if let Some(ref arch_name) = resolved_arch {
+                                    if let Some(arch_url) = build_card_stats_url(
+                                        None,
+                                        Some(arch_name.as_str()),
+                                        fmt,
+                                        &rank_bg,
+                                        &coin_bg,
+                                        &opp_bg,
+                                    ) {
+                                        if did_any_fetch {
+                                            tokio::time::sleep(std::time::Duration::from_millis(350))
+                                                .await;
+                                        }
+                                        did_any_fetch = true;
+                                        match fetch_card_stats_via_webview(&app_bg, &arch_url).await {
+                                            Ok(fetched) => {
+                                                any_succeeded = true;
+                                                reliable_found =
+                                                    crate::storage::Storage::guide_has_reliable_samples(
+                                                        &fetched,
+                                                    );
+                                            }
+                                            Err(e) => {
+                                                last_error = Some(e.clone());
+                                                crate::app_log::warn(
+                                                    "mulligan",
+                                                    format!(
+                                                        "Background archetype matchup mulligan fetch skipped/failed: {}",
+                                                        e
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // If user switched to a new rank bracket without cached all-class fallback yet
+                            // and the specific matchup still lacked reliable samples, fetch (coin_mode, ALL) too.
+                            if need_base_fetch && !reliable_found {
+                                if let Some(base_url) = build_card_stats_url(
+                                    did_bg.as_deref(),
+                                    resolved_arch.as_deref(),
                                     fmt,
                                     &rank_bg,
                                     &coin_bg,
-                                    &opp_bg,
+                                    "ALL",
                                 ) {
                                     if did_any_fetch {
-                                        tokio::time::sleep(std::time::Duration::from_millis(350))
-                                            .await;
+                                        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
                                     }
-                                    did_any_fetch = true;
-                                    match fetch_card_stats_via_webview(&app_bg, &arch_url).await {
-                                        Ok(fetched) => {
-                                            reliable_found =
-                                                crate::storage::Storage::guide_has_reliable_samples(
-                                                    &fetched,
-                                                );
+                                    match fetch_card_stats_via_webview(&app_bg, &base_url).await {
+                                        Ok(_) => {
+                                            any_succeeded = true;
                                         }
                                         Err(e) => {
+                                            last_error = Some(e.clone());
                                             crate::app_log::warn(
                                                 "mulligan",
                                                 format!(
-                                                    "Background archetype matchup mulligan fetch skipped/failed: {}",
+                                                    "Background base mulligan fetch skipped/failed: {}",
                                                     e
                                                 ),
                                             );
@@ -1910,35 +1995,24 @@ pub async fn lookup_mulligan_guide_for_deck(
                                     }
                                 }
                             }
-                        }
-                        // If user switched to a new rank bracket without cached all-class fallback yet
-                        // and the specific matchup still lacked reliable samples, fetch (coin_mode, ALL) too.
-                        if need_base_fetch && !reliable_found {
-                            if let Some(base_url) = build_card_stats_url(
-                                did_bg.as_deref(),
-                                resolved_arch.as_deref(),
-                                fmt,
-                                &rank_bg,
-                                &coin_bg,
-                                "ALL",
-                            ) {
-                                if did_any_fetch {
-                                    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-                                }
-                                if let Err(e) =
-                                    fetch_card_stats_via_webview(&app_bg, &base_url).await
-                                {
-                                    crate::app_log::warn(
-                                        "mulligan",
-                                        format!(
-                                            "Background base mulligan fetch skipped/failed: {}",
-                                            e
-                                        ),
-                                    );
-                                }
+
+                            if !any_succeeded {
+                                // Clear cooldown on failure so controlled user retry is allowed promptly
+                                LIVE_MULLIGAN_COOLDOWN.lock().unwrap().remove(&cooldown_key);
                             }
-                        }
-                    });
+                            let _ = app_bg.emit(
+                                "mulligan-refresh-status",
+                                serde_json::json!({
+                                    "deckId": deck_id_bg,
+                                    "rankBracket": rank_bg,
+                                    "coinMode": coin_bg,
+                                    "opponentClass": opp_label_bg,
+                                    "status": if any_succeeded { "success" } else { "error" },
+                                    "error": if any_succeeded { None } else { last_error }
+                                }),
+                            );
+                        });
+                    }
                 }
             }
         }

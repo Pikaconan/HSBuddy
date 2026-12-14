@@ -41,6 +41,8 @@ export interface MulliganVerdict {
   overlayBadgeClass: string;
 }
 
+export const MIN_CARD_MULLIGAN_SAMPLES = 30;
+
 export function getMulliganVerdict(stat?: MulliganCardStat | null): MulliganVerdict {
   if (!stat || stat.mulliganImpact == null) {
     return {
@@ -49,6 +51,16 @@ export function getMulliganVerdict(stat?: MulliganCardStat | null): MulliganVerd
       badgeClass:
         "border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-tertiary)]",
       overlayBadgeClass: "border-white/15 bg-white/5 text-slate-400",
+    };
+  }
+  const samples = typeof stat.mulliganSamples === "number" ? stat.mulliganSamples : 0;
+  if (samples < MIN_CARD_MULLIGAN_SAMPLES) {
+    return {
+      label: "不足以判断",
+      tone: "none",
+      badgeClass:
+        "border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-tertiary)]",
+      overlayBadgeClass: "border-white/15 bg-white/5 text-slate-300",
     };
   }
   const v = stat.mulliganImpact;

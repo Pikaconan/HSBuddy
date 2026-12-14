@@ -20,6 +20,7 @@ import {
   MULLIGAN_RANK_OPTIONS,
   formatGamesCount,
   formatImpact,
+  formatMulliganScope,
   formatSyncAge,
   getMulliganRankLabel,
   getMulliganVerdict,
@@ -119,17 +120,26 @@ export const DeckLibrary: React.FC<Props> = ({
   const [linkInput, setLinkInput] = useState("");
   const [linkingHsguru, setLinkingHsguru] = useState(false);
   const [copiedDeckId, setCopiedDeckId] = useState<string | null>(null);
+  const mulliganReqSeqRef = React.useRef(0);
+  const cardsReqSeqRef = React.useRef(0);
 
   const refreshMulliganGuides = useCallback(
     (deckId: string | null, rankOverride?: MulliganRankBracket) => {
+      const seq = ++mulliganReqSeqRef.current;
       if (!deckId) {
         setMulliganGuides([]);
         return;
       }
       api
         .listDeckMulliganGuides(deckId, rankOverride ?? mulliganRank)
-        .then((list) => setMulliganGuides(list))
-        .catch(() => setMulliganGuides([]));
+        .then((list) => {
+          if (seq !== mulliganReqSeqRef.current) return;
+          setMulliganGuides(list);
+        })
+        .catch(() => {
+          if (seq !== mulliganReqSeqRef.current) return;
+          setMulliganGuides([]);
+        });
     },
     [mulliganRank]
   );
@@ -195,14 +205,21 @@ export const DeckLibrary: React.FC<Props> = ({
   }, [decks, selectedId]);
 
   useEffect(() => {
+    const seq = ++cardsReqSeqRef.current;
     if (!selectedId) {
       setResolvedCards([]);
       return;
     }
     api
       .resolveDeckCards(selectedId)
-      .then(setResolvedCards)
-      .catch(() => setResolvedCards([]));
+      .then((cards) => {
+        if (seq !== cardsReqSeqRef.current) return;
+        setResolvedCards(cards);
+      })
+      .catch(() => {
+        if (seq !== cardsReqSeqRef.current) return;
+        setResolvedCards([]);
+      });
   }, [selectedId, decks]);
 
   const selectedDeck = useMemo(
@@ -220,18 +237,32 @@ export const DeckLibrary: React.FC<Props> = ({
 
   const activeMulliganGuide = useMemo(() => {
     if (mulliganGuides.length === 0) return null;
-    const exact = mulliganGuides.find(
+    return (
+      mulliganGuides.find(
+        (g) => g.coinMode === mulliganCoinTab && g.opponentClass.toUpperCase() === mulliganOppFilter
+      ) ?? null
+    );
+  }, [mulliganGuides, mulliganCoinTab, mulliganOppFilter]);
+
+  // Keep coin tab synced to an available mode whenever opponent filter or cached guides change
+  useEffect(() => {
+    if (mulliganGuides.length === 0) return;
+    const exactExists = mulliganGuides.some(
       (g) => g.coinMode === mulliganCoinTab && g.opponentClass.toUpperCase() === mulliganOppFilter
     );
-    if (exact) return exact;
-    const fallbackOpp = mulliganGuides.find(
-      (g) => g.coinMode === mulliganCoinTab && g.opponentClass.toUpperCase() === "ALL"
+    if (exactExists) return;
+    const forOpp = mulliganGuides.filter(
+      (g) => g.opponentClass.toUpperCase() === mulliganOppFilter
     );
-    if (fallbackOpp) return fallbackOpp;
-    return (
-      mulliganGuides.find((g) => g.coinMode === "all" && g.opponentClass.toUpperCase() === "ALL") ??
-      mulliganGuides[0]
-    );
+    if (forOpp.length > 0) {
+      const preferred =
+        forOpp.find((g) => g.coinMode === "all") ??
+        forOpp.find((g) => g.coinMode === "first") ??
+        forOpp[0];
+      if (preferred && (preferred.coinMode === "all" || preferred.coinMode === "first" || preferred.coinMode === "coin")) {
+        setMulliganCoinTab(preferred.coinMode);
+      }
+    }
   }, [mulliganGuides, mulliganCoinTab, mulliganOppFilter]);
 
   const overallStatMap = useMemo(() => {
@@ -792,7 +823,7 @@ export const DeckLibrary: React.FC<Props> = ({
                 )}
 
                 {/* Expanded Mulligan Ranking Table */}
-                {mulliganExpanded && activeMulliganGuide && (
+                {mulliganExpanded && mulliganGuides.length > 0 && (
                   <div className="space-y-2 border-t border-[var(--border)] pt-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11px]">
@@ -830,7 +861,30 @@ export const DeckLibrary: React.FC<Props> = ({
                       {availableOppClasses.length > 1 && (
                         <select
                           value={mulliganOppFilter}
-                          onChange={(e) => setMulliganOppFilter(e.target.value)}
+                          onChange={(e) => {
+                            const nextOpp = e.target.value;
+                            setMulliganOppFilter(nextOpp);
+                            const forOpp = mulliganGuides.filter(
+                              (g) => g.opponentClass.toUpperCase() === nextOpp
+                            );
+                            if (
+                              forOpp.length > 0 &&
+                              !forOpp.some((g) => g.coinMode === mulliganCoinTab)
+                            ) {
+                              const preferred =
+                                forOpp.find((g) => g.coinMode === "all") ??
+                                forOpp.find((g) => g.coinMode === "first") ??
+                                forOpp[0];
+                              if (
+                                preferred &&
+                                (preferred.coinMode === "all" ||
+                                  preferred.coinMode === "first" ||
+                                  preferred.coinMode === "coin")
+                              ) {
+                                setMulliganCoinTab(preferred.coinMode);
+                              }
+                            }
+                          }}
                           className="apple-input rounded-lg px-2 py-1 text-[11px]"
                         >
                           {availableOppClasses.map((opp) => (
@@ -844,7 +898,19 @@ export const DeckLibrary: React.FC<Props> = ({
                       )}
                     </div>
 
-                    <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)]">
+                    {activeMulliganGuide ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[10px] text-[var(--text-tertiary)] px-0.5">
+                          <span>
+                            当前表格口径：{formatMulliganScope(activeMulliganGuide)}
+                          </span>
+                          <span>
+                            {activeMulliganGuide.sourceKey.startsWith("arch:")
+                              ? "原型汇总数据"
+                              : "精确卡组数据"}
+                          </span>
+                        </div>
+                        <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)]">
                       <table className="w-full text-left text-[11px]">
                         <thead className="sticky top-0 bg-[var(--bg-subtle)] text-[10px] text-[var(--text-secondary)] border-b border-[var(--border)]">
                           <tr>
@@ -911,6 +977,12 @@ export const DeckLibrary: React.FC<Props> = ({
                         </tbody>
                       </table>
                     </div>
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg)] px-3 py-4 text-center text-[11px] text-[var(--text-tertiary)]">
+                        当前筛选组合暂无缓存数据，请切换其他先后手/职业或重新同步。
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
