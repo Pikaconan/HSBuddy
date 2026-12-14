@@ -60,7 +60,7 @@ jobs:
       - name: Build portable green executable (no installer bundles)
         run: npm run tauri build -- --no-bundle
 
-      - name: Prepare portable artifact, checksum, and release notes from CHANGELOG.md
+      - name: Prepare portable artifact and release notes from CHANGELOG.md
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -76,9 +76,7 @@ jobs:
           $exeDst = "release-assets/hsbuddy.exe"
           Copy-Item -LiteralPath $exeSrc -Destination $exeDst -Force
 
-          $sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $exeDst).Hash
           $sizeMb = [Math]::Round((Get-Item -LiteralPath $exeDst).Length / 1MB, 2)
-          "$sha256  hsbuddy.exe" | Set-Content -Encoding UTF8 -LiteralPath "release-assets/SHA256SUMS.txt"
 
           # Extract matching section from CHANGELOG.md (matches `## v0.2.1`, `## [v0.2.1]`, `## 0.2.1`, `## [0.2.1]`)
           $notes = ""
@@ -111,9 +109,8 @@ jobs:
             ""
             "---"
             ""
-            "### 下载与校验（Windows x64 绿色单文件）"
+            "### 下载说明（Windows x64 绿色单文件）"
             "- **文件**：``hsbuddy.exe``（${sizeMb} MiB，下载后双击即可运行，无需安装）"
-            "- **SHA-256**：``$sha256``"
           ) -join "`n"
 
           ($notes + "`n" + $footer) | Set-Content -Encoding UTF8 -LiteralPath "release-notes.md"
@@ -129,4 +126,3 @@ jobs:
           prerelease: ${{ steps.meta.outputs.prerelease }}
           files: |
             release-assets/hsbuddy.exe
-            release-assets/SHA256SUMS.txt
