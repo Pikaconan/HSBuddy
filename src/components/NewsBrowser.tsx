@@ -7,6 +7,7 @@ import {
   Clock,
   ExternalLink,
   Globe,
+  Moon,
   Newspaper,
   Power,
   RefreshCw,
@@ -14,7 +15,9 @@ import {
   X,
 } from "lucide-react";
 import { api, events } from "../lib/tauri";
+import { normalizeThemeMode, resolveTheme, subscribeSystemTheme } from "../lib/theme";
 import type {
+  AppSettings,
   MetaActionToast,
   NewsBrowserStatus,
   NewsFeedSnapshot,
@@ -100,12 +103,48 @@ function fetchModeLabel(mode?: string): string {
   }
 }
 
-export const NewsBrowser: React.FC = () => {
+interface Props {
+  settings: AppSettings | null;
+  onSettingsChanged: (next: AppSettings) => void;
+}
+
+export const NewsBrowser: React.FC<Props> = ({ settings, onSettingsChanged }) => {
   const webHostRef = useRef<HTMLDivElement | null>(null);
   const [source, setSource] = useState<NewsSourceId>(() => persistedNewsSession.source);
   const [viewMode, setViewMode] = useState<ViewMode>(() => persistedNewsSession.viewMode);
   const [readerUrl, setReaderUrl] = useState<string>(() => persistedNewsSession.readerUrl);
   const [readerTitle, setReaderTitle] = useState<string>(() => persistedNewsSession.readerTitle);
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false
+  );
+
+  useEffect(() => {
+    return subscribeSystemTheme((prefersDark) => setSystemDark(prefersDark));
+  }, []);
+
+  const themeMode = normalizeThemeMode(settings?.themeMode);
+  const isAppDark = resolveTheme(themeMode, systemDark) === "dark";
+  const newsDarkWeb = settings?.newsDarkWeb ?? true;
+
+  // Keep embedded news WebView synchronized whenever app theme mode or system theme changes
+  useEffect(() => {
+    void api.newsBrowserEvalAction("sync_config").catch(() => {});
+  }, [isAppDark, themeMode, newsDarkWeb]);
+
+  const handleToggleDarkWeb = async () => {
+    try {
+      const saved = await api.patchSettings({ newsDarkWeb: !newsDarkWeb });
+      onSettingsChanged(saved);
+    } catch (e) {
+      showToast({
+        kind: "error",
+        title: "切换网页深色失败",
+        message: String(e),
+      });
+    }
+  };
 
   const [feeds, setFeeds] = useState<Partial<Record<NewsSourceId, NewsFeedSnapshot>>>(
     () => persistedNewsSession.feeds
@@ -491,6 +530,22 @@ export const NewsBrowser: React.FC = () => {
                   外开
                 </button>
               </>
+            )}
+
+            {isAppDark && (
+              <button
+                type="button"
+                onClick={() => void handleToggleDarkWeb()}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition ${
+                  newsDarkWeb
+                    ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                    : "apple-btn-secondary"
+                }`}
+                title="深色模式下自动将国服官网、旅法师营地、网易大神网页转为深色阅读样式（图片保持原色）"
+              >
+                <Moon className="h-3.5 w-3.5" />
+                {newsDarkWeb ? "网页深色" : "原版浅色"}
+              </button>
             )}
 
             {status?.active && (

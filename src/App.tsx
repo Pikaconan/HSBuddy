@@ -508,7 +508,9 @@ export const App: React.FC = () => {
               onActiveDeckChanged={refreshGameState}
             />
           )}
-          {tab === "news" && <NewsBrowser />}
+          {tab === "news" && (
+            <NewsBrowser settings={settings} onSettingsChanged={setSettings} />
+          )}
           {tab === "stats" && (
             <MatchStats
               stats={stats}

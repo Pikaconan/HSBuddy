@@ -1047,7 +1047,7 @@ async fn patch_settings(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<AppSettings, String> {
-    let (merged, theme_changed, lock_changed, meta_sync_needed) = {
+    let (merged, theme_changed, lock_changed, meta_sync_needed, news_sync_needed) = {
         let mut guard = state.settings.lock().unwrap();
         let next = apply_settings_patch(&guard, &patch)?;
         let theme_changed = next.theme_mode != guard.theme_mode;
@@ -1056,9 +1056,20 @@ async fn patch_settings(
             .as_object()
             .map(|o| o.contains_key("themeMode") || o.contains_key("locale"))
             .unwrap_or(false);
+        let news_sync_needed = theme_changed
+            || patch
+                .as_object()
+                .map(|o| o.contains_key("newsDarkWeb") || o.contains_key("themeMode"))
+                .unwrap_or(false);
         state.storage.lock().unwrap().save_settings(&next)?;
         *guard = next.clone();
-        (next, theme_changed, lock_changed, meta_sync_needed)
+        (
+            next,
+            theme_changed,
+            lock_changed,
+            meta_sync_needed,
+            news_sync_needed,
+        )
     };
 
     if theme_changed {
@@ -1071,6 +1082,9 @@ async fn patch_settings(
     }
     if meta_sync_needed {
         let _ = meta_browser::eval_meta_action(&app, "sync_config").await;
+    }
+    if news_sync_needed {
+        let _ = news_browser::eval_news_action(&app, "sync_config").await;
     }
     let _ = app.emit("overlay-settings-updated", &merged);
     Ok(merged)
@@ -1099,6 +1113,7 @@ async fn save_settings(
         let _ = overlay.set_ignore_cursor_events(merged.overlay_locked);
     }
     let _ = meta_browser::eval_meta_action(&app, "sync_config").await;
+    let _ = news_browser::eval_news_action(&app, "sync_config").await;
     let _ = app.emit("overlay-settings-updated", &merged);
     Ok(merged)
 }

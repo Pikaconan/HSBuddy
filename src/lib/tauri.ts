@@ -235,7 +235,7 @@ export const api = {
     }),
   newsBrowserNavigate: (url: string) =>
     invoke<NewsBrowserStatus>("news_browser_navigate", { url }),
-  newsBrowserEvalAction: (action: "back" | "forward" | "reload" | "scan") =>
+  newsBrowserEvalAction: (action: "back" | "forward" | "reload" | "sync_config") =>
     invoke<NewsBrowserStatus>("news_browser_eval_action", { action }),
   newsBrowserDestroy: () => invoke<NewsBrowserStatus>("news_browser_destroy"),
   newsBrowserOpenExternal: (url?: string | null) =>
@@ -321,7 +321,7 @@ export const events = {
       rankBracket: string;
       coinMode: string;
       opponentClass: string;
-      status: "success" | "not_ready" | "error";
+      status: "success" | "cf_challenge" | "not_ready" | "error";
       error?: string | null;
     }) => void
   ): Promise<UnlistenFn> =>
@@ -330,7 +330,7 @@ export const events = {
       rankBracket: string;
       coinMode: string;
       opponentClass: string;
-      status: "success" | "not_ready" | "error";
+      status: "success" | "cf_challenge" | "not_ready" | "error";
       error?: string | null;
     }>("mulligan-refresh-status", (e) => cb(e.payload)),
   onBnetAccountsUpdated: (cb: () => void): Promise<UnlistenFn> =>

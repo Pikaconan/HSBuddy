@@ -14,6 +14,142 @@
   if (window.__HSBUDDY_NEWS_LOADED__) return;
   window.__HSBUDDY_NEWS_LOADED__ = true;
 
+  const INITIAL_CFG = __HSBUDDY_NEWS_CONFIG__;
+  const CFG_STORAGE_KEY = "__hsb_news_dark_cfg_v1";
+  let persistedCfg = null;
+  try {
+    const raw = window.sessionStorage && window.sessionStorage.getItem(CFG_STORAGE_KEY);
+    if (raw) persistedCfg = JSON.parse(raw);
+  } catch (_) {}
+
+  const cfg = {
+    themeMode:
+      (persistedCfg && typeof persistedCfg.themeMode === "string" && persistedCfg.themeMode) ||
+      (INITIAL_CFG && INITIAL_CFG.themeMode) ||
+      "system",
+    appIsDark:
+      persistedCfg && typeof persistedCfg.appIsDark === "boolean"
+        ? persistedCfg.appIsDark
+        : INITIAL_CFG && typeof INITIAL_CFG.appIsDark === "boolean"
+          ? INITIAL_CFG.appIsDark
+          : null,
+    newsDarkWeb:
+      persistedCfg && typeof persistedCfg.newsDarkWeb === "boolean"
+        ? persistedCfg.newsDarkWeb
+        : INITIAL_CFG && typeof INITIAL_CFG.newsDarkWeb === "boolean"
+          ? INITIAL_CFG.newsDarkWeb
+          : true,
+  };
+
+  // ==================== 0. Smart Dark Mode for News Web Pages ====================
+  const DARK_STYLE_ID = "hsbuddy-news-dark-style";
+  const DARK_STYLE_CSS = [
+    // NOTE: Pre-filter background MUST be #ffffff so `invert(0.90)` maps it to sleek dark #1a1a1a.
+    'html[data-hsb-news-dark="1"] {',
+    "  background-color: #ffffff !important;",
+    "  min-height: 100% !important;",
+    "  filter: invert(0.90) hue-rotate(180deg) !important;",
+    "  color-scheme: dark !important;",
+    "}",
+    'html[data-hsb-news-dark="1"] img,',
+    'html[data-hsb-news-dark="1"] video,',
+    'html[data-hsb-news-dark="1"] picture,',
+    'html[data-hsb-news-dark="1"] canvas,',
+    'html[data-hsb-news-dark="1"] iframe,',
+    'html[data-hsb-news-dark="1"] svg image,',
+    'html[data-hsb-news-dark="1"] [style*="background-image: url"],',
+    'html[data-hsb-news-dark="1"] [style*="background-image:url"] {',
+    "  filter: invert(1) hue-rotate(180deg) !important;",
+    "}",
+    'html[data-hsb-news-dark="1"] picture img,',
+    'html[data-hsb-news-dark="1"] [style*="background-image: url"] img,',
+    'html[data-hsb-news-dark="1"] [style*="background-image:url"] img,',
+    'html[data-hsb-news-dark="1"] [style*="background-image: url"] [style*="background-image: url"],',
+    'html[data-hsb-news-dark="1"] [style*="background-image:url"] [style*="background-image:url"] {',
+    "  filter: none !important;",
+    "}",
+    'html[data-hsb-news-dark="1"] ::-webkit-scrollbar {',
+    "  width: 8px;",
+    "  height: 8px;",
+    "}",
+    'html[data-hsb-news-dark="1"] ::-webkit-scrollbar-track {',
+    "  background: #e8ebf0;",
+    "}",
+    'html[data-hsb-news-dark="1"] ::-webkit-scrollbar-thumb {',
+    "  background: #adb5c2;",
+    "  border-radius: 9999px;",
+    "}",
+  ].join("\n");
+
+  function isEffectiveAppDark() {
+    if (cfg.themeMode === "dark") return true;
+    if (cfg.themeMode === "light") return false;
+    if (typeof cfg.appIsDark === "boolean") return cfg.appIsDark;
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function ensureDarkStyle() {
+    try {
+      if (document.getElementById(DARK_STYLE_ID)) return;
+      const root = document.head || document.documentElement;
+      if (!root) return;
+      const style = document.createElement("style");
+      style.id = DARK_STYLE_ID;
+      style.textContent = DARK_STYLE_CSS;
+      root.appendChild(style);
+    } catch (_) {}
+  }
+
+  function applyDarkMode() {
+    try {
+      ensureDarkStyle();
+      const enable = Boolean(cfg.newsDarkWeb && isEffectiveAppDark());
+      if (document.documentElement) {
+        if (enable) {
+          document.documentElement.setAttribute("data-hsb-news-dark", "1");
+        } else {
+          document.documentElement.removeAttribute("data-hsb-news-dark");
+        }
+      }
+    } catch (_) {}
+  }
+
+  window.__HSBUDDY_NEWS__ = {
+    setConfig: function (next) {
+      if (next && typeof next.themeMode === "string") {
+        cfg.themeMode = next.themeMode;
+      }
+      if (next && typeof next.appIsDark === "boolean") {
+        cfg.appIsDark = next.appIsDark;
+      }
+      if (next && typeof next.newsDarkWeb === "boolean") {
+        cfg.newsDarkWeb = next.newsDarkWeb;
+      }
+      try {
+        if (window.sessionStorage) {
+          window.sessionStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(cfg));
+        }
+      } catch (_) {}
+      applyDarkMode();
+    },
+  };
+
+  applyDarkMode();
+  try {
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      if (mq.addEventListener) {
+        mq.addEventListener("change", applyDarkMode);
+      } else if (mq.addListener) {
+        mq.addListener(applyDarkMode);
+      }
+    }
+  } catch (_) {}
+
   function utf8ToBase64Url(str) {
     const bytes = new TextEncoder().encode(str);
     let bin = "";
@@ -149,6 +285,7 @@
   }
 
   function onReady() {
+    applyDarkMode();
     scheduleMetaSync(300);
     try {
       const mo = new MutationObserver(function () {

@@ -2612,6 +2612,19 @@ impl GameState {
                     .and_then(|v| v.parse::<i32>().ok())
                     == Some(0)
                 || (self.turn > 0 && ent.turn_entered_play == self.turn);
+            // Newly played/summoned minions without Charge suffer summoning sickness (still sleeping)
+            // and cannot attack on the turn they enter play; Rush minions cannot hit face that turn.
+            let summoning_sick = effective_type == "MINION"
+                && !has_charge
+                && (is_pos("JUST_PLAYED")
+                    || ent
+                        .tags
+                        .get("NUM_TURNS_IN_PLAY")
+                        .and_then(|v| v.parse::<i32>().ok())
+                        == Some(0)
+                    || (self.turn > 0
+                        && ent.turn_entered_play == self.turn
+                        && num_attacks_this_turn == 0));
             let rush_cant_hit_face =
                 effective_type == "MINION" && has_rush && !has_charge && entered_this_turn;
 
@@ -2620,7 +2633,7 @@ impl GameState {
                     && is_pos("TITAN_ABILITY_USED_2")
                     && is_pos("TITAN_ABILITY_USED_3"));
 
-            if !exhausted && !rush_cant_hit_face && !titan_locked {
+            if !exhausted && !summoning_sick && !rush_cant_hit_face && !titan_locked {
                 let remaining_swings = (attacks_per_turn - num_attacks_this_turn).max(0);
                 ready += base_atk * remaining_swings;
             }
@@ -3053,7 +3066,9 @@ impl GameState {
                     || !enchantment_names.is_empty()
                     || cost_changed;
 
-                let is_coin = effective_cid == Some("GAME_005");
+                let is_coin = effective_cid
+                    .map(|cid| is_coin_card(cid, card_db))
+                    .unwrap_or(false);
                 let is_generated = e.displayed_creator_id.is_some()
                     || e.creator_id.is_some()
                     || e.creator_dbf_id.is_some()
@@ -3224,7 +3239,8 @@ impl GameState {
         // 3b. Face-reachable Board Attack Calculator (respects Windfury/Frozen/CantAttack/CantAttackHeroes/Rush/Charge/Dormant/Launchpad/Exhausted/Titan)
         let (player_board_attack, player_ready_attack) =
             self.compute_board_attack(local_pid, card_db);
-        let (opponent_board_attack, _) = self.compute_board_attack(opp_pid, card_db);
+        let (opponent_board_attack, opponent_ready_attack) =
+            self.compute_board_attack(opp_pid, card_db);
         let opponent_has_taunt = self.has_active_taunt(opp_pid, card_db);
         let player_has_taunt = self.has_active_taunt(local_pid, card_db);
 
@@ -3315,6 +3331,7 @@ impl GameState {
             player_board_attack,
             player_ready_attack,
             opponent_board_attack,
+            opponent_ready_attack,
             opponent_has_taunt,
             player_has_taunt,
             active_secrets: self.secret_engine.active.clone(),
@@ -3827,6 +3844,46 @@ fn is_highlander_payoff_card(info: &crate::models::CardInfo) -> bool {
     info.text.contains("没有相同的牌")
         || info.text.contains("没有重复")
         || lower.contains("no duplicates")
+}
+
+/// Returns true if `card_id` represents The Coin or any Hearthstone Cosmetic Coin variant
+/// (e.g. `GAME_005`, `VAN_GAME_005`, `REV_COIN1`, `VAC_COIN2`, `GDB_COIN1`, etc.).
+pub(crate) fn is_coin_card(card_id: &str, card_db: &CardDb) -> bool {
+    if card_id.is_empty() {
+        return false;
+    }
+    let up = card_id.to_ascii_uppercase();
+    if up == "GAME_005" || up.ends_with("_GAME_005") {
+        return true;
+    }
+    // Cosmetic coin IDs follow `COIN`, `COIN_01`, or `<SET>_COIN<digits/suffix>` (e.g. `WW_COIN1`, `VAC_COIN2`)
+    if let Some(rest) = up.strip_prefix("COIN") {
+        if rest.is_empty()
+            || rest.starts_with('_')
+            || rest.chars().all(|c| c.is_ascii_digit() || c == 'A' || c == 'B')
+        {
+            return true;
+        }
+    }
+    if let Some((_, suffix)) = up.rsplit_once("_COIN") {
+        if suffix.is_empty()
+            || suffix.starts_with('_')
+            || suffix
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == 'A' || c == 'B' || c == 'T')
+        {
+            return true;
+        }
+    }
+    if let Some(info) = card_db.get_by_id(card_id) {
+        if info.cost == 0
+            && info.card_type.eq_ignore_ascii_case("SPELL")
+            && matches!(info.name.trim(), "幸运币" | "幸運幣" | "The Coin")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_hero_class(card_id: &str, card_db: &CardDb) -> Option<String> {
@@ -5575,5 +5632,101 @@ mod tests {
         let done_snap = gs.snapshot(&db);
         assert_eq!(done_snap.player_deck_count, 0);
         assert_eq!(done_snap.draw_prob_one, 0.0);
+    }
+
+    #[test]
+    fn test_coin_detection_and_opponent_turn_dynamic_attack_indicator() {
+        let db = CardDb::new(std::path::PathBuf::from("."), "zhCN");
+        assert!(is_coin_card("GAME_005", &db));
+        assert!(is_coin_card("VAN_GAME_005", &db));
+        assert!(is_coin_card("VAC_COIN1", &db));
+        assert!(is_coin_card("GDB_COIN2", &db));
+        assert!(!is_coin_card("CORE_CS2_029", &db));
+        assert!(!is_coin_card("LOE_005", &db));
+
+        let mut gs = GameState::default();
+        // Turn 2 (opponent): two minions enter play
+        for line in [
+            "D 12:00:00.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_READY",
+            "D 12:00:00.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=2",
+            "D 12:00:00.007 GameState.DebugPrintPower() - TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1",
+            "D 12:00:01.001 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=20 CardID=OPP_44",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.004 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.005 GameState.DebugPrintPower() -     tag=ATK value=4",
+            "D 12:00:01.006 GameState.DebugPrintPower() -     tag=EXHAUSTED value=1",
+            "D 12:00:01.007 GameState.DebugPrintPower() -     tag=JUST_PLAYED value=1",
+            "D 12:00:01.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=21 CardID=OPP_WF3",
+            "D 12:00:01.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.012 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.013 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.014 GameState.DebugPrintPower() -     tag=ATK value=3",
+            "D 12:00:01.015 GameState.DebugPrintPower() -     tag=WINDFURY value=1",
+            "D 12:00:01.016 GameState.DebugPrintPower() -     tag=EXHAUSTED value=1",
+            "D 12:00:01.017 GameState.DebugPrintPower() -     tag=JUST_PLAYED value=1",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        let s_t2 = gs.snapshot(&db);
+        assert!(!s_t2.is_player_turn);
+        assert_eq!(s_t2.opponent_ready_attack, 0, "Freshly played sleeping minions must NOT count on opponent turn");
+        assert_eq!(s_t2.opponent_board_attack, 10, "4 + 3*2 = 10 potential attack next turn");
+
+        // Turn 4 (opponent's next turn): both minions wake up
+        for line in [
+            "D 12:01:00.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=4",
+            "D 12:01:00.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1",
+            "D 12:01:00.003 GameState.DebugPrintPower() - TAG_CHANGE Entity=20 tag=EXHAUSTED value=0",
+            "D 12:01:00.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=20 tag=JUST_PLAYED value=0",
+            "D 12:01:00.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=21 tag=EXHAUSTED value=0",
+            "D 12:01:00.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=21 tag=JUST_PLAYED value=0",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs.snapshot(&db).opponent_ready_attack, 10);
+
+        // Opponent plays a new sleeping 5/5 (even without EXHAUSTED tag) -> must NOT increase opponent_ready_attack
+        for line in [
+            "D 12:01:05.001 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=22 CardID=OPP_SLEEP5",
+            "D 12:01:05.002 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:01:05.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:01:05.004 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:01:05.005 GameState.DebugPrintPower() -     tag=ATK value=5",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs.snapshot(&db).opponent_ready_attack, 10, "Newly summoned sleeping 5/5 excluded");
+        assert_eq!(gs.snapshot(&db).opponent_board_attack, 15);
+
+        // Opponent attacks with 4/4 -> opponent_ready_attack dynamically drops from 10 to 6
+        for line in [
+            "D 12:01:08.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=20 tag=NUM_ATTACKS_THIS_TURN value=1",
+            "D 12:01:08.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=20 tag=EXHAUSTED value=1",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs.snapshot(&db).opponent_ready_attack, 6);
+
+        // Opponent attacks ONCE with 3-atk Windfury -> drops from 6 to 3
+        gs.apply_event(
+            parse_power_line("D 12:01:10.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=21 tag=NUM_ATTACKS_THIS_TURN value=1").unwrap(),
+            &db,
+            &[],
+        );
+        assert_eq!(gs.snapshot(&db).opponent_ready_attack, 3);
+
+        // Opponent attacks SECOND time with 3-atk Windfury -> drops from 3 to 0
+        for line in [
+            "D 12:01:12.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=21 tag=NUM_ATTACKS_THIS_TURN value=2",
+            "D 12:01:12.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=21 tag=EXHAUSTED value=1",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs.snapshot(&db).opponent_ready_attack, 0);
     }
 }

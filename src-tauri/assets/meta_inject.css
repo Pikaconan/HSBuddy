@@ -1,25 +1,21 @@
-/* HSBuddy In-Place Dark Enhancement for HSGuru (scoped to html.hsbuddy-enhanced) */
-html.hsbuddy-enhanced,
-html.hsbuddy-enhanced body {
-  background-color: #020617 !important;
-  color: #e2e8f0 !important;
-  color-scheme: dark !important;
-}
+/* HSBuddy In-Place Cleanup Enhancement for HSGuru (scoped to html.hsbuddy-enhanced)
+ * Preserves HSGuru's native color palette while removing ads/popups and refining scrollbars.
+ */
 
-/* Sleek dark scrollbars matching HSBuddy */
+/* Sleek scrollbars */
 html.hsbuddy-enhanced ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
 html.hsbuddy-enhanced ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.65);
+  background: transparent;
 }
 html.hsbuddy-enhanced ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.35);
   border-radius: 9999px;
 }
 html.hsbuddy-enhanced ::-webkit-scrollbar-thumb:hover {
-  background: rgba(245, 158, 11, 0.5);
+  background: rgba(148, 163, 184, 0.6);
 }
 
 /* Hide ads, sponsored banners, cookie popups, and redundant promo footers */
@@ -42,49 +38,4 @@ html.hsbuddy-enhanced iframe[src*="googlesyndication"],
 html.hsbuddy-enhanced iframe[src*="adnxs"],
 html.hsbuddy-enhanced footer {
   display: none !important;
-}
-
-/* Harmonize navbar, cards, tables, and inputs with HSBuddy dark Slate palette */
-html.hsbuddy-enhanced nav,
-html.hsbuddy-enhanced header {
-  background-color: #0b1120 !important;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
-}
-
-html.hsbuddy-enhanced main,
-html.hsbuddy-enhanced .container,
-html.hsbuddy-enhanced .content {
-  background-color: transparent !important;
-}
-
-html.hsbuddy-enhanced .card,
-html.hsbuddy-enhanced .deck-card,
-html.hsbuddy-enhanced [class*="deck_"],
-html.hsbuddy-enhanced [class*="bg-white"] {
-  background-color: #0f172a !important;
-  color: #e2e8f0 !important;
-  border-color: rgba(255, 255, 255, 0.09) !important;
-}
-
-html.hsbuddy-enhanced table {
-  border-color: rgba(255, 255, 255, 0.08) !important;
-  background-color: rgba(15, 23, 42, 0.72) !important;
-}
-
-html.hsbuddy-enhanced th {
-  background-color: rgba(2, 6, 23, 0.85) !important;
-  color: #94a3b8 !important;
-  border-color: rgba(255, 255, 255, 0.08) !important;
-}
-
-html.hsbuddy-enhanced td {
-  border-color: rgba(255, 255, 255, 0.06) !important;
-}
-
-html.hsbuddy-enhanced input,
-html.hsbuddy-enhanced select {
-  background-color: #0f172a !important;
-  color: #f1f5f9 !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
-  border-radius: 8px !important;
 }

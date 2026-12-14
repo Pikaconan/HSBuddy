@@ -185,8 +185,34 @@ async fn handle_news_bridge_action(app: AppHandle, action: ParsedNewsBridge) {
             }
             let st = get_news_status(&app).await;
             let _ = app.emit("news-status-updated", &st);
+            // Push authoritative current app theme + news_dark_web whenever a page finishes loading
+            // so cross-article navigations never revert to stale initialization_script config.
+            let _ = eval_news_action(&app, "sync_config").await;
         }
     }
+}
+
+fn build_news_config_json(app: &AppHandle) -> String {
+    let (theme_mode, news_dark_web) = {
+        let state = app.state::<AppState>();
+        let s = state.settings.lock().unwrap();
+        (s.theme_mode.clone(), s.news_dark_web)
+    };
+    let app_is_dark = match theme_mode.as_str() {
+        "dark" => true,
+        "light" => false,
+        _ => app
+            .get_webview_window("main")
+            .and_then(|w| w.theme().ok())
+            .map(|t| matches!(t, tauri::Theme::Dark))
+            .unwrap_or(false),
+    };
+    serde_json::json!({
+        "themeMode": theme_mode,
+        "appIsDark": app_is_dark,
+        "newsDarkWeb": news_dark_web,
+    })
+    .to_string()
 }
 
 // ==================== HTML Entity Decoding & Pure Rust HTTP Parsers ====================
@@ -937,12 +963,15 @@ async fn ensure_news_webview_loaded(app: &AppHandle, target_url: &str) -> Result
         .get_window("main")
         .ok_or_else(|| "主窗口未找到".to_string())?;
 
+    let init_cfg = build_news_config_json(app);
+    let init_script = NEWS_INJECT_JS.replace("__HSBUDDY_NEWS_CONFIG__", &init_cfg);
+
     let app_for_nav = app.clone();
     // Intentionally omit `.data_directory(...)` so `news_browser` shares the main app's
     // already-running WebView2 Browser/GPU/Network processes (zero duplicate base process tree),
     // while remaining strictly isolated with zero Tauri IPC capabilities per `capabilities/default.json`.
     let builder = WebviewBuilder::new(NEWS_WEBVIEW_LABEL, WebviewUrl::External(parsed_url.clone()))
-        .initialization_script(NEWS_INJECT_JS)
+        .initialization_script(&init_script)
         .on_navigation(move |url| {
             if let Some(bridge) = parse_news_bridge_url(url) {
                 let app_clone = app_for_nav.clone();
@@ -969,6 +998,11 @@ async fn ensure_news_webview_loaded(app: &AppHandle, target_url: &str) -> Result
                     }
                     let st = get_news_status(&app_clone).await;
                     let _ = app_clone.emit("news-status-updated", &st);
+                    // Sync live theme after navigation commits so new pages always match current app theme
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    let _ = eval_news_action(&app_clone, "sync_config").await;
+                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    let _ = eval_news_action(&app_clone, "sync_config").await;
                 });
             }
             true
@@ -1068,6 +1102,8 @@ pub async fn sync_news_webview(
             rt.visible = true;
             rt.idle_since = None;
         }
+        // Always push latest theme & news_dark_web when showing the WebView
+        let _ = eval_news_action(app, "sync_config").await;
     }
 
     let st = get_news_status(app).await;
@@ -1104,12 +1140,19 @@ pub async fn navigate_news_webview(
 pub async fn eval_news_action(app: &AppHandle, action: &str) -> Result<NewsBrowserStatus, String> {
     if let Some(wv) = app.get_webview(NEWS_WEBVIEW_LABEL) {
         let js = match action {
-            "back" => "window.history.back();",
-            "forward" => "window.history.forward();",
-            "reload" => "window.location.reload();",
+            "back" => "window.history.back();".to_string(),
+            "forward" => "window.history.forward();".to_string(),
+            "reload" => "window.location.reload();".to_string(),
+            "sync_config" => {
+                let cfg_json = build_news_config_json(app);
+                format!(
+                    "if (window.__HSBUDDY_NEWS__) {{ window.__HSBUDDY_NEWS__.setConfig({}); }}",
+                    cfg_json
+                )
+            }
             _ => return Err(format!("未知的资讯浏览器动作: {}", action)),
         };
-        let _ = wv.eval(js);
+        let _ = wv.eval(&js);
     }
     Ok(get_news_status(app).await)
 }

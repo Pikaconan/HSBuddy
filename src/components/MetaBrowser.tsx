@@ -447,7 +447,7 @@ export const MetaBrowser: React.FC<Props> = ({
       onSettingsChanged(saved);
       await api.metaBrowserEvalAction("sync_config").catch(() => {});
     } catch (e) {
-      setErrorMsg(`切换美化模式失败：${String(e)}`);
+      setErrorMsg(`切换网页净化模式失败：${String(e)}`);
     }
   };
 
@@ -814,6 +814,7 @@ export const MetaBrowser: React.FC<Props> = ({
             <button
               type="button"
               onClick={handleToggleEnhanced}
+              title="隐藏广告位、赞助横幅、Cookie 弹窗与冗余页脚并优化滚动条（保留原站配色）"
               className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition ${
                 enhancedStyle
                   ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
@@ -821,7 +822,7 @@ export const MetaBrowser: React.FC<Props> = ({
               }`}
             >
               <Sparkles className="h-3 w-3" />
-              {enhancedStyle ? "网页暗黑美化" : "网页原版样式"}
+              {enhancedStyle ? "网页去广告净化" : "网页原版样式"}
             </button>
             <button
               type="button"

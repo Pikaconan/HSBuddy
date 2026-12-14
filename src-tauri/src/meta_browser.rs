@@ -1727,6 +1727,8 @@ pub async fn lookup_mulligan_guide_for_deck(
             exact_match: false,
             refreshing_matchup: false,
             linked_source_key: None,
+            refresh_state: "idle".to_string(),
+            refresh_message: None,
         });
     };
 
@@ -1746,6 +1748,8 @@ pub async fn lookup_mulligan_guide_for_deck(
             exact_match: false,
             refreshing_matchup: false,
             linked_source_key: None,
+            refresh_state: "idle".to_string(),
+            refresh_message: None,
         });
     }
 
@@ -1802,10 +1806,14 @@ pub async fn lookup_mulligan_guide_for_deck(
             .unwrap_or(false)
     };
 
-    let webview_ready_and_clean = app.get_webview(META_WEBVIEW_LABEL).is_some()
-        && !state.meta_decks.lock().unwrap().cf_challenge;
+    let meta_webview_open = app.get_webview(META_WEBVIEW_LABEL).is_some();
+    let cf_challenge_active = state.meta_decks.lock().unwrap().cf_challenge;
+    let webview_ready_and_clean = meta_webview_open && !cf_challenge_active;
 
     let mut refreshing_matchup = false;
+    let mut refresh_state = "idle".to_string();
+    let mut refresh_message: Option<String> = None;
+
     if allow_live_fetch {
         let need_deck_fetch = has_specific_opp && did.is_some() && !is_fresh(&deck_exact_cached);
         let deck_is_reliable = deck_exact_cached
@@ -1822,8 +1830,20 @@ pub async fn lookup_mulligan_guide_for_deck(
 
         if need_deck_fetch || need_arch_fetch || need_base_fetch {
             if !webview_ready_and_clean {
-                // Emit explicit terminal `not_ready` status so overlay/UI never assumes refresh ran
-                // or gets stuck in a spinner, and can retry once Meta Browser is opened/verified.
+                // Distinguish explicit Cloudflare challenge vs Meta Browser not yet opened/verified
+                let (st_code, st_msg) = if cf_challenge_active {
+                    (
+                        "cf_challenge",
+                        "检测到驴子网触发 Cloudflare 人机验证：请切回 HSBuddy 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新（或点击重试）。",
+                    )
+                } else {
+                    (
+                        "not_ready",
+                        "尚未通过驴子网 Cloudflare 验证：请切回 HSBuddy 主窗口 → 点击左侧「环境卡组」完成一次人机验证，返回游戏后即可获取留牌数据。",
+                    )
+                };
+                refresh_state = st_code.to_string();
+                refresh_message = Some(st_msg.to_string());
                 let _ = app.emit(
                     "mulligan-refresh-status",
                     serde_json::json!({
@@ -1831,8 +1851,8 @@ pub async fn lookup_mulligan_guide_for_deck(
                         "rankBracket": rank,
                         "coinMode": coin_mode,
                         "opponentClass": if has_specific_opp { opp_up.as_str() } else { "ALL" },
-                        "status": "not_ready",
-                        "error": "请先打开一次「环境卡组」页面完成页面就绪后可刷新留牌数据"
+                        "status": st_code,
+                        "error": st_msg
                     }),
                 );
             } else {
@@ -1883,12 +1903,19 @@ pub async fn lookup_mulligan_guide_for_deck(
                     let app_bg = app.clone();
                     if deck_url.is_some() || need_arch_fetch || need_base_fetch {
                         refreshing_matchup = true;
+                        refresh_state = "refreshing".to_string();
                         tauri::async_runtime::spawn(async move {
                             let mut resolved_arch = arch_for_bg;
                             let mut reliable_found = deck_is_reliable;
                             let mut did_any_fetch = false;
                             let mut any_succeeded = false;
+                            let mut hit_cf = false;
                             let mut last_error: Option<String> = None;
+
+                            let is_cf_err = |msg: &str| {
+                                let low = msg.to_lowercase();
+                                low.contains("cloudflare") || msg.contains("人机验证") || msg.contains("验证")
+                            };
 
                             if let Some(url) = deck_url {
                                 did_any_fetch = true;
@@ -1916,6 +1943,9 @@ pub async fn lookup_mulligan_guide_for_deck(
                                             );
                                     }
                                     Err(e) => {
+                                        if is_cf_err(&e) {
+                                            hit_cf = true;
+                                        }
                                         last_error = Some(e.clone());
                                         crate::app_log::warn(
                                             "mulligan",
@@ -1927,7 +1957,7 @@ pub async fn lookup_mulligan_guide_for_deck(
                                     }
                                 }
                             }
-                            if has_specific_opp && !reliable_found {
+                            if !hit_cf && has_specific_opp && !reliable_found {
                                 if let Some(ref arch_name) = resolved_arch {
                                     if let Some(arch_url) = build_card_stats_url(
                                         None,
@@ -1951,6 +1981,9 @@ pub async fn lookup_mulligan_guide_for_deck(
                                                     );
                                             }
                                             Err(e) => {
+                                                if is_cf_err(&e) {
+                                                    hit_cf = true;
+                                                }
                                                 last_error = Some(e.clone());
                                                 crate::app_log::warn(
                                                     "mulligan",
@@ -1966,7 +1999,7 @@ pub async fn lookup_mulligan_guide_for_deck(
                             }
                             // If user switched to a new rank bracket without cached all-class fallback yet
                             // and the specific matchup still lacked reliable samples, fetch (coin_mode, ALL) too.
-                            if need_base_fetch && !reliable_found {
+                            if !hit_cf && need_base_fetch && !reliable_found {
                                 if let Some(base_url) = build_card_stats_url(
                                     did_bg.as_deref(),
                                     resolved_arch.as_deref(),
@@ -1983,6 +2016,9 @@ pub async fn lookup_mulligan_guide_for_deck(
                                             any_succeeded = true;
                                         }
                                         Err(e) => {
+                                            if is_cf_err(&e) {
+                                                hit_cf = true;
+                                            }
                                             last_error = Some(e.clone());
                                             crate::app_log::warn(
                                                 "mulligan",
@@ -2000,6 +2036,25 @@ pub async fn lookup_mulligan_guide_for_deck(
                                 // Clear cooldown on failure so controlled user retry is allowed promptly
                                 LIVE_MULLIGAN_COOLDOWN.lock().unwrap().remove(&cooldown_key);
                             }
+                            let cf_now = hit_cf
+                                || app_bg
+                                    .state::<AppState>()
+                                    .meta_decks
+                                    .lock()
+                                    .map(|m| m.cf_challenge)
+                                    .unwrap_or(false);
+                            let (final_status, final_err) = if any_succeeded {
+                                ("success", None)
+                            } else if cf_now {
+                                (
+                                    "cf_challenge",
+                                    Some(
+                                        "检测到驴子网触发 Cloudflare 人机验证：请切回 HSBuddy 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新（或点击重试）。".to_string(),
+                                    ),
+                                )
+                            } else {
+                                ("error", last_error)
+                            };
                             let _ = app_bg.emit(
                                 "mulligan-refresh-status",
                                 serde_json::json!({
@@ -2007,8 +2062,8 @@ pub async fn lookup_mulligan_guide_for_deck(
                                     "rankBracket": rank_bg,
                                     "coinMode": coin_bg,
                                     "opponentClass": opp_label_bg,
-                                    "status": if any_succeeded { "success" } else { "error" },
-                                    "error": if any_succeeded { None } else { last_error }
+                                    "status": final_status,
+                                    "error": final_err
                                 }),
                             );
                         });
@@ -2023,6 +2078,8 @@ pub async fn lookup_mulligan_guide_for_deck(
         exact_match,
         refreshing_matchup,
         linked_source_key,
+        refresh_state,
+        refresh_message,
     })
 }
 

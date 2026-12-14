@@ -357,7 +357,7 @@ export const OverlayApp: React.FC = () => {
   const [mulliganRev, setMulliganRev] = useState(0);
   const [mulliganRankMenuOpen, setMulliganRankMenuOpen] = useState(false);
   const [mulliganRefreshNote, setMulliganRefreshNote] = useState<{
-    status: "not_ready" | "error";
+    status: "cf_challenge" | "not_ready" | "error";
     text: string;
   } | null>(null);
   const mulliganLiveAttemptRef = useRef<string | null>(null);
@@ -571,26 +571,46 @@ export const OverlayApp: React.FC = () => {
         setMulliganRefreshNote(null);
         setMulliganRev((v) => v + 1);
       }),
+      events.onMetaCfState((cfActive) => {
+        if (cfActive) {
+          mulliganLiveAttemptRef.current = null;
+          setMulliganRefreshNote({
+            status: "cf_challenge",
+            text: "检测到驴子网触发 Cloudflare 人机验证：请切回 HSBuddy 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新。",
+          });
+        } else {
+          // User completed Cloudflare verification in Meta Browser -> auto-retry Mulligan fetch
+          mulliganLiveAttemptRef.current = null;
+          setMulliganRefreshNote((prev) =>
+            prev && (prev.status === "cf_challenge" || prev.status === "not_ready") ? null : prev
+          );
+          setMulliganRev((v) => v + 1);
+        }
+      }),
       events.onMulliganRefreshStatus((ev) => {
         if (ev.status === "success") {
           setMulliganRefreshNote(null);
           setMulliganLookup((prev) =>
-            prev ? { ...prev, refreshingMatchup: false } : prev
+            prev ? { ...prev, refreshingMatchup: false, refreshState: "idle", refreshMessage: null } : prev
           );
           setMulliganRev((v) => v + 1);
         } else {
-          // Terminal not_ready / error state: clear spinner & allow controlled retry
+          // Terminal cf_challenge / not_ready / error state: clear spinner & allow controlled retry
           mulliganLiveAttemptRef.current = null;
           setMulliganLookup((prev) =>
-            prev ? { ...prev, refreshingMatchup: false } : prev
+            prev
+              ? { ...prev, refreshingMatchup: false, refreshState: ev.status, refreshMessage: ev.error ?? null }
+              : prev
           );
           setMulliganRefreshNote({
             status: ev.status,
             text:
               ev.error ||
-              (ev.status === "not_ready"
-                ? "请先打开一次「环境卡组」页面"
-                : "留牌刷新失败，可稍后重试"),
+              (ev.status === "cf_challenge"
+                ? "检测到驴子网触发 Cloudflare 人机验证：请切回主窗口 → 打开「环境卡组」完成验证后点此重试"
+                : ev.status === "not_ready"
+                  ? "请先在主窗口打开一次「环境卡组」并完成 Cloudflare 验证，再点此重试"
+                  : "留牌刷新失败，可稍后重试"),
           });
         }
       }),
@@ -713,9 +733,27 @@ export const OverlayApp: React.FC = () => {
     }
   }, []);
 
+  const isCoinCard = useCallback((c: ResolvedDeckCard): boolean => {
+    const cid = (c.cardId || "").toUpperCase();
+    if (cid === "GAME_005" || cid.endsWith("_GAME_005")) return true;
+    if (/^(?:[A-Z0-9]+_)?COIN(?:\d*[A-Z]?|_[A-Z0-9]+)?$/.test(cid)) return true;
+    const name = (c.name || "").trim();
+    if (c.cost === 0 && (name === "幸运币" || name === "幸運幣" || name.toLowerCase() === "the coin")) {
+      return true;
+    }
+    const txt = (c.text || "").trim();
+    if (
+      c.cost === 0 &&
+      (txt.includes("获得一个法力水晶") || /gain 1 mana crystal this turn only/i.test(txt))
+    ) {
+      return true;
+    }
+    return false;
+  }, []);
+
   const hasCoinInHand = useMemo(
-    () => (state?.playerHand ?? []).some((c) => c.cardId === "GAME_005"),
-    [state?.playerHand]
+    () => (state?.playerHand ?? []).some(isCoinCard),
+    [state?.playerHand, isCoinCard]
   );
 
   // Lookup cached mulligan guide (0ms SQLite) + optional silent live matchup fetch during MULLIGAN phase
@@ -759,6 +797,20 @@ export const OverlayApp: React.FC = () => {
         if (shouldAllowLiveFetch && res.refreshingMatchup) {
           mulliganLiveAttemptRef.current = reqKey;
           setMulliganRefreshNote(null);
+        } else if (
+          res.refreshState === "cf_challenge" ||
+          res.refreshState === "not_ready" ||
+          res.refreshState === "error"
+        ) {
+          mulliganLiveAttemptRef.current = null;
+          setMulliganRefreshNote({
+            status: res.refreshState,
+            text:
+              res.refreshMessage ||
+              (res.refreshState === "cf_challenge"
+                ? "检测到驴子网触发 Cloudflare 人机验证：请切回主窗口打开「环境卡组」完成验证"
+                : "请先在主窗口打开一次「环境卡组」并完成 Cloudflare 验证"),
+          });
         }
         setMulliganLookup(res);
       })
@@ -949,8 +1001,8 @@ export const OverlayApp: React.FC = () => {
     ((Boolean(activeDiscoverPool) && dismissedDiscoverKey !== discoverKey) || !locked);
 
   const openingHandCards = useMemo(
-    () => (state?.playerHand ?? []).filter((c) => c.cardId !== "GAME_005"),
-    [state?.playerHand]
+    () => (state?.playerHand ?? []).filter((c) => !isCoinCard(c)),
+    [state?.playerHand, isCoinCard]
   );
 
   const mulliganStatIndex = useMemo(() => {
@@ -963,13 +1015,26 @@ export const OverlayApp: React.FC = () => {
     return { byDbf, byCardId };
   }, [mulliganLookup]);
 
+  const effectiveMulliganNote = useMemo(() => {
+    if (mulliganRefreshNote) return mulliganRefreshNote;
+    const rs = mulliganLookup?.refreshState;
+    if (rs === "cf_challenge" || rs === "not_ready" || rs === "error") {
+      return {
+        status: rs as "cf_challenge" | "not_ready" | "error",
+        text: mulliganLookup?.refreshMessage || "",
+      };
+    }
+    return null;
+  }, [mulliganRefreshNote, mulliganLookup]);
+
   const shouldShowMulliganPanel =
     showMulliganGuide &&
     ((Boolean(state?.inGame) &&
       state?.phase === "MULLIGAN" &&
       (Boolean(mulliganLookup?.guide && mulliganLookup.guide.cards.length > 0) ||
         Boolean(mulliganLookup?.refreshingMatchup) ||
-        Boolean(mulliganLookup?.linkedSourceKey))) ||
+        Boolean(mulliganLookup?.linkedSourceKey) ||
+        Boolean(effectiveMulliganNote))) ||
       !locked);
 
   const playerCounters = state?.playerCounters ?? [];
@@ -1895,31 +1960,25 @@ export const OverlayApp: React.FC = () => {
             </div>
           </DraggablePanel>
 
-          {/* 4. Face-Reachable Board Attack Calculators (C4) */}
+          {/* 4. Board Attack Calculators (no Taunt judgement; active turn excludes sleeping & already-attacked minions) */}
           <DraggablePanel
             panelKey="opponentAttack"
             pos={layout.opponentAttack ?? defaultOpponentAtkPos}
             locked={locked}
             scale={scale}
-            title="敌方可打脸场攻"
+            title="敌方场攻"
             onMove={handlePanelMove}
           >
-            <div className="flex items-center gap-2 px-3 py-1.5 min-w-[104px]">
+            <div className="flex items-center gap-2 px-3 py-1.5 min-w-[96px]">
               <Swords className="h-4 w-4 text-rose-400 shrink-0" />
               <div className="leading-tight">
-                <div className="flex items-center gap-1 text-[9px] text-slate-400">
-                  <span>敌方打脸</span>
-                  {state?.playerHasTaunt && (
-                    <span
-                      className="rounded bg-amber-500/20 px-1 text-[8px] font-semibold text-amber-300"
-                      title="我方场上有有效嘲讽，阻挡敌方直接打脸"
-                    >
-                      我有嘲讽
-                    </span>
-                  )}
+                <div className="text-[9px] text-slate-400">
+                  <span>敌方场攻</span>
                 </div>
                 <div className="text-base font-extrabold text-rose-300 tabular-nums">
-                  {state?.opponentBoardAttack ?? 0}
+                  {state?.isPlayerTurn === false
+                    ? (state?.opponentReadyAttack ?? 0)
+                    : (state?.opponentBoardAttack ?? 0)}
                 </div>
               </div>
             </div>
@@ -1930,22 +1989,14 @@ export const OverlayApp: React.FC = () => {
             pos={layout.playerAttack ?? defaultPlayerAtkPos}
             locked={locked}
             scale={scale}
-            title="我方可打脸场攻"
+            title="我方场攻"
             onMove={handlePanelMove}
           >
-            <div className="flex items-center gap-2 px-3 py-1.5 min-w-[104px]">
+            <div className="flex items-center gap-2 px-3 py-1.5 min-w-[96px]">
               <Swords className="h-4 w-4 text-amber-400 shrink-0" />
               <div className="leading-tight">
-                <div className="flex items-center gap-1 text-[9px] text-slate-400">
-                  <span>我方打脸</span>
-                  {state?.opponentHasTaunt && (
-                    <span
-                      className="rounded bg-rose-500/25 px-1 text-[8px] font-semibold text-rose-300"
-                      title="敌方场上有有效嘲讽，阻挡我方直接打脸"
-                    >
-                      敌有嘲讽
-                    </span>
-                  )}
+                <div className="text-[9px] text-slate-400">
+                  <span>我方场攻</span>
                 </div>
                 <div className="flex items-baseline gap-1 tabular-nums">
                   <span className="text-base font-extrabold text-amber-300">
@@ -1953,12 +2004,6 @@ export const OverlayApp: React.FC = () => {
                       ? (state?.playerReadyAttack ?? 0)
                       : (state?.playerBoardAttack ?? 0)}
                   </span>
-                  {state?.isPlayerTurn &&
-                    state.playerReadyAttack !== state.playerBoardAttack && (
-                      <span className="text-[10px] text-slate-400 font-medium">
-                        / {state.playerBoardAttack}
-                      </span>
-                    )}
                 </div>
               </div>
             </div>
@@ -2176,19 +2221,24 @@ export const OverlayApp: React.FC = () => {
                         <RefreshCw className="h-2.5 w-2.5 animate-spin" />
                         同步中
                       </span>
-                    ) : mulliganRefreshNote ? (
+                    ) : effectiveMulliganNote ? (
                       <button
+                        ref={registerInteractiveTarget("mulligan-retry-btn")}
                         type="button"
                         onClick={() => {
                           mulliganLiveAttemptRef.current = null;
                           setMulliganRefreshNote(null);
                           setMulliganRev((v) => v + 1);
                         }}
-                        title={mulliganRefreshNote.text}
-                        className="inline-flex items-center gap-1 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200 hover:bg-amber-500/30 transition"
+                        title={effectiveMulliganNote.text}
+                        className="inline-flex items-center gap-1 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200 hover:bg-amber-500/30 transition cursor-pointer"
                       >
                         <RefreshCw className="h-2.5 w-2.5" />
-                        {mulliganRefreshNote.status === "not_ready" ? "未就绪·重试" : "刷新失败·重试"}
+                        {effectiveMulliganNote.status === "cf_challenge"
+                          ? "需人机验证·重试"
+                          : effectiveMulliganNote.status === "not_ready"
+                            ? "未验证·重试"
+                            : "刷新失败·重试"}
                       </button>
                     ) : null}
                   </div>
@@ -2196,15 +2246,35 @@ export const OverlayApp: React.FC = () => {
 
                 {state?.inGame && state.phase === "MULLIGAN" ? (
                   <div className="p-2 space-y-1.5">
+                    {effectiveMulliganNote &&
+                      (effectiveMulliganNote.status === "cf_challenge" ||
+                        effectiveMulliganNote.status === "not_ready") && (
+                        <div className="rounded-xl border border-amber-400/35 bg-amber-500/12 px-2.5 py-2 text-[10px] leading-relaxed text-amber-100 space-y-1">
+                          <div className="font-bold text-amber-200">
+                            {effectiveMulliganNote.status === "cf_challenge"
+                              ? "需要手动通过 Cloudflare 人机验证"
+                              : "需先在「环境卡组」完成一次验证"}
+                          </div>
+                          <div className="text-amber-100/90 space-y-0.5">
+                            <div>1. 切回 HSBuddy 主窗口 → 点击左侧「环境卡组」</div>
+                            <div>2. 在页面中完成 Cloudflare 人机验证</div>
+                            <div>3. 完成后切回游戏自动刷新（或点右上角「重试」）</div>
+                          </div>
+                        </div>
+                      )}
                     {openingHandCards.length === 0 ? (
                       <div className="py-3 text-center text-[11px] text-slate-400">
                         等待读取起手手牌...
                       </div>
                     ) : !mulliganLookup?.guide ? (
-                      <div className="py-3 text-center text-[11px] text-sky-200">
+                      <div className="py-2.5 text-center text-[11px] text-sky-200">
                         {mulliganLookup?.refreshingMatchup
                           ? `正在拉取「${getMulliganRankLabel(mulliganRank)}」留牌数据...`
-                          : `「${getMulliganRankLabel(mulliganRank)}」暂未缓存，可切换其他段位或在卡组库同步`}
+                          : effectiveMulliganNote &&
+                              (effectiveMulliganNote.status === "cf_challenge" ||
+                                effectiveMulliganNote.status === "not_ready")
+                            ? `当前「${getMulliganRankLabel(mulliganRank)}」尚无本地缓存，按上方步骤完成验证即可加载`
+                            : `「${getMulliganRankLabel(mulliganRank)}」暂未缓存，可切换其他段位或在卡组库同步`}
                       </div>
                     ) : (
                       openingHandCards.map((c) => {

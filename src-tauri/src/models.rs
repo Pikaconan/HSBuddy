@@ -269,6 +269,8 @@ pub struct GameStateSnapshot {
     pub player_ready_attack: i32,
     pub opponent_board_attack: i32,
     #[serde(default)]
+    pub opponent_ready_attack: i32,
+    #[serde(default)]
     pub opponent_has_taunt: bool,
     #[serde(default)]
     pub player_has_taunt: bool,
@@ -332,6 +334,7 @@ impl Default for GameStateSnapshot {
             player_board_attack: 0,
             player_ready_attack: 0,
             opponent_board_attack: 0,
+            opponent_ready_attack: 0,
             opponent_has_taunt: false,
             player_has_taunt: false,
             active_secrets: Vec::new(),
@@ -827,6 +830,8 @@ pub struct AppSettings {
     pub meta_enhanced_style: bool,
     #[serde(default = "default_true")]
     pub meta_translate_zh: bool,
+    #[serde(default = "default_true")]
+    pub news_dark_web: bool,
     #[serde(default)]
     pub bnet_exe_path: String,
     #[serde(default = "default_true")]
@@ -871,6 +876,7 @@ impl Default for AppSettings {
             meta_last_url: default_meta_last_url(),
             meta_enhanced_style: true,
             meta_translate_zh: true,
+            news_dark_web: true,
             bnet_exe_path: String::new(),
             bnet_sync_region: true,
             bnet_mask_email: true,
@@ -1005,6 +1011,11 @@ pub struct MulliganLookupResult {
     /// True when a background refresh for the exact opponent matchup has been kicked off.
     pub refreshing_matchup: bool,
     pub linked_source_key: Option<String>,
+    /// "idle" | "refreshing" | "cf_challenge" | "not_ready" | "error"
+    #[serde(default)]
+    pub refresh_state: String,
+    #[serde(default)]
+    pub refresh_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

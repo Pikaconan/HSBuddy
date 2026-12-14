@@ -185,6 +185,7 @@ export interface GameStateSnapshot {
   playerBoardAttack: number;
   playerReadyAttack: number;
   opponentBoardAttack: number;
+  opponentReadyAttack?: number;
   opponentHasTaunt?: boolean;
   playerHasTaunt?: boolean;
   activeSecrets: ActiveSecretGroup[];
@@ -482,6 +483,7 @@ export interface AppSettings {
   bnetExePath?: string;
   bnetSyncRegion?: boolean;
   bnetMaskEmail?: boolean;
+  newsDarkWeb?: boolean;
   layout: OverlayLayout;
 }
 
@@ -593,6 +595,8 @@ export interface MulliganLookupResult {
   exactMatch: boolean;
   refreshingMatchup: boolean;
   linkedSourceKey?: string | null;
+  refreshState?: "idle" | "refreshing" | "cf_challenge" | "not_ready" | "error" | string;
+  refreshMessage?: string | null;
 }
 
 export type NewsSourceId = "blizzard" | "iyingdi" | "dashen";
