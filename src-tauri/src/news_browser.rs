@@ -193,26 +193,33 @@ async fn handle_news_bridge_action(app: AppHandle, action: ParsedNewsBridge) {
 }
 
 fn build_news_config_json(app: &AppHandle) -> String {
+    static CFG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = CFG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (theme_mode, news_dark_web) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().unwrap();
         (s.theme_mode.clone(), s.news_dark_web)
     };
-    let app_is_dark = match theme_mode.as_str() {
-        "dark" => true,
-        "light" => false,
-        _ => app
-            .get_webview_window("main")
-            .and_then(|w| w.theme().ok())
-            .map(|t| matches!(t, tauri::Theme::Dark))
-            .unwrap_or(false),
+    // For "dark"/"light", pass an explicit boolean. For "system", pass `null` so `news_inject.js`
+    // uses WebView2's own `matchMedia('(prefers-color-scheme: dark)')` — avoiding Tauri/Win32
+    // `window.theme()` falsely returning `Light` when `set_theme(None)` is active in system mode.
+    let app_is_dark: Option<bool> = match theme_mode.as_str() {
+        "dark" => Some(true),
+        "light" => Some(false),
+        _ => None,
     };
     serde_json::json!({
+        "seq": seq,
         "themeMode": theme_mode,
         "appIsDark": app_is_dark,
         "newsDarkWeb": news_dark_web,
     })
     .to_string()
+}
+
+fn build_news_init_script(app: &AppHandle) -> String {
+    let init_cfg = build_news_config_json(app);
+    NEWS_INJECT_JS.replace("__HSBUDDY_NEWS_CONFIG__", &init_cfg)
 }
 
 // ==================== HTML Entity Decoding & Pure Rust HTTP Parsers ====================
@@ -963,8 +970,7 @@ async fn ensure_news_webview_loaded(app: &AppHandle, target_url: &str) -> Result
         .get_window("main")
         .ok_or_else(|| "主窗口未找到".to_string())?;
 
-    let init_cfg = build_news_config_json(app);
-    let init_script = NEWS_INJECT_JS.replace("__HSBUDDY_NEWS_CONFIG__", &init_cfg);
+    let init_script = build_news_init_script(app);
 
     let app_for_nav = app.clone();
     // Intentionally omit `.data_directory(...)` so `news_browser` shares the main app's
@@ -1145,9 +1151,10 @@ pub async fn eval_news_action(app: &AppHandle, action: &str) -> Result<NewsBrows
             "reload" => "window.location.reload();".to_string(),
             "sync_config" => {
                 let cfg_json = build_news_config_json(app);
+                let fallback_boot = build_news_init_script(app);
                 format!(
-                    "if (window.__HSBUDDY_NEWS__) {{ window.__HSBUDDY_NEWS__.setConfig({}); }}",
-                    cfg_json
+                    "if (window.__HSBUDDY_NEWS__) {{ window.__HSBUDDY_NEWS__.setConfig({}); }} else {{ {} }}",
+                    cfg_json, fallback_boot
                 )
             }
             _ => return Err(format!("未知的资讯浏览器动作: {}", action)),

@@ -15,30 +15,25 @@
   window.__HSBUDDY_NEWS_LOADED__ = true;
 
   const INITIAL_CFG = __HSBUDDY_NEWS_CONFIG__;
-  const CFG_STORAGE_KEY = "__hsb_news_dark_cfg_v1";
+  const CFG_STORAGE_KEY = "__hsb_news_dark_cfg_v2";
   let persistedCfg = null;
   try {
     const raw = window.sessionStorage && window.sessionStorage.getItem(CFG_STORAGE_KEY);
     if (raw) persistedCfg = JSON.parse(raw);
   } catch (_) {}
 
+  const initSeq = INITIAL_CFG && typeof INITIAL_CFG.seq === "number" ? INITIAL_CFG.seq : 0;
+  const persistedSeq =
+    persistedCfg && typeof persistedCfg.seq === "number" ? persistedCfg.seq : -1;
+  // Only prefer sessionStorage over INITIAL_CFG when it holds a newer runtime update
+  // (e.g. theme changed after this WebView was created, before navigating to another article).
+  const activeSrc = persistedCfg && persistedSeq > initSeq ? persistedCfg : INITIAL_CFG || {};
+
   const cfg = {
-    themeMode:
-      (persistedCfg && typeof persistedCfg.themeMode === "string" && persistedCfg.themeMode) ||
-      (INITIAL_CFG && INITIAL_CFG.themeMode) ||
-      "system",
-    appIsDark:
-      persistedCfg && typeof persistedCfg.appIsDark === "boolean"
-        ? persistedCfg.appIsDark
-        : INITIAL_CFG && typeof INITIAL_CFG.appIsDark === "boolean"
-          ? INITIAL_CFG.appIsDark
-          : null,
-    newsDarkWeb:
-      persistedCfg && typeof persistedCfg.newsDarkWeb === "boolean"
-        ? persistedCfg.newsDarkWeb
-        : INITIAL_CFG && typeof INITIAL_CFG.newsDarkWeb === "boolean"
-          ? INITIAL_CFG.newsDarkWeb
-          : true,
+    seq: Math.max(initSeq, persistedSeq),
+    themeMode: typeof activeSrc.themeMode === "string" ? activeSrc.themeMode : "system",
+    appIsDark: typeof activeSrc.appIsDark === "boolean" ? activeSrc.appIsDark : null,
+    newsDarkWeb: typeof activeSrc.newsDarkWeb === "boolean" ? activeSrc.newsDarkWeb : true,
   };
 
   // ==================== 0. Smart Dark Mode for News Web Pages ====================
@@ -57,15 +52,13 @@
     'html[data-hsb-news-dark="1"] canvas,',
     'html[data-hsb-news-dark="1"] iframe,',
     'html[data-hsb-news-dark="1"] svg image,',
-    'html[data-hsb-news-dark="1"] [style*="background-image: url"],',
-    'html[data-hsb-news-dark="1"] [style*="background-image:url"] {',
+    'html[data-hsb-news-dark="1"] [style*="background-image: url"]:empty,',
+    'html[data-hsb-news-dark="1"] [style*="background-image:url"]:empty {',
     "  filter: invert(1) hue-rotate(180deg) !important;",
     "}",
     'html[data-hsb-news-dark="1"] picture img,',
     'html[data-hsb-news-dark="1"] [style*="background-image: url"] img,',
-    'html[data-hsb-news-dark="1"] [style*="background-image:url"] img,',
-    'html[data-hsb-news-dark="1"] [style*="background-image: url"] [style*="background-image: url"],',
-    'html[data-hsb-news-dark="1"] [style*="background-image:url"] [style*="background-image:url"] {',
+    'html[data-hsb-news-dark="1"] [style*="background-image:url"] img {',
     "  filter: none !important;",
     "}",
     'html[data-hsb-news-dark="1"] ::-webkit-scrollbar {',
@@ -94,7 +87,14 @@
 
   function ensureDarkStyle() {
     try {
-      if (document.getElementById(DARK_STYLE_ID)) return;
+      const existing = document.getElementById(DARK_STYLE_ID);
+      if (existing) {
+        // Move early-injected <style> into <head> once <head> is available
+        if (document.head && existing.parentNode !== document.head) {
+          document.head.appendChild(existing);
+        }
+        return;
+      }
       const root = document.head || document.documentElement;
       if (!root) return;
       const style = document.createElement("style");
@@ -104,29 +104,40 @@
     } catch (_) {}
   }
 
+  let applyingDark = false;
   function applyDarkMode() {
+    if (applyingDark) return;
+    applyingDark = true;
     try {
       ensureDarkStyle();
       const enable = Boolean(cfg.newsDarkWeb && isEffectiveAppDark());
       if (document.documentElement) {
-        if (enable) {
+        const cur = document.documentElement.getAttribute("data-hsb-news-dark");
+        if (enable && cur !== "1") {
           document.documentElement.setAttribute("data-hsb-news-dark", "1");
-        } else {
+        } else if (!enable && cur !== null) {
           document.documentElement.removeAttribute("data-hsb-news-dark");
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      applyingDark = false;
+    }
   }
 
   window.__HSBUDDY_NEWS__ = {
     setConfig: function (next) {
-      if (next && typeof next.themeMode === "string") {
+      if (!next || typeof next !== "object") return;
+      if (typeof next.seq === "number") {
+        cfg.seq = next.seq;
+      }
+      if (typeof next.themeMode === "string") {
         cfg.themeMode = next.themeMode;
       }
-      if (next && typeof next.appIsDark === "boolean") {
-        cfg.appIsDark = next.appIsDark;
+      if ("appIsDark" in next) {
+        cfg.appIsDark = typeof next.appIsDark === "boolean" ? next.appIsDark : null;
       }
-      if (next && typeof next.newsDarkWeb === "boolean") {
+      if (typeof next.newsDarkWeb === "boolean") {
         cfg.newsDarkWeb = next.newsDarkWeb;
       }
       try {
@@ -287,6 +298,26 @@
   function onReady() {
     applyDarkMode();
     scheduleMetaSync(300);
+    // Guard against SSR/SPA hydration (Vue/Nuxt/React) removing the dark attribute or style tag
+    try {
+      if (document.documentElement) {
+        const htmlMo = new MutationObserver(function () {
+          applyDarkMode();
+        });
+        htmlMo.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["data-hsb-news-dark"],
+        });
+      }
+      if (document.head) {
+        const headMo = new MutationObserver(function () {
+          if (!document.getElementById(DARK_STYLE_ID)) {
+            applyDarkMode();
+          }
+        });
+        headMo.observe(document.head, { childList: true });
+      }
+    } catch (_) {}
     try {
       const mo = new MutationObserver(function () {
         scheduleMetaSync(500);
@@ -298,6 +329,7 @@
 
     let prevHref = location.href;
     setInterval(function () {
+      applyDarkMode();
       if (location.href !== prevHref) {
         prevHref = location.href;
         scheduleMetaSync(300);

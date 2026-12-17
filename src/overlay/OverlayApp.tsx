@@ -2496,7 +2496,8 @@ export const OverlayApp: React.FC = () => {
                 {h.creatorName && (
                   <div className="rounded-lg border border-purple-400/25 bg-purple-500/15 p-1.5 space-y-1">
                     <div className="text-[10px] text-purple-200 font-medium">
-                      衍生来源：{h.creatorName}
+                      {h.originKind === "BOUNCED" ? "原衍生来源：" : "衍生来源："}
+                      {h.creatorName}
                     </div>
                     {!h.revealedCardId && h.creatorCardId && (
                       <img
