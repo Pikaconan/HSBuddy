@@ -1,0 +1,13 @@
+[
+  ["GAME_005", "幸运币", 0, "SPELL", true],
+  ["VAN_GAME_005", "", 0, "SPELL", true],
+  ["VAC_COIN1", "", 0, "SPELL", true],
+  ["SET_SKIN_COIN_X", "", 0, "SPELL", true],
+  ["COIN_01", "", 0, "SPELL", true],
+  ["ALT_A", "幸运币", 0, "SPELL", true],
+  ["ALT_B", "幸運幣", 0, "SPELL", true],
+  ["ALT_C", "The Coin", 0, "SPELL", true],
+  ["OTHER_A", "幸运币", 1, "SPELL", false],
+  ["OTHER_B", "幸运币", 0, "MINION", false],
+  ["OTHER_C", "激活", 0, "SPELL", false]
+]

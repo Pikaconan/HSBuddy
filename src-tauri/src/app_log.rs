@@ -36,8 +36,8 @@ impl RotatingFileLogger {
             let _ = fs::create_dir_all(parent);
         }
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-        let clean_source = sanitize_inline(source, 48);
-        let clean_msg = sanitize_message(message, MAX_MESSAGE_CHARS);
+        let clean_source = sanitize_inline(&redact_identifiers(source), 48);
+        let clean_msg = sanitize_message(&redact_identifiers(message), MAX_MESSAGE_CHARS);
         let line = format!("{} [{}] [{}] {}\n", ts, level, clean_source, clean_msg);
 
         if let Ok(mut file) = OpenOptions::new()
@@ -62,6 +62,15 @@ fn rotated_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|| "hsbuddy.log".into());
     name.push(".1");
     path.with_file_name(name)
+}
+
+// Free-form nicknames must be omitted at the source. Also filter recognizable
+// email addresses and BattleTags before truncation and debug output.
+fn redact_identifiers(value: &str) -> std::borrow::Cow<'_, str> {
+    static IDENTIFIER: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"[^\s@<>]+@[^\s@<>]+|[\w.-]+#[0-9]{3,}").unwrap()
+    });
+    IDENTIFIER.replace_all(value, "[redacted]")
 }
 
 fn sanitize_inline(s: &str, max_chars: usize) -> String {
@@ -109,7 +118,7 @@ pub fn init(log_dir: &Path) -> PathBuf {
     log_path
 }
 
-/// Install a panic hook that persists Rust panics (file/line/payload) to `hsbuddy.log`.
+/// Keep the panic location. Payloads can contain user-supplied data.
 pub fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -117,14 +126,7 @@ pub fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_else(|| "unknown".to_string());
-        let payload = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "non-string panic payload".to_string()
-        };
-        log("PANIC", "rust-panic", &format!("at {}: {}", location, payload));
+        log("PANIC", "rust-panic", &format!("at {}", location));
         prev(panic_info);
     }));
 }
@@ -153,7 +155,7 @@ pub fn log(level: &str, source: &str, message: &str) {
     }
     #[cfg(debug_assertions)]
     {
-        eprintln!("[{}] [{}] {}", norm_level, source, message);
+        eprintln!("[{}] [{}] {}", norm_level, redact_identifiers(source), redact_identifiers(message));
     }
 }
 
@@ -172,6 +174,17 @@ pub fn error(source: &str, message: impl AsRef<str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_redact_emails_and_battletags() {
+        let path = std::env::temp_dir().join(format!("hsbuddy-{}.log", uuid::Uuid::new_v4()));
+        let logger = RotatingFileLogger::new(path.clone(), 4096);
+        logger.write_entry("ERROR", "Player#12345", "retry 测试玩家#1234 user+test@example.invalid");
+        let entry = fs::read_to_string(&path).unwrap();
+        assert!(entry.contains("retry"));
+        assert!(!entry.contains("Player") && !entry.contains("测试玩家") && !entry.contains("user+test"));
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_rotating_logger_writes_and_rotates() {

@@ -24,7 +24,7 @@
 
   const initSeq = INITIAL_CFG && typeof INITIAL_CFG.seq === "number" ? INITIAL_CFG.seq : 0;
   const persistedSeq =
-    persistedCfg && typeof persistedCfg.seq === "number" ? persistedCfg.seq : -1;
+    persistedCfg && Number.isSafeInteger(persistedCfg.seq) ? persistedCfg.seq : -1;
   // Only prefer sessionStorage over INITIAL_CFG when it holds a newer runtime update
   // (e.g. theme changed after this WebView was created, before navigating to another article).
   const activeSrc = persistedCfg && persistedSeq > initSeq ? persistedCfg : INITIAL_CFG || {};
@@ -127,10 +127,8 @@
 
   window.__HSBUDDY_NEWS__ = {
     setConfig: function (next) {
-      if (!next || typeof next !== "object") return;
-      if (typeof next.seq === "number") {
-        cfg.seq = next.seq;
-      }
+      if (!next || !Number.isSafeInteger(next.seq) || next.seq <= cfg.seq) return;
+      cfg.seq = next.seq;
       if (typeof next.themeMode === "string") {
         cfg.themeMode = next.themeMode;
       }

@@ -2,7 +2,7 @@ use crate::card_db::CardDb;
 use crate::models::{ActiveSecretGroup, SecretCandidate};
 use std::collections::HashMap;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SecretEngine {
     pub active: Vec<ActiveSecretGroup>,
     spell_school_filters: HashMap<i32, String>,

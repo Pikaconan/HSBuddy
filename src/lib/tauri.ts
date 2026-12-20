@@ -16,6 +16,7 @@ import type {
   FfmpegDetectResult,
   FpsMetrics,
   GameStateSnapshot,
+  GameSummary,
   LogConfigStatus,
   MatchPageResult,
   MatchQueryFilter,
@@ -38,6 +39,24 @@ import type {
   ResolvedDeckCard,
 } from "../types/tracker";
 
+// All windows use the revision committed by SQLite. Within a window keep
+// writes in gesture order, even when a command awaits an embedded webview.
+let latestSettings: AppSettings | undefined;
+let settingsTail = Promise.resolve();
+
+function newest(value: AppSettings) {
+  if (!latestSettings || value.revision >= latestSettings.revision) latestSettings = value;
+  return latestSettings;
+}
+
+function writeSettings(send: () => Promise<AppSettings>) {
+  const result = settingsTail.then(send).then(newest);
+  settingsTail = result.then(() => {}, () => {
+    window.dispatchEvent(new Event("hsbuddy-settings-error"));
+  });
+  return result;
+}
+
 export const api = {
   decodeDeckPreview: (rawText: string) =>
     invoke<DecodedDeckPreview>("decode_deck_preview", { rawText }),
@@ -48,8 +67,9 @@ export const api = {
     invoke<ResolvedDeckCard[]>("resolve_deck_cards", { deckId }),
   deleteDeck: (id: string) => invoke<void>("delete_deck", { id }),
   setActiveDeck: (deckId: string | null) =>
-    invoke<GameStateSnapshot>("set_active_deck", { deckId }),
+    invoke<void>("set_active_deck", { deckId }),
 
+  getGameSummary: () => invoke<GameSummary>("get_game_summary"),
   getGameState: () => invoke<GameStateSnapshot>("get_game_state"),
   listMatches: (limit = 100) => invoke<MatchRecord[]>("list_matches", { limit }),
   queryMatches: (filter: MatchQueryFilter) =>
@@ -66,20 +86,23 @@ export const api = {
       gameFormat: gameFormat ?? null,
     }),
 
-  getSettings: () => invoke<AppSettings>("get_settings"),
+  getPendingWarning: () => invoke<string | null>("get_pending_warning"),
+  getSettings: () => invoke<AppSettings>("get_settings").then(newest),
   patchSettings: (
     patch: Omit<Partial<AppSettings>, "layout"> & {
       layout?: Partial<AppSettings["layout"]>;
     }
-  ) => invoke<AppSettings>("patch_settings", { patch }),
+  ) => writeSettings(() => invoke<AppSettings>("patch_settings", { patch })),
+  manageOverlayProfile: (action: "save" | "replace" | "apply" | "delete", name: string) =>
+    writeSettings(() => invoke<AppSettings>("manage_overlay_profile", { action, name })),
   saveSettings: (settings: AppSettings) =>
-    invoke<AppSettings>("save_settings", { settings }),
+    writeSettings(() => invoke<AppSettings>("save_settings", { settings })),
   getOverlayVisible: () => invoke<boolean>("get_overlay_visible"),
   setOverlayVisible: (visible: boolean) =>
     invoke<boolean>("set_overlay_visible", { visible }),
   isHearthstoneRunning: () => invoke<boolean>("is_hearthstone_running"),
   setOverlayLocked: (locked: boolean) =>
-    invoke<AppSettings>("set_overlay_locked", { locked }),
+    writeSettings(() => invoke<AppSettings>("set_overlay_locked", { locked })),
   setOverlayInteractive: (interactive: boolean) =>
     invoke<void>("set_overlay_interactive", { interactive }),
   copyToClipboard: (text: string) =>
@@ -149,7 +172,7 @@ export const api = {
       rankBracket: rankBracket ?? null,
     }),
   setMulliganRank: (rankBracket: string) =>
-    invoke<AppSettings>("set_mulligan_rank", { rankBracket }),
+    writeSettings(() => invoke<AppSettings>("set_mulligan_rank", { rankBracket })),
   lookupMulliganGuide: (
     deckId: string,
     options?: {
@@ -197,7 +220,7 @@ export const api = {
     }),
   updateBnetAccount: (
     accountId: string,
-    displayName: string,
+    displayName: string | null,
     remark?: string | null,
     region?: string | null
   ) =>
@@ -265,28 +288,29 @@ export const api = {
 
 export function installFrontendErrorLogging(windowTag: string): void {
   window.addEventListener("error", (ev) => {
-    const loc = ev.filename ? ` (${ev.filename}:${ev.lineno}:${ev.colno})` : "";
-    const msg = `${ev.message || "Uncaught error"}${loc}`;
+    const msg = `Uncaught error at line ${ev.lineno}, column ${ev.colno}`;
     void api.writeFrontendLog("ERROR", `${windowTag}-error`, msg);
   });
-  window.addEventListener("unhandledrejection", (ev) => {
-    const reason =
-      ev.reason instanceof Error
-        ? `${ev.reason.message}${ev.reason.stack ? ` | ${ev.reason.stack}` : ""}`
-        : String(ev.reason);
-    void api.writeFrontendLog("ERROR", `${windowTag}-rejection`, reason);
+  window.addEventListener("unhandledrejection", () => {
+    void api.writeFrontendLog("ERROR", `${windowTag}-rejection`, "Unhandled rejection");
   });
 }
 
 export const events = {
+  onGameSummary: (cb: (summary: GameSummary) => void): Promise<UnlistenFn> =>
+    listen<GameSummary>("game-summary-updated", (e) => cb(e.payload), { target: "main" }),
   onGameState: (cb: (snap: GameStateSnapshot) => void): Promise<UnlistenFn> =>
-    listen<GameStateSnapshot>("game-state-updated", (e) => cb(e.payload)),
+    listen<GameStateSnapshot>("game-state-updated", (e) => cb(e.payload), { target: "overlay" }),
   onDecksUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen("decks-updated", () => cb()),
   onMatchesUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen("matches-updated", () => cb()),
   onSettingsUpdated: (cb: (s: AppSettings) => void): Promise<UnlistenFn> =>
-    listen<AppSettings>("overlay-settings-updated", (e) => cb(e.payload)),
+    listen<AppSettings>("overlay-settings-updated", (e) => {
+      if (newest(e.payload) === e.payload) cb(e.payload);
+    }),
+  onPendingWarning: (cb: (message: string | null) => void): Promise<UnlistenFn> =>
+    listen<string | null>("pending-warning", (e) => cb(e.payload), { target: "main" }),
   onCursorPos: (cb: (pos: CursorPosEvent) => void): Promise<UnlistenFn> =>
     listen<CursorPosEvent>("overlay-cursor-pos", (e) => cb(e.payload)),
   onMouseWheel: (cb: (ev: MouseWheelEvent) => void): Promise<UnlistenFn> =>

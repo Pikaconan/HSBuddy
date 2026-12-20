@@ -1,0 +1,11 @@
+pub(crate) mod accounts;
+pub(crate) mod cards;
+pub(crate) mod decks;
+pub(crate) mod diagnostics;
+pub(crate) mod game;
+pub(crate) mod matches;
+pub(crate) mod meta;
+pub(crate) mod news;
+pub(crate) mod overlay;
+pub(crate) mod recordings;
+pub(crate) mod settings;

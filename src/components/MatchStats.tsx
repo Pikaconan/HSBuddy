@@ -21,6 +21,7 @@ import {
   Trash2,
   TrendingUp,
 } from "lucide-react";
+import { MatchupAnalysis } from "./MatchupAnalysis";
 import { api } from "../lib/tauri";
 import {
   CLASS_META,
@@ -37,12 +38,13 @@ import {
 import { ReplayVideoModal, formatBytes, formatTime } from "./ReplayVideoModal";
 
 type FormatFilter = "ALL" | "STANDARD" | "WILD" | "CASUAL" | "OTHER";
-type DateRangeFilter = "ALL" | "TODAY" | "7D";
-type ResultFilter = "ALL" | "WIN" | "LOSS";
+type DateRangeFilter = "ALL" | "TODAY" | "7D" | "30D";
+type ResultFilter = "ALL" | "WIN" | "LOSS" | "TIE";
 type StatsSubTab = "overview" | "matches" | "recordings";
 type RecordingFilter = "ALL" | "PINNED" | "UNLINKED";
 
 interface Props {
+  initialDeck?: { id: string; name: string } | null;
   stats: MatchStatsOverview | null;
   matches: MatchRecord[];
   recorderStatus: RecorderStatus | null;
@@ -71,6 +73,7 @@ function formatDurationMMSS(sec: number): string {
 }
 
 export const MatchStats: React.FC<Props> = ({
+  initialDeck,
   stats: allStats,
   matches,
   recorderStatus,
@@ -78,6 +81,7 @@ export const MatchStats: React.FC<Props> = ({
   maxRecordingCount,
   onRefresh,
 }) => {
+  const top = React.useRef<HTMLDivElement>(null);
   const [formatFilter, setFormatFilter] = useState<FormatFilter>("ALL");
   const [reportDays, setReportDays] = useState<7 | 30>(7);
   const [filteredStats, setFilteredStats] = useState<MatchStatsOverview | null>(allStats);
@@ -86,13 +90,16 @@ export const MatchStats: React.FC<Props> = ({
   const [copiedReport, setCopiedReport] = useState(false);
 
   const [dateRangeFilter, setDateRangeFilter] = useState<DateRangeFilter>("ALL");
-  const [deckFilter, setDeckFilter] = useState<string>("ALL");
+  const [deckFilter, setDeckFilter] = useState(initialDeck ? `id:${initialDeck.id}` : "ALL");
+  const [opponent, setOpponent] = useState("ALL");
+  const [initiative, setInitiative] = useState("ALL");
+  const [pageError, setPageError] = useState(false);
   const [resultFilter, setResultFilter] = useState<ResultFilter>("ALL");
   const [page, setPage] = useState<number>(1);
   const [matchPage, setMatchPage] = useState<MatchPageResult | null>(null);
   const [loadingPage, setLoadingPage] = useState(false);
 
-  const [subTab, setSubTab] = useState<StatsSubTab>("overview");
+  const [subTab, setSubTab] = useState<StatsSubTab>(initialDeck ? "matches" : "overview");
   const [recordingFilter, setRecordingFilter] = useState<RecordingFilter>("ALL");
   const [allRecordings, setAllRecordings] = useState<RecordingListItem[]>([]);
   const [loadingRecordings, setLoadingRecordings] = useState(false);
@@ -108,21 +115,19 @@ export const MatchStats: React.FC<Props> = ({
   const fetchMatchPage = useCallback(async () => {
     const seq = ++matchPageSeqRef.current;
     setLoadingPage(true);
+    setPageError(false);
     try {
-      const now = new Date();
-      const todayStartSec = Math.floor(
-        new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() / 1000
-      );
-      const sinceTs =
-        dateRangeFilter === "TODAY"
-          ? todayStartSec
-          : dateRangeFilter === "7D"
-            ? todayStartSec - 6 * 86400
-            : null;
+      const days = { TODAY: 1, "7D": 7, "30D": 30, ALL: 0 }[dateRangeFilter];
+      const start = new Date();
+      start.setHours(0, 0, 0, 0);
+      start.setDate(start.getDate() - days + 1);
+      const sinceTs = days ? Math.floor(start.getTime() / 1000) : null;
       const res = await api.queryMatches({
         gameFormat: formatFilter === "ALL" ? null : formatFilter,
         deckId: deckFilter === "ALL" ? null : deckFilter,
         result: resultFilter === "ALL" ? null : resultFilter,
+        wentFirst: initiative === "ALL" ? null : initiative === "FIRST",
+        opponentClass: opponent === "ALL" ? null : opponent,
         sinceTs,
         page,
         pageSize: 25,
@@ -132,15 +137,16 @@ export const MatchStats: React.FC<Props> = ({
       if (res.page !== page) {
         setPage(res.page);
       }
-    } catch (e) {
+    } catch {
       if (seq !== matchPageSeqRef.current) return;
-      console.error("Failed to query matches:", e);
+      setMatchPage(null);
+      setPageError(true);
     } finally {
       if (seq === matchPageSeqRef.current) {
         setLoadingPage(false);
       }
     }
-  }, [formatFilter, dateRangeFilter, deckFilter, resultFilter, page]);
+  }, [formatFilter, dateRangeFilter, deckFilter, resultFilter, initiative, opponent, page]);
 
   const fetchAllRecordings = useCallback(async () => {
     const seq = ++recordingsSeqRef.current;
@@ -382,21 +388,30 @@ export const MatchStats: React.FC<Props> = ({
   const maxDailyGames = Math.max(1, ...dailySeries.map((d) => d.totalGames));
 
   const hasActiveMatchFilters =
+    initiative !== "ALL" || opponent !== "ALL" ||
     dateRangeFilter !== "ALL" ||
     resultFilter !== "ALL" ||
     deckFilter !== "ALL" ||
     formatFilter !== "ALL";
 
-  const handleResetMatchFilters = () => {
-    setFormatFilter("ALL");
+  const showRecords = (deck = "ALL", against = "ALL") => {
+    top.current?.scrollIntoView({ block: "start" });
+    setSubTab("matches");
+    setDeckFilter(deck);
+    setOpponent(against);
+    setInitiative("ALL");
     setDateRangeFilter("ALL");
     setResultFilter("ALL");
-    setDeckFilter("ALL");
     setPage(1);
   };
 
+  const handleResetMatchFilters = () => {
+    setFormatFilter("ALL");
+    showRecords();
+  };
+
   return (
-    <div className="space-y-4">
+    <div ref={top} className="space-y-4 scroll-mt-6">
       {/* Top Sub-Tab Bar: Overview / Match Records / Recordings */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)] p-1">
@@ -505,6 +520,7 @@ export const MatchStats: React.FC<Props> = ({
                   type="button"
                   onClick={() => {
                     setFormatFilter(t.id);
+                    setOpponent("ALL");
                     setDeckFilter("ALL");
                     setPage(1);
                   }}
@@ -1037,9 +1053,12 @@ export const MatchStats: React.FC<Props> = ({
               {stats.byDeck.map((d, i) => {
                 const cls = CLASS_META[d.playerClass] ?? CLASS_META.NEUTRAL;
                 return (
-                  <div
+                  <button
                     key={`${d.deckId ?? d.deckName}-${i}`}
-                    className="apple-subtle rounded-xl p-3"
+                    type="button"
+                    title="查看这套牌的对阵分析"
+                    onClick={() => showRecords(d.deckId ? `id:${d.deckId}` : `cls:${d.playerClass}`)}
+                    className="apple-subtle w-full rounded-xl p-3 text-left hover:ring-1 hover:ring-[var(--accent)]"
                   >
                     <div className="flex items-center justify-between text-xs">
                       <div className="flex flex-wrap items-center gap-2">
@@ -1070,7 +1089,7 @@ export const MatchStats: React.FC<Props> = ({
                         style={{ width: `${Math.min(d.winRate, 100)}%` }}
                       />
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -1091,7 +1110,9 @@ export const MatchStats: React.FC<Props> = ({
               {stats.byOpponentClass.map((o) => {
                 const cls = CLASS_META[o.opponentClass] ?? CLASS_META.NEUTRAL;
                 return (
-                  <div key={o.opponentClass} className="apple-subtle rounded-xl p-3">
+                  <button key={o.opponentClass} type="button" title="查看对阵记录"
+                    onClick={() => showRecords("ALL", o.opponentClass.trim().toUpperCase() || "UNKNOWN")}
+                    className="apple-subtle rounded-xl p-3 text-left hover:ring-1 hover:ring-[var(--accent)]">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold" style={{ color: cls.color }}>
                         vs {cls.zh}
@@ -1103,7 +1124,7 @@ export const MatchStats: React.FC<Props> = ({
                     <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
                       {o.wins} 胜 {o.losses} 负
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
@@ -1138,6 +1159,7 @@ export const MatchStats: React.FC<Props> = ({
                     { id: "ALL", label: "全部时间" },
                     { id: "TODAY", label: "今日" },
                     { id: "7D", label: "近7天" },
+                    { id: "30D", label: "近30天" },
                   ] as const
                 ).map((opt) => (
                   <button
@@ -1164,6 +1186,7 @@ export const MatchStats: React.FC<Props> = ({
                     { id: "ALL", label: "全部结果" },
                     { id: "WIN", label: "胜" },
                     { id: "LOSS", label: "负" },
+                    { id: "TIE", label: "平" },
                   ] as const
                 ).map((opt) => (
                   <button
@@ -1184,8 +1207,17 @@ export const MatchStats: React.FC<Props> = ({
                 ))}
               </div>
 
-              {deckOptions.length > 0 && (
+              <select aria-label="先后手" value={initiative}
+                onChange={(e) => { setInitiative(e.target.value); setPage(1); }}
+                className="apple-input rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px]">
+                <option value="ALL">全部先后手</option>
+                <option value="FIRST">先手</option>
+                <option value="COIN">后手</option>
+              </select>
+              {(deckOptions.length > 0 || deckFilter !== "ALL") && (
                 <select
+                  aria-label="战绩卡组"
+                  style={{ maxWidth: "min(18rem, 100%)" }}
                   value={deckFilter}
                   onChange={(e) => {
                     setDeckFilter(e.target.value);
@@ -1194,6 +1226,9 @@ export const MatchStats: React.FC<Props> = ({
                   className="apple-input rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px]"
                 >
                   <option value="ALL">全部卡组</option>
+                  {deckFilter !== "ALL" && !deckOptions.some((opt) => opt.key === deckFilter) && (
+                    <option value={deckFilter}>{initialDeck && deckFilter === `id:${initialDeck.id}` ? initialDeck.name : "所选卡组"}</option>
+                  )}
                   {deckOptions.map((opt) => {
                     const clsZh = CLASS_META[opt.playerClass]?.zh ?? opt.playerClass;
                     const display =
@@ -1225,7 +1260,16 @@ export const MatchStats: React.FC<Props> = ({
             )}
           </div>
 
-          {pagedMatches.length === 0 ? (
+          {!loadingPage && matchPage && (
+            <MatchupAnalysis rows={matchPage.matchups} opponent={opponent}
+              onChoose={(id) => { setOpponent(id); setPage(1); }} />
+          )}
+          {pageError ? (
+            <div role="alert" className="py-6 text-center text-xs text-[var(--text-secondary)]">
+              未能读取对局记录
+              <button type="button" className="ml-2 text-[var(--accent-text)]" onClick={fetchMatchPage}>重试</button>
+            </div>
+          ) : loadingPage ? null : pagedMatches.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-3 py-14 text-center">
               <div className="rounded-2xl bg-[var(--bg-subtle)] p-3 text-[var(--text-tertiary)]">
                 <Swords className="h-5 w-5" />
@@ -1246,7 +1290,7 @@ export const MatchStats: React.FC<Props> = ({
           ) : (
               <>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
+                  <table className="w-full whitespace-nowrap text-left text-xs">
                     <thead className="border-b border-[var(--border)] text-[11px] text-[var(--text-secondary)]">
                       <tr>
                         <th className="py-2 pr-3">结果</th>
@@ -1291,7 +1335,7 @@ export const MatchStats: React.FC<Props> = ({
                               </span>
                             </td>
                             <td className="py-2.5 pr-3">
-                              <span className="font-medium text-[var(--text-primary)]">
+                              <span title={m.deckName || pCls.zh} className="inline-block max-w-36 truncate align-middle font-medium text-[var(--text-primary)]">
                                 {m.deckName || pCls.zh}
                               </span>
                               <span

@@ -17,16 +17,43 @@
     return;
   }
 
-  if (window.__HSBUDDY_META_LOADED__) return;
-
   const INITIAL_CFG = __HSBUDDY_INITIAL_CONFIG__;
+  if (window.__HSBUDDY_META__) {
+    window.__HSBUDDY_META__.setConfig(INITIAL_CFG);
+    return;
+  }
   const INJECTED_CSS = __HSBUDDY_INJECTED_CSS__;
   let rawCardDict = __HSBUDDY_CARD_DICT__ || {};
 
-  const cfg = {
-    enhancedStyle: Boolean(INITIAL_CFG.enhancedStyle),
-    translateZh: Boolean(INITIAL_CFG.translateZh),
-  };
+  const CFG_STORAGE_KEY = "__hsb_meta_cfg_v1";
+  const cfg = { ...INITIAL_CFG };
+
+  function cachedConfig() {
+    try {
+      return JSON.parse(window.sessionStorage.getItem(CFG_STORAGE_KEY));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function acceptConfig(next) {
+    if (!next || !Number.isSafeInteger(next.seq) || next.seq <= cfg.seq ||
+        typeof next.enhancedStyle !== "boolean" || typeof next.translateZh !== "boolean") {
+      return false;
+    }
+    cfg.seq = next.seq;
+    cfg.enhancedStyle = next.enhancedStyle;
+    cfg.translateZh = next.translateZh;
+    return true;
+  }
+
+  function persistConfig() {
+    try {
+      window.sessionStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(cfg));
+    } catch (_) {
+      // Navigation also triggers a native resync if storage is unavailable.
+    }
+  }
 
   // ==================== 1. Cloudflare Challenge Safety Guard ====================
   // Strictly passive: ONLY detect actual Cloudflare challenge interstitials.
@@ -1700,6 +1727,12 @@
   }
 
   function startObserver() {
+    // Two boot scripts can both be waiting for DOMContentLoaded. Reuse the
+    // first observer and its original-text map when the second one fires.
+    if (window.__HSBUDDY_META__) {
+      window.__HSBUDDY_META__.setConfig(INITIAL_CFG);
+      return;
+    }
     // On a Cloudflare challenge page, notify host passively (to surface the WebView for user verification)
     // and exit completely with ZERO DOM/CSS/global footprint.
     if (isCloudflareChallenge()) {
@@ -1707,17 +1740,14 @@
       return;
     }
     notifyCfState(false);
+    acceptConfig(cachedConfig());
+    persistConfig();
     window.__HSBUDDY_META_LOADED__ = true;
     window.__HSBUDDY_META__ = {
       setConfig(next) {
-        if (typeof next.enhancedStyle === "boolean") {
-          cfg.enhancedStyle = next.enhancedStyle;
-        }
-        if (typeof next.translateZh === "boolean") {
-          cfg.translateZh = next.translateZh;
-        }
+        if (isCloudflareChallenge() || !acceptConfig(next)) return;
+        persistConfig();
         applyStyleFlag();
-        if (isCloudflareChallenge()) return;
         if (cfg.translateZh) {
           applyTranslations(document.body);
         } else {
@@ -1741,13 +1771,24 @@
       },
     };
 
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) window.__HSBUDDY_META__.setConfig(cachedConfig());
+    });
     runEnhancements();
     if (!document.documentElement) return;
+    const styleGuard = new MutationObserver(() => {
+      if (!isCloudflareChallenge() &&
+          document.documentElement.classList.contains("hsbuddy-enhanced") !== cfg.enhancedStyle) {
+        applyStyleFlag();
+      }
+    });
+    styleGuard.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
     const observer = new MutationObserver(() => {
       if (isCloudflareChallenge()) {
         document.documentElement.classList.remove("hsbuddy-enhanced");
         notifyCfState(true);
         observer.disconnect();
+        styleGuard.disconnect();
         return;
       }
       scheduleRun();

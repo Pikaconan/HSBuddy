@@ -621,6 +621,14 @@ pub fn detect_cthun_ability_bit(card_id: &str, info: Option<&CardInfo>) -> Optio
             }
         }
     }
+    // Stable IDs also work before the localized card cache has loaded.
+    match card_id {
+        "BE_013t1" => return Some(CTHUN_BIT_WRATH),
+        "BE_013t2" => return Some(CTHUN_BIT_DOMAIN),
+        "BE_013t3" | "BE_013t6" => return Some(CTHUN_BIT_GLARE),
+        "BE_013t4" => return Some(CTHUN_BIT_SERVANTS),
+        _ => {}
+    }
     let cid_u = card_id.to_uppercase();
     if cid_u.contains("CTHUN") {
         if cid_u.contains("WRATH") {

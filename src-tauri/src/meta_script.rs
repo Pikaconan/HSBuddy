@@ -1,18 +1,20 @@
 const META_INJECT_CSS: &str = include_str!("../assets/meta_inject.css");
 const META_INJECT_JS_TEMPLATE: &str = include_str!("../assets/meta_inject.js");
 
-/// Compose the self-contained initialization script injected into the HSGuru child WebView.
-/// Bundles CSS, initial config flags, and the local `enUS -> zhCN` official card-name JSON map.
-pub fn build_initialization_script(
-    enhanced_style: bool,
-    translate_zh: bool,
-    card_dict_json: &str,
-) -> String {
-    let cfg_json = serde_json::json!({
-        "enhancedStyle": enhanced_style,
-        "translateZh": translate_zh,
+/// Allocate the sequence while holding the settings lock, so an older snapshot
+/// cannot be assigned a larger sequence by a delayed WebView callback.
+pub fn config_json(settings: &crate::models::AppSettings) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    serde_json::json!({
+        "seq": SEQ.fetch_add(1, Ordering::Relaxed),
+        "enhancedStyle": settings.meta_enhanced_style,
+        "translateZh": settings.meta_translate_zh,
     })
-    .to_string();
+    .to_string()
+}
+
+pub fn build_initialization_script(cfg_json: &str, card_dict_json: &str) -> String {
     let css_json = serde_json::to_string(META_INJECT_CSS).unwrap_or_else(|_| "\"\"".to_string());
     let dict_literal = if card_dict_json.trim().starts_with('{') {
         card_dict_json
@@ -21,15 +23,15 @@ pub fn build_initialization_script(
     };
 
     META_INJECT_JS_TEMPLATE
-        .replace("__HSBUDDY_INITIAL_CONFIG__", &cfg_json)
+        .replace("__HSBUDDY_INITIAL_CONFIG__", cfg_json)
         .replace("__HSBUDDY_INJECTED_CSS__", &css_json)
         .replace("__HSBUDDY_CARD_DICT__", dict_literal)
 }
 
-pub fn build_set_config_eval(enhanced_style: bool, translate_zh: bool) -> String {
+pub fn build_set_config_eval(cfg_json: &str, card_dict_json: &str) -> String {
+    let fallback_boot = build_initialization_script(cfg_json, card_dict_json);
     format!(
-        "if (window.__HSBUDDY_META__) {{ window.__HSBUDDY_META__.setConfig({{ enhancedStyle: {}, translateZh: {} }}); }}",
-        enhanced_style, translate_zh
+        "if (window.__HSBUDDY_META__) {{ window.__HSBUDDY_META__.setConfig({cfg_json}); }} else {{ {fallback_boot} }}"
     )
 }
 
@@ -43,4 +45,24 @@ pub fn build_set_card_dict_eval(card_dict_json: &str) -> String {
         "if (window.__HSBUDDY_META__) {{ window.__HSBUDDY_META__.setCardDict({}); }}",
         dict_literal
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_and_fallback_use_the_same_versioned_config() {
+        let mut settings = crate::models::AppSettings::default();
+        let first: serde_json::Value = serde_json::from_str(&config_json(&settings)).unwrap();
+        settings.meta_translate_zh = false;
+        let json = config_json(&settings);
+        let next: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(next["seq"].as_u64().unwrap() > first["seq"].as_u64().unwrap());
+        assert_eq!(next["translateZh"], false);
+        let script = build_set_config_eval(&json, "{}");
+        assert!(script.contains(&format!("setConfig({json});")));
+        assert!(script.contains(&format!("const INITIAL_CFG = {json};")));
+        assert!(!script.contains("__HSBUDDY_INITIAL_CONFIG__"));
+    }
 }

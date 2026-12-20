@@ -25,6 +25,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { accountFields, accountLabel, maskedAccountError } from "../lib/bnetPrivacy";
 import { api, events } from "../lib/tauri";
 import type {
   AppSettings,
@@ -84,52 +85,6 @@ function regionMeta(region?: string | null): { label: string; badgeClass: string
     label: "默认区服",
     badgeClass: "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-tertiary)]",
   };
-}
-
-function maskEmailAddress(email: string, masked: boolean): string {
-  const trimmed = email.trim();
-  if (!masked || !trimmed) return trimmed;
-  const atIdx = trimmed.indexOf("@");
-  if (atIdx > 0) {
-    const local = trimmed.slice(0, atIdx);
-    const domain = trimmed.slice(atIdx);
-    if (local.length <= 2) {
-      return `${local[0] ?? "*"}***${domain}`;
-    }
-    return `${local.slice(0, 2)}***${domain}`;
-  }
-  if (trimmed.length <= 3) return `${trimmed[0] ?? "*"}***`;
-  return `${trimmed.slice(0, 2)}***${trimmed.slice(-1)}`;
-}
-
-function defaultDisplayName(_email?: string | null, existingCount = 0): string {
-  return `账号 ${Math.max(0, existingCount) + 1}`;
-}
-
-function formatAccountDisplayName(
-  acc: { displayName: string; accountEmail: string },
-  masked: boolean
-): string {
-  const name = (acc.displayName || "").trim();
-  if (!masked || !name) return name;
-  const email = (acc.accountEmail || "").trim();
-  const atIdx = email.indexOf("@");
-  const local = atIdx > 0 ? email.slice(0, atIdx) : email;
-  if (!local) return name;
-  const lowerName = name.toLowerCase();
-  const lowerEmail = email.toLowerCase();
-  const lowerLocal = local.toLowerCase();
-  // Legacy accounts may have stored the full email or email local-part as default displayName;
-  // mask it consistently whenever privacy masking is enabled so email cannot be reconstructed.
-  if (lowerName === lowerEmail || lowerName === lowerLocal) {
-    return maskEmailAddress(name, true);
-  }
-  if (lowerLocal.length >= 3 && lowerName.includes(lowerLocal)) {
-    const idx = lowerName.indexOf(lowerLocal);
-    const maskedPart = maskEmailAddress(local, true);
-    return `${name.slice(0, idx)}${maskedPart}${name.slice(idx + local.length)}`;
-  }
-  return name;
 }
 
 function formatSwitchTime(tsSec?: number | null): string {
@@ -291,10 +246,7 @@ export const BnetAccountManager: React.FC<Props> = ({
 
   const openSaveCurrentModal = () => {
     const matched = accounts.find((a) => a.id === status?.matchedAccountId);
-    setSaveName(
-      matched?.displayName ||
-        defaultDisplayName(status?.liveState.currentEmail, accounts.length)
-    );
+    setSaveName(matched?.displayName ?? "");
     setSaveRemark(matched?.remark || "");
     setSaveCloseBnet(!effectiveInGame);
     setSaveModalOpen(true);
@@ -305,14 +257,13 @@ export const BnetAccountManager: React.FC<Props> = ({
     setNotice(null);
     try {
       const saved = await api.saveCurrentBnetAccount({
-        displayName: saveName.trim() || null,
-        remark: saveRemark.trim() || null,
+        ...accountFields(maskEmail, saveName, saveRemark),
         closeBnetFirst: saveCloseBnet,
       });
       setSaveModalOpen(false);
       setNotice({
         tone: "success",
-        text: `已保存战网账号「${formatAccountDisplayName(saved, maskEmail)}」（${regionMeta(saved.region).label}）`,
+        text: `已保存战网账号「${accountLabel(saved, accounts, true)}」（${regionMeta(saved.region).label}）`,
       });
       await refreshAll(true);
     } catch (e) {
@@ -333,7 +284,7 @@ export const BnetAccountManager: React.FC<Props> = ({
     try {
       const res = await api.switchBnetAccount(account.id, forceIfHsRunning);
       setPendingHsConfirm(null);
-      const safeLabel = formatAccountDisplayName(account, maskEmail);
+      const safeLabel = accountLabel(account, accounts, true);
       const noticeText = res.alreadyCurrent
         ? `已是当前账号「${safeLabel}」，已为你直接启动战网`
         : `已切换至「${safeLabel}」并正在启动战网`;
@@ -410,20 +361,21 @@ export const BnetAccountManager: React.FC<Props> = ({
   };
 
   const handleConfirmEdit = async () => {
-    if (!editingAccount || !editName.trim()) return;
+    if (!editingAccount || (!maskEmail && !editName.trim())) return;
     setBusyAction("edit");
     setNotice(null);
     try {
+      const fields = accountFields(maskEmail, editName, editRemark);
       const updated = await api.updateBnetAccount(
         editingAccount.id,
-        editName.trim(),
-        editRemark.trim() || null,
+        fields.displayName,
+        fields.remark,
         editRegion
       );
       setEditingAccount(null);
       setNotice({
         tone: "success",
-        text: `已更新账号「${formatAccountDisplayName(updated, maskEmail)}」`,
+        text: `已更新账号「${accountLabel(updated, accounts, true)}」`,
       });
       await refreshAll(true);
     } catch (e) {
@@ -438,7 +390,7 @@ export const BnetAccountManager: React.FC<Props> = ({
     setBusyAction("delete");
     setNotice(null);
     try {
-      const name = formatAccountDisplayName(deletingAccount, maskEmail);
+      const name = accountLabel(deletingAccount, accounts, true);
       await api.deleteBnetAccount(deletingAccount.id);
       setDeletingAccount(null);
       setNotice({ tone: "info", text: `已从列表移除「${name}」（不影响战网本地登录凭证）` });
@@ -479,9 +431,13 @@ export const BnetAccountManager: React.FC<Props> = ({
   const liveEmail = status?.liveState.currentEmail ?? null;
   const liveRegion = status?.liveState.currentRegion?.region ?? "";
   const isAccountLimitReached = accounts.length >= MAX_BNET_ACCOUNTS;
-  const isCurrentMatched = Boolean(status?.matchedAccountId);
+  const currentAccount = accounts.find((a) => a.id === status?.matchedAccountId);
+  const isCurrentMatched = Boolean(currentAccount);
   const canSaveCurrent = !isAccountLimitReached || isCurrentMatched;
   const isCurrentUnsaved = Boolean(liveEmail && !isCurrentMatched);
+  const pathLabel = status?.pathDetect.resolvedPath
+    ? (maskEmail ? "已找到 Battle.net.exe" : status.pathDetect.resolvedPath)
+    : "未检测到 Battle.net.exe，请手动配置";
   const pathDirty = pathDraft.trim() !== (settings?.bnetExePath ?? "").trim();
 
   return (
@@ -526,7 +482,7 @@ export const BnetAccountManager: React.FC<Props> = ({
           <button
             type="button"
             onClick={handleToggleMaskEmail}
-            title={maskEmail ? "当前已脱敏显示邮箱，点击显示明文" : "点击开启邮箱脱敏（防录屏/直播泄露）"}
+            title={maskEmail ? "已隐藏昵称、邮箱、备注和路径，点击显示明文" : "点击开启邮箱脱敏（防录屏/直播泄露）"}
             className="apple-btn-secondary inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium"
           >
             {maskEmail ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
@@ -562,7 +518,7 @@ export const BnetAccountManager: React.FC<Props> = ({
               <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-500" />
             )}
             <div className="space-y-1 min-w-0">
-              <div className="leading-relaxed break-words">{notice.text}</div>
+              <div className="leading-relaxed break-words">{maskEmail && notice.tone === "error" ? maskedAccountError(notice.text) : notice.text}</div>
               {notice.isAdminError && (
                 <div className="text-[11px] opacity-85">
                   排查建议：右键点击桌面右下角任务栏托盘中的「战网」图标 → 选择「退出」，确认彻底关闭后再点一次切换即可。
@@ -627,7 +583,7 @@ export const BnetAccountManager: React.FC<Props> = ({
               {liveEmail ? (
                 <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <span className="truncate text-xs font-semibold font-mono text-[var(--text-primary)] max-w-[175px]">
-                    {maskEmailAddress(liveEmail, maskEmail)}
+                    {!maskEmail ? liveEmail : currentAccount ? accountLabel(currentAccount, accounts, true) : "未保存账号"}
                   </span>
                   {liveRegion && (
                     <span
@@ -670,14 +626,14 @@ export const BnetAccountManager: React.FC<Props> = ({
                 </span>
               </div>
               <div
-                title={status?.pathDetect.resolvedPath || "未检测到 Battle.net.exe"}
+                title={pathLabel}
                 className={`truncate text-xs font-mono ${
                   status?.pathDetect.found
                     ? "text-[var(--text-primary)]"
                     : "text-amber-600 dark:text-amber-400"
                 }`}
               >
-                {status?.pathDetect.resolvedPath || "未检测到 Battle.net.exe，请手动配置"}
+                {pathLabel}
               </div>
             </div>
             <button
@@ -710,6 +666,8 @@ export const BnetAccountManager: React.FC<Props> = ({
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <input
+                  type={maskEmail ? "password" : "text"}
+                  autoComplete="off"
                   value={pathDraft}
                   onChange={(e) => setPathDraft(e.target.value)}
                   placeholder="例如：C:\Program Files (x86)\Battle.net\Battle.net.exe"
@@ -743,7 +701,7 @@ export const BnetAccountManager: React.FC<Props> = ({
                   }`}
                 >
                   {pathDetectPreview.found
-                    ? `探测成功（${pathSourceLabel(pathDetectPreview.source)}）：${pathDetectPreview.resolvedPath}`
+                    ? maskEmail ? "已找到 Battle.net.exe" : `探测成功（${pathSourceLabel(pathDetectPreview.source)}）：${pathDetectPreview.resolvedPath}`
                     : "未能在该路径或常见安装位置找到 Battle.net.exe"}
                 </div>
               )}
@@ -868,7 +826,7 @@ export const BnetAccountManager: React.FC<Props> = ({
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-1.5 min-w-0">
                           <span className="truncate text-sm font-bold text-[var(--text-primary)]">
-                            {formatAccountDisplayName(acc, maskEmail)}
+                            {accountLabel(acc, accounts, maskEmail)}
                           </span>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -892,7 +850,7 @@ export const BnetAccountManager: React.FC<Props> = ({
                     <div className="apple-subtle rounded-xl px-2.5 py-2 space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="truncate font-mono text-[11px] text-[var(--text-primary)]">
-                          {maskEmailAddress(acc.accountEmail, maskEmail)}
+                          {maskEmail ? "邮箱已隐藏" : acc.accountEmail}
                         </span>
                         <button
                           type="button"
@@ -907,7 +865,7 @@ export const BnetAccountManager: React.FC<Props> = ({
                           )}
                         </button>
                       </div>
-                      {acc.remark && (
+                      {!maskEmail && acc.remark && (
                         <div className="text-[11px] text-[var(--text-secondary)] leading-snug break-words">
                           {acc.remark}
                         </div>
@@ -945,7 +903,7 @@ export const BnetAccountManager: React.FC<Props> = ({
                         type="button"
                         disabled={Boolean(busyAction)}
                         onClick={() => handleOpenEdit(acc)}
-                        title="编辑昵称、备注与区服"
+                        title={maskEmail ? "编辑区服" : "编辑昵称、备注与区服"}
                         className="apple-btn-secondary rounded-xl p-1.5 disabled:opacity-40"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
@@ -984,29 +942,34 @@ export const BnetAccountManager: React.FC<Props> = ({
             </div>
 
             <div className="space-y-3 text-xs">
-              <div className="space-y-1">
-                <label className="font-medium text-[var(--text-secondary)]">
-                  账号昵称（用于卡片展示）
-                </label>
-                <input
-                  value={saveName}
-                  onChange={(e) => setSaveName(e.target.value)}
-                  placeholder="例如：国服大号 / 亚服小号（留空默认取邮箱前缀）"
-                  className="apple-input w-full rounded-xl px-3 py-2 text-xs"
-                  autoFocus
-                />
-              </div>
+              {maskEmail ? (
+                <p>脱敏已开启。保存时保留原昵称和备注，新账号使用默认编号。</p>
+              ) : (
+                <>
+                  <div className="space-y-1">
+                    <label className="font-medium text-[var(--text-secondary)]">
+                      账号昵称（用于卡片展示）
+                    </label>
+                    <input
+                      value={saveName}
+                      onChange={(e) => setSaveName(e.target.value)}
+                      placeholder="例如：国服大号 / 亚服小号（留空使用默认编号）"
+                      className="apple-input w-full rounded-xl px-3 py-2 text-xs"
+                      autoFocus
+                    />
+                  </div>
 
-              <div className="space-y-1">
-                <label className="font-medium text-[var(--text-secondary)]">备注（可选）</label>
-                <input
-                  value={saveRemark}
-                  onChange={(e) => setSaveRemark(e.target.value)}
-                  placeholder="例如：标准传说 / 狂野低保"
-                  className="apple-input w-full rounded-xl px-3 py-2 text-xs"
-                />
-              </div>
-
+                  <div className="space-y-1">
+                    <label className="font-medium text-[var(--text-secondary)]">备注（可选）</label>
+                    <input
+                      value={saveRemark}
+                      onChange={(e) => setSaveRemark(e.target.value)}
+                      placeholder="例如：标准传说 / 狂野低保"
+                      className="apple-input w-full rounded-xl px-3 py-2 text-xs"
+                    />
+                  </div>
+                </>
+              )}
               <label className="apple-subtle flex items-start gap-2.5 rounded-xl p-3 cursor-pointer">
                 <input
                   type="checkbox"
@@ -1119,26 +1082,32 @@ export const BnetAccountManager: React.FC<Props> = ({
 
             <div className="space-y-3 text-xs">
               <div className="apple-subtle rounded-xl px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
-                账号：{maskEmailAddress(editingAccount.accountEmail, maskEmail)}
+                {maskEmail ? accountLabel(editingAccount, accounts, true) : editingAccount.accountEmail}
               </div>
-              <div className="space-y-1">
-                <label className="font-medium text-[var(--text-secondary)]">账号昵称</label>
-                <input
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  className="apple-input w-full rounded-xl px-3 py-2 text-xs"
-                  autoFocus
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="font-medium text-[var(--text-secondary)]">备注（可选）</label>
-                <input
-                  value={editRemark}
-                  onChange={(e) => setEditRemark(e.target.value)}
-                  placeholder="例如：标准传说 / 狂野娱乐号"
-                  className="apple-input w-full rounded-xl px-3 py-2 text-xs"
-                />
-              </div>
+              {maskEmail ? (
+                <p>脱敏时仅编辑区服，昵称和备注保持不变。</p>
+              ) : (
+                <>
+                  <div className="space-y-1">
+                    <label className="font-medium text-[var(--text-secondary)]">账号昵称</label>
+                    <input
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      className="apple-input w-full rounded-xl px-3 py-2 text-xs"
+                      autoFocus
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="font-medium text-[var(--text-secondary)]">备注（可选）</label>
+                    <input
+                      value={editRemark}
+                      onChange={(e) => setEditRemark(e.target.value)}
+                      placeholder="例如：标准传说 / 狂野娱乐号"
+                      className="apple-input w-full rounded-xl px-3 py-2 text-xs"
+                    />
+                  </div>
+                </>
+              )}
               <div className="space-y-1">
                 <label className="font-medium text-[var(--text-secondary)]">区服标签</label>
                 <select
@@ -1166,7 +1135,7 @@ export const BnetAccountManager: React.FC<Props> = ({
               </button>
               <button
                 type="button"
-                disabled={!editName.trim() || busyAction === "edit"}
+                disabled={(!maskEmail && !editName.trim()) || busyAction === "edit"}
                 onClick={handleConfirmEdit}
                 className="apple-btn-primary rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-40"
               >
@@ -1183,7 +1152,7 @@ export const BnetAccountManager: React.FC<Props> = ({
           <div className="apple-card w-full max-w-sm rounded-2xl p-5 shadow-2xl space-y-4">
             <div className="space-y-2">
               <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                删除「{formatAccountDisplayName(deletingAccount, maskEmail)}」？
+                删除「{accountLabel(deletingAccount, accounts, maskEmail)}」？
               </h3>
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
                 确认后将从 HSBuddy 的切换列表中移除该记录。

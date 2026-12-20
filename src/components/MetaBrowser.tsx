@@ -45,7 +45,6 @@ interface Props {
   inGame?: boolean;
   onSettingsChanged: (s: AppSettings) => void;
   onDecksChanged: () => void;
-  onActiveDeckChanged: () => void;
 }
 
 type SubTab = "decks" | "meta";
@@ -99,7 +98,6 @@ export const MetaBrowser: React.FC<Props> = ({
   inGame = false,
   onSettingsChanged,
   onDecksChanged,
-  onActiveDeckChanged,
 }) => {
   const webHostRef = useRef<HTMLDivElement | null>(null);
   const [subTab, setSubTab] = useState<SubTab>("decks");
@@ -438,30 +436,15 @@ export const MetaBrowser: React.FC<Props> = ({
     await api.metaBrowserEvalAction("reload").catch(() => {});
   };
 
-  const handleToggleEnhanced = async () => {
-    try {
-      const base = settings ?? (await api.getSettings());
-      const saved = await api.patchSettings({
-        metaEnhancedStyle: !(base.metaEnhancedStyle ?? true),
-      });
+  // Serialize clicks against the latest persisted value, even before React
+  // receives the settings event from the previous click.
+  const toggleQueue = useRef(Promise.resolve());
+  const toggleWebSetting = (field: "metaEnhancedStyle" | "metaTranslateZh") => {
+    toggleQueue.current = toggleQueue.current.then(async () => {
+      const base = await api.getSettings();
+      const saved = await api.patchSettings({ [field]: !(base[field] ?? true) });
       onSettingsChanged(saved);
-      await api.metaBrowserEvalAction("sync_config").catch(() => {});
-    } catch (e) {
-      setErrorMsg(`切换网页净化模式失败：${String(e)}`);
-    }
-  };
-
-  const handleToggleTranslate = async () => {
-    try {
-      const base = settings ?? (await api.getSettings());
-      const saved = await api.patchSettings({
-        metaTranslateZh: !(base.metaTranslateZh ?? true),
-      });
-      onSettingsChanged(saved);
-      await api.metaBrowserEvalAction("sync_config").catch(() => {});
-    } catch (e) {
-      setErrorMsg(`切换翻译开关失败：${String(e)}`);
-    }
+    }).catch((e) => setErrorMsg(`更新网页设置失败：${String(e)}`));
   };
 
   const handleReleaseMemory = async () => {
@@ -491,9 +474,6 @@ export const MetaBrowser: React.FC<Props> = ({
     try {
       await api.metaImportDeck(deck.deckCode, deck.nameZh, setActive);
       onDecksChanged();
-      if (setActive) {
-        onActiveDeckChanged();
-      }
     } catch (e) {
       setErrorMsg(String(e));
     }
@@ -501,7 +481,6 @@ export const MetaBrowser: React.FC<Props> = ({
 
   const handleSetActiveImportedDeck = async (deckId: string) => {
     await api.setActiveDeck(deckId);
-    onActiveDeckChanged();
     setToast({
       kind: "copy",
       title: "已切换为当前追踪卡组",
@@ -813,7 +792,7 @@ export const MetaBrowser: React.FC<Props> = ({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={handleToggleEnhanced}
+              onClick={() => toggleWebSetting("metaEnhancedStyle")}
               title="隐藏广告位、赞助横幅、Cookie 弹窗与冗余页脚并优化滚动条（保留原站配色）"
               className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition ${
                 enhancedStyle
@@ -826,7 +805,7 @@ export const MetaBrowser: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              onClick={handleToggleTranslate}
+              onClick={() => toggleWebSetting("metaTranslateZh")}
               className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 transition ${
                 translateZh
                   ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"

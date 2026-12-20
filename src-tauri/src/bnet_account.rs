@@ -362,7 +362,7 @@ pub fn clear_cookie_files_at(paths: &[PathBuf]) -> Vec<String> {
                     if attempt == 2 {
                         app_log::warn(
                             "bnet",
-                            format!("清理战网登录缓存 Cookie 失败 ({}): {}", path.display(), e),
+                            format!("清理战网登录缓存 Cookie 失败 ({:?})", e.kind()),
                         );
                     } else {
                         std::thread::sleep(Duration::from_millis(300));
@@ -808,10 +808,7 @@ mod platform {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
         cmd.spawn()
             .map_err(|e| format!("启动战网客户端失败 ({}): {}", exe_path.display(), e))?;
-        app_log::info(
-            "bnet",
-            format!("Launched Battle.net client: {}", exe_path.display()),
-        );
+        app_log::info("bnet", "Launched Battle.net client");
         Ok(())
     }
 }

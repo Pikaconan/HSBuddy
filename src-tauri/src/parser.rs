@@ -6,6 +6,7 @@ pub enum PowerEvent {
     CreateGame {
         log_timestamp: Option<String>,
     },
+    ResetGame,
     GameEntity {
         entity_id: i32,
     },
@@ -367,6 +368,10 @@ pub fn parse_power_line(line: &str) -> Option<PowerEvent> {
         return Some(PowerEvent::CreateGame {
             log_timestamp: parse_log_timestamp_token(line),
         });
+    }
+
+    if trimmed == "RESET_GAME" {
+        return Some(PowerEvent::ResetGame);
     }
 
     if trimmed == "BLOCK_END" {

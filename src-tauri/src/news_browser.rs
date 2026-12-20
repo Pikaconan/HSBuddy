@@ -113,6 +113,17 @@ struct NewsRuntimeState {
     idle_since: Option<Instant>,
 }
 
+impl NewsRuntimeState {
+    fn should_release(&mut self, in_game: bool, now: Instant) -> bool {
+        if self.visible && !in_game {
+            self.idle_since = None;
+            return false;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= Duration::from_secs(NEWS_IDLE_RELEASE_SECS)
+    }
+}
+
 static NEWS_RUNTIME: Lazy<Mutex<NewsRuntimeState>> =
     Lazy::new(|| Mutex::new(NewsRuntimeState::default()));
 static NEWS_CREATE_LOCK: Lazy<tokio::sync::Mutex<()>> =
@@ -194,11 +205,11 @@ async fn handle_news_bridge_action(app: AppHandle, action: ParsedNewsBridge) {
 
 fn build_news_config_json(app: &AppHandle) -> String {
     static CFG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = CFG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (theme_mode, news_dark_web) = {
+    let (seq, theme_mode, news_dark_web) = {
         let state = app.state::<AppState>();
         let s = state.settings.lock().unwrap();
-        (s.theme_mode.clone(), s.news_dark_web)
+        let seq = CFG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (seq, s.theme_mode.clone(), s.news_dark_web)
     };
     // For "dark"/"light", pass an explicit boolean. For "system", pass `null` so `news_inject.js`
     // uses WebView2's own `matchMedia('(prefers-color-scheme: dark)')` — avoiding Tauri/Win32
@@ -1151,7 +1162,7 @@ pub async fn eval_news_action(app: &AppHandle, action: &str) -> Result<NewsBrows
             "reload" => "window.location.reload();".to_string(),
             "sync_config" => {
                 let cfg_json = build_news_config_json(app);
-                let fallback_boot = build_news_init_script(app);
+                let fallback_boot = NEWS_INJECT_JS.replace("__HSBUDDY_NEWS_CONFIG__", &cfg_json);
                 format!(
                     "if (window.__HSBUDDY_NEWS__) {{ window.__HSBUDDY_NEWS__.setConfig({}); }} else {{ {} }}",
                     cfg_json, fallback_boot
@@ -1221,16 +1232,7 @@ pub fn tick_idle_release(app: &AppHandle, in_game: bool) {
         return;
     };
 
-    let should_release = {
-        let mut rt = NEWS_RUNTIME.lock().unwrap();
-        if !rt.visible || in_game {
-            let since = *rt.idle_since.get_or_insert_with(Instant::now);
-            since.elapsed() >= Duration::from_secs(NEWS_IDLE_RELEASE_SECS)
-        } else {
-            rt.idle_since = None;
-            false
-        }
-    };
+    let should_release = NEWS_RUNTIME.lock().unwrap().should_release(in_game, Instant::now());
 
     if should_release {
         let _ = wv.close();
@@ -1260,6 +1262,24 @@ pub fn tick_idle_release(app: &AppHandle, in_game: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_release_requires_two_continuous_minutes_hidden_or_in_game() {
+        let mut reader = NewsRuntimeState::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(!reader.should_release(false, start));
+        assert!(!reader.should_release(false, at(119)));
+        assert!(reader.should_release(false, at(120)));
+        reader.visible = true;
+        assert!(!reader.should_release(false, at(121)));
+        assert!(!reader.should_release(true, at(122)));
+        assert!(!reader.should_release(true, at(241)));
+        assert!(reader.should_release(true, at(242)));
+        assert!(!reader.should_release(false, at(243)));
+        reader.visible = false;
+        assert!(!reader.should_release(false, at(244)));
+    }
 
     #[test]
     fn test_parse_blizzard_news_html() {

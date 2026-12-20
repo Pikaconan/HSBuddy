@@ -1,14 +1,14 @@
 use crate::card_db::CardDb;
 use crate::deck_code::{decode_deck_string, extract_deck_code};
 use crate::meta_script::{
-    build_initialization_script, build_set_card_dict_eval, build_set_config_eval,
+    build_initialization_script, build_set_card_dict_eval, build_set_config_eval, config_json,
 };
 use crate::models::{
     class_display_zh, default_meta_last_url, Deck, MetaActionToast, MetaArchetypeItem,
     MetaBrowserStatus, MetaDeckItem, MetaDecksSnapshot, MetaTierSnapshot, MulliganCardStat,
     MulliganGuide, MulliganLookupResult, ResolvedDeckCard, SideboardGroup,
 };
-use crate::{app_data_root, resolve_deck_hero_class, AppState};
+use crate::{app_data_root, deck_support::resolve_deck_hero_class, AppState};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Deserialize;
@@ -429,9 +429,12 @@ pub fn decode_mulligan_snapshot_payload(
         .cards
         .into_iter()
         .filter(|c| c.d > 0)
-        .map(|c| {
+        .filter_map(|c| {
             let info = card_db.get_by_dbf(c.d);
-            MulliganCardStat {
+            if info.is_some_and(|i| crate::models::is_coin_card(&i.card_id, Some(i))) {
+                return None;
+            }
+            Some(MulliganCardStat {
                 dbf_id: c.d,
                 card_id: info
                     .map(|i| i.card_id.clone())
@@ -448,7 +451,7 @@ pub fn decode_mulligan_snapshot_payload(
                 not_drawn_samples: c.ns,
                 kept_impact: c.k,
                 kept_samples: c.ks,
-            }
+            })
         })
         .collect();
 
@@ -1317,35 +1320,19 @@ pub async fn import_meta_deck(
 
     let deck_id = deck.id.clone();
 
-    let in_game_locked = state.game_state.lock().unwrap().in_game;
-    let actually_activated = set_active && !in_game_locked;
-
-    if actually_activated {
-        let updated_settings = {
-            let mut s = state.settings.lock().unwrap();
-            s.active_deck_id = Some(deck_id.clone());
-            let storage_guard = state.storage.lock();
-            if let Ok(storage) = storage_guard {
-                let _ = storage.save_settings(&s);
-            }
-            s.clone()
-        };
-        let snap = {
-            let db = state.card_db.read().await;
-            let mut gs = state.game_state.lock().unwrap();
-            gs.set_active_deck(Some(deck));
-            gs.snapshot(&db)
-        };
-        let _ = app.emit("overlay-settings-updated", &updated_settings);
-        let _ = app.emit("game-state-updated", &snap);
-    }
+    let actually_activated = if set_active {
+        let db = state.card_db.read().await;
+        state.try_track(app, &db, Some(&deck_id))?
+    } else {
+        false
+    };
 
     let _ = app.emit("decks-updated", ());
     let toast = MetaActionToast {
         kind: "import".to_string(),
         title: if actually_activated {
             format!("已导入并设为追踪《{}》", final_name)
-        } else if set_active && in_game_locked {
+        } else if set_active {
             format!("已导入《{}》（对局中暂未切换追踪）", final_name)
         } else if updated_existing {
             format!("已更新卡组《{}》", final_name)
@@ -1354,7 +1341,7 @@ pub async fn import_meta_deck(
         },
         message: if actually_activated {
             "对局开始后右侧浮窗将自动追踪该套牌".to_string()
-        } else if set_active && in_game_locked {
+        } else if set_active {
             "卡组已保存至卡组库；为保证战绩归属准确，请在本局结束后切换追踪卡组".to_string()
         } else {
             "已静默保存至卡组库，可继续浏览或一键设为当前追踪卡组".to_string()
@@ -2131,14 +2118,14 @@ pub async fn sync_meta_webview(
     }
 
     // Lazy creation (either visible or hidden off-screen for native card mode)
-    let (target_url_str, enhanced_style, translate_zh) = {
+    let (target_url_str, initial_config) = {
         let s = state.settings.lock().unwrap();
         let u = if s.meta_last_url.trim().is_empty() {
             default_meta_last_url()
         } else {
             s.meta_last_url.clone()
         };
-        (u, s.meta_enhanced_style, s.meta_translate_zh)
+        (u, config_json(&s))
     };
 
     let parsed_url = Url::parse(&target_url_str)
@@ -2151,7 +2138,7 @@ pub async fn sync_meta_webview(
         .try_read()
         .map(|db| db.en_to_zh_names_json())
         .unwrap_or_else(|_| "{}".to_string());
-    let init_script = build_initialization_script(enhanced_style, translate_zh, &card_dict_json);
+    let init_script = build_initialization_script(&initial_config, &card_dict_json);
     let data_dir = app_data_root(app).join("meta_webview");
     let _ = std::fs::create_dir_all(&data_dir);
 
@@ -2163,6 +2150,17 @@ pub async fn sync_meta_webview(
     let builder = WebviewBuilder::new(META_WEBVIEW_LABEL, WebviewUrl::External(parsed_url))
         .data_directory(data_dir)
         .initialization_script(&init_script)
+        .on_page_load(|wv, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                && is_hsguru_page_url(payload.url())
+            {
+                // The startup script is fixed at WebView creation. A different
+                // origin or disabled sessionStorage needs the current settings.
+                tauri::async_runtime::spawn(async move {
+                    let _ = sync_meta_config(&wv);
+                });
+            }
+        })
         .on_navigation(move |url| {
             if let Some(action) = parse_hsbuddy_action(url) {
                 let app_clone = app_for_nav.clone();
@@ -2182,11 +2180,10 @@ pub async fn sync_meta_webview(
                     let changed = {
                         let mut s = st.settings.lock().unwrap();
                         if s.meta_last_url != url_str {
-                            s.meta_last_url = url_str.clone();
-                            let cloned = s.clone();
-                            let storage_guard = st.storage.lock();
-                            if let Ok(storage) = storage_guard {
-                                let _ = storage.save_settings(&cloned);
+                            let mut next = s.clone();
+                            next.meta_last_url = url_str.clone();
+                            if st.storage.lock().unwrap().commit_settings(&mut s, next).is_err() {
+                                crate::app_log::warn("meta", "Could not save last navigation");
                             }
                             true
                         } else {
@@ -2236,11 +2233,9 @@ pub async fn navigate_meta_webview(
     {
         let state = app.state::<AppState>();
         let mut s = state.settings.lock().unwrap();
-        s.meta_last_url = clean_url.clone();
-        let storage_guard = state.storage.lock();
-        if let Ok(storage) = storage_guard {
-            let _ = storage.save_settings(&s);
-        }
+        let mut next = s.clone();
+        next.meta_last_url = clean_url.clone();
+        state.storage.lock().unwrap().commit_settings(&mut s, next)?;
     }
     if let Some(wv) = app.get_webview(META_WEBVIEW_LABEL) {
         wv.navigate(parsed).map_err(|e| e.to_string())?;
@@ -2249,12 +2244,19 @@ pub async fn navigate_meta_webview(
     get_status(app).await
 }
 
+fn sync_meta_config(wv: &tauri::Webview) -> tauri::Result<()> {
+    let state = wv.state::<AppState>();
+    let cfg = config_json(&state.settings.lock().unwrap());
+    let dict = state
+        .card_db
+        .try_read()
+        .map(|db| db.en_to_zh_names_json())
+        .unwrap_or_else(|_| "{}".to_string());
+    wv.eval(build_set_config_eval(&cfg, &dict))
+}
+
 pub async fn eval_meta_action(app: &AppHandle, action: &str) -> Result<MetaBrowserStatus, String> {
     let state = app.state::<AppState>();
-    let (enhanced, translate) = {
-        let s = state.settings.lock().unwrap();
-        (s.meta_enhanced_style, s.meta_translate_zh)
-    };
     if let Some(wv) = app.get_webview(META_WEBVIEW_LABEL) {
         let js = match action {
             "back" => "window.history.back();".to_string(),
@@ -2263,17 +2265,8 @@ pub async fn eval_meta_action(app: &AppHandle, action: &str) -> Result<MetaBrows
             "extract" => "if (window.__HSBUDDY_META__) { window.__HSBUDDY_META__.extractNow(); }"
                 .to_string(),
             "sync_config" => {
-                let dict_json = state
-                    .card_db
-                    .try_read()
-                    .map(|db| db.en_to_zh_names_json())
-                    .unwrap_or_else(|_| "{}".to_string());
-                let fallback_boot = build_initialization_script(enhanced, translate, &dict_json);
-                format!(
-                    "if (window.__HSBUDDY_META__) {{ {} }} else {{ {} }}",
-                    build_set_config_eval(enhanced, translate),
-                    fallback_boot
-                )
+                sync_meta_config(&wv).map_err(|e| e.to_string())?;
+                return get_status(app).await;
             }
             "sync_dict" => {
                 let json = state
@@ -2609,6 +2602,7 @@ mod tests {
             "cm": "all",
             "opp": "ALL",
             "cards": [
+                { "d": 1746, "m": 9.0, "ms": 500, "ks": 0, "rs": 0 },
                 { "d": 315, "m": -1.5, "ms": 400, "k": -1.2, "ks": 120, "r": 0.4, "rs": 900 },
                 { "d": 69620, "m": 4.2, "ms": 5653, "k": 4.2, "ks": 5600, "r": 1.1, "rs": 4000 }
             ]
@@ -2654,6 +2648,7 @@ mod tests {
             .iter()
             .take(12) // 24 / 30 overlap (>= 22 threshold)
             .map(|c| ResolvedDeckCard {
+                is_coin: false,
                 dbf_id: c.dbf_id,
                 card_id: format!("C_{}", c.dbf_id),
                 name: format!("Card {}", c.dbf_id),

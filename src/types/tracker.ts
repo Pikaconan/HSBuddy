@@ -38,6 +38,7 @@ export interface CardInfo {
 }
 
 export interface ResolvedDeckCard {
+  isCoin?: boolean;
   dbfId: number;
   cardId: string;
   name: string;
@@ -151,6 +152,10 @@ export interface ActiveSecretGroup {
   candidates: SecretCandidate[];
 }
 
+export type GameSummary = Pick<
+  GameStateSnapshot, "inGame" | "activeDeckId" | "suggestedDeckId" | "suggestedDeckName"
+>;
+
 export interface GameStateSnapshot {
   inGame: boolean;
   scene: string;
@@ -186,8 +191,6 @@ export interface GameStateSnapshot {
   playerReadyAttack: number;
   opponentBoardAttack: number;
   opponentReadyAttack?: number;
-  opponentHasTaunt?: boolean;
-  playerHasTaunt?: boolean;
   activeSecrets: ActiveSecretGroup[];
   lastEvent: string;
   deckStatus?: DeckStatusSummary;
@@ -268,6 +271,8 @@ export interface MatchQueryFilter {
   deckName?: string | null;
   result?: string | null;
   sinceTs?: number | null;
+  opponentClass?: string | null;
+  wentFirst?: boolean | null;
   page?: number;
   pageSize?: number;
 }
@@ -280,7 +285,18 @@ export interface MatchDeckOption {
   count: number;
 }
 
+export interface MatchupBreakdown {
+  opponentClass: string;
+  games: number;
+  wins: number;
+  losses: number;
+  firstGames: number;
+  firstWins: number;
+  durationSec: number;
+}
+
 export interface MatchPageResult {
+  matchups: MatchupBreakdown[];
   items: MatchRecord[];
   totalCount: number;
   page: number;
@@ -449,6 +465,17 @@ export type ThemeMode = "system" | "light" | "dark";
 export type OverlayThemeMode = "dark" | "light" | "follow";
 
 export interface AppSettings {
+  favoriteDeckIds?: string[];
+  layoutEpoch?: number;
+  overlayProfiles?: Array<{
+    name: string;
+    layout: OverlayLayout;
+    overlayTheme: OverlayThemeMode;
+    overlayScale: number;
+    overlayOpacity: number;
+    overlayBlur: number;
+  }>;
+  revision: number;
   locale: string;
   themeMode?: ThemeMode;
   overlayTheme?: OverlayThemeMode;

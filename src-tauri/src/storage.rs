@@ -1,7 +1,7 @@
 use crate::models::{
     AppSettings, BnetAccount, ClassMatchupStat, DailyReportItem, DailyReportOverview, Deck,
     DeckCardEntry, DeckStatSummary, DurationSummary, FormatStatSummary, HourlyStatItem,
-    MatchDeckOption, MatchPageResult, MatchQueryFilter, MatchRecord, MatchStatsOverview,
+    MatchDeckOption, MatchPageResult, MatchQueryFilter, MatchRecord, MatchStatsOverview, MatchupBreakdown,
     MulliganCardStat, MulliganGuide, NewsFeedSnapshot, NewsItem, RecordingInfo, RecordingListItem,
     SessionSummary, TurnMarker,
 };
@@ -40,6 +40,10 @@ pub fn compute_deck_signature(hero_class: &str, format: u32, cards: &[DeckCardEn
     out
 }
 
+mod migrations;
+#[cfg(test)]
+mod migration_tests;
+
 pub struct Storage {
     conn: Connection,
 }
@@ -47,182 +51,22 @@ pub struct Storage {
 impl Storage {
     pub fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建数据库目录失败：{e}"))?;
         }
-        let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let storage = Self { conn };
-        storage.init_schema()?;
-        Ok(storage)
+        let mut conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+        conn.busy_timeout(std::time::Duration::from_secs(3))
+            .map_err(|e| e.to_string())?;
+        migrations::migrate(&mut conn)?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| e.to_string())?;
+        Ok(Self { conn })
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, String> {
-        let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
-        let storage = Self { conn };
-        storage.init_schema()?;
-        Ok(storage)
-    }
-
-    fn init_schema(&self) -> Result<(), String> {
-        self.conn
-            .execute_batch(
-                "
-                CREATE TABLE IF NOT EXISTS decks (
-                    id          TEXT PRIMARY KEY,
-                    name        TEXT NOT NULL,
-                    hero_class  TEXT NOT NULL,
-                    format      INTEGER NOT NULL,
-                    deck_code   TEXT NOT NULL,
-                    cards_json  TEXT NOT NULL,
-                    created_at  INTEGER NOT NULL,
-                    updated_at  INTEGER NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS matches (
-                    id              TEXT PRIMARY KEY,
-                    deck_id         TEXT REFERENCES decks(id) ON DELETE SET NULL,
-                    deck_name       TEXT,
-                    player_class    TEXT NOT NULL,
-                    opponent_class  TEXT NOT NULL,
-                    opponent_name   TEXT,
-                    game_format     TEXT NOT NULL,
-                    result          TEXT NOT NULL,
-                    went_first      INTEGER NOT NULL,
-                    turns           INTEGER NOT NULL,
-                    duration_sec    INTEGER NOT NULL,
-                    played_at       INTEGER NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS settings (
-                    key         TEXT PRIMARY KEY,
-                    value_json  TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS recordings (
-                    id              TEXT PRIMARY KEY,
-                    match_id        TEXT REFERENCES matches(id) ON DELETE SET NULL,
-                    file_path       TEXT NOT NULL,
-                    file_size_bytes INTEGER NOT NULL,
-                    duration_sec    REAL NOT NULL,
-                    width           INTEGER NOT NULL,
-                    height          INTEGER NOT NULL,
-                    fps             INTEGER NOT NULL,
-                    has_audio       INTEGER NOT NULL,
-                    pinned          INTEGER NOT NULL DEFAULT 0,
-                    compressed      INTEGER NOT NULL DEFAULT 0,
-                    markers_json    TEXT NOT NULL DEFAULT '[]',
-                    created_at      INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_recordings_match_id ON recordings(match_id);
-                CREATE INDEX IF NOT EXISTS idx_recordings_created_at ON recordings(created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_matches_played_at ON matches(played_at DESC);
-
-                CREATE TABLE IF NOT EXISTS mulligan_guides (
-                    source_key      TEXT NOT NULL,
-                    format          INTEGER NOT NULL,
-                    rank_bracket    TEXT NOT NULL DEFAULT 'diamond_to_legend',
-                    coin_mode       TEXT NOT NULL,
-                    opponent_class  TEXT NOT NULL,
-                    deck_id_num     TEXT,
-                    archetype       TEXT,
-                    source_url      TEXT NOT NULL,
-                    cards_json      TEXT NOT NULL,
-                    fetched_at      INTEGER NOT NULL,
-                    PRIMARY KEY (source_key, format, rank_bracket, coin_mode, opponent_class)
-                );
-                CREATE INDEX IF NOT EXISTS idx_mulligan_source ON mulligan_guides(source_key, format);
-
-                CREATE TABLE IF NOT EXISTS bnet_accounts (
-                    id                  TEXT PRIMARY KEY,
-                    account_email       TEXT NOT NULL,
-                    display_name        TEXT NOT NULL,
-                    remark              TEXT,
-                    region              TEXT NOT NULL DEFAULT '',
-                    login_address       TEXT,
-                    login_tassadar      TEXT,
-                    sort_order          INTEGER NOT NULL DEFAULT 0,
-                    last_switched_at    INTEGER,
-                    created_at          INTEGER NOT NULL,
-                    updated_at          INTEGER NOT NULL
-                );
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_bnet_accounts_email_region
-                    ON bnet_accounts(lower(account_email), upper(region));
-                CREATE INDEX IF NOT EXISTS idx_bnet_accounts_sort
-                    ON bnet_accounts(sort_order ASC, last_switched_at DESC, updated_at DESC);
-
-                CREATE TABLE IF NOT EXISTS news_cache (
-                    source      TEXT PRIMARY KEY,
-                    source_url  TEXT NOT NULL,
-                    fetch_mode  TEXT NOT NULL DEFAULT 'http',
-                    items_json  TEXT NOT NULL,
-                    updated_at  INTEGER NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS deleted_match_recording_intents (
-                    match_id          TEXT PRIMARY KEY,
-                    delete_recording  INTEGER NOT NULL DEFAULT 0,
-                    created_at        INTEGER NOT NULL
-                );
-                ",
-            )
-            .map_err(|e| e.to_string())?;
-        // Backwards-compatible migrations for existing databases
-        let _ = self
-            .conn
-            .execute("ALTER TABLE decks ADD COLUMN hsguru_deck_id TEXT", []);
-        let _ = self
-            .conn
-            .execute("ALTER TABLE decks ADD COLUMN hsguru_archetype TEXT", []);
-        let _ = self
-            .conn
-            .execute("ALTER TABLE decks ADD COLUMN deck_signature TEXT", []);
-        // Migrate legacy mulligan_guides (without rank_bracket in PRIMARY KEY) seamlessly
-        let has_rank_col: bool = {
-            let mut stmt = self
-                .conn
-                .prepare("PRAGMA table_info(mulligan_guides)")
-                .map_err(|e| e.to_string())?;
-            let names: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))
-                .map_err(|e| e.to_string())?
-                .filter_map(Result::ok)
-                .collect();
-            names.iter().any(|n| n == "rank_bracket")
-        };
-        if !has_rank_col {
-            self.conn
-                .execute_batch(
-                    "
-                    CREATE TABLE mulligan_guides_v2 (
-                        source_key      TEXT NOT NULL,
-                        format          INTEGER NOT NULL,
-                        rank_bracket    TEXT NOT NULL DEFAULT 'diamond_to_legend',
-                        coin_mode       TEXT NOT NULL,
-                        opponent_class  TEXT NOT NULL,
-                        deck_id_num     TEXT,
-                        archetype       TEXT,
-                        source_url      TEXT NOT NULL,
-                        cards_json      TEXT NOT NULL,
-                        fetched_at      INTEGER NOT NULL,
-                        PRIMARY KEY (source_key, format, rank_bracket, coin_mode, opponent_class)
-                    );
-                    INSERT INTO mulligan_guides_v2 (
-                        source_key, format, rank_bracket, coin_mode, opponent_class,
-                        deck_id_num, archetype, source_url, cards_json, fetched_at
-                    )
-                    SELECT source_key, format, 'diamond_to_legend', coin_mode, opponent_class,
-                           deck_id_num, archetype, source_url, cards_json, fetched_at
-                    FROM mulligan_guides;
-                    DROP TABLE mulligan_guides;
-                    ALTER TABLE mulligan_guides_v2 RENAME TO mulligan_guides;
-                    CREATE INDEX IF NOT EXISTS idx_mulligan_source ON mulligan_guides(source_key, format, rank_bracket);
-                    ",
-                )
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        let mut conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+        migrations::migrate(&mut conn)?;
+        Ok(Self { conn })
     }
 
     pub fn upsert_deck(&self, deck: &Deck) -> Result<(), String> {
@@ -696,6 +540,29 @@ impl Storage {
         Ok((None, false))
     }
 
+    pub(crate) fn delete_deck_with_preferences(
+        &self,
+        id: &str,
+        settings: &mut AppSettings,
+        clear_active: bool,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        self.delete_deck(id)?;
+        let mut current = settings.clone();
+        let mut next = current.clone();
+        if clear_active {
+            next.active_deck_id = None;
+        }
+        next.favorite_deck_ids.retain(|saved| saved != id);
+        self.commit_settings(&mut current, next)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        *settings = current;
+        Ok(())
+    }
+
     pub fn delete_deck(&self, id: &str) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM decks WHERE id = ?1", params![id])
@@ -704,7 +571,11 @@ impl Storage {
     }
 
     pub fn insert_match(&self, record: &MatchRecord) -> Result<(), String> {
-        let _ = self.clear_deleted_match_intent(&record.id);
+        // Deterministic IDs are replayed on reconnect and after restarting.
+        // A previously deleted match must stay deleted, including during retry.
+        if self.get_deleted_match_intent(&record.id)?.is_some() {
+            return Ok(());
+        }
         self.conn
             .execute(
                 "INSERT INTO matches (
@@ -781,14 +652,24 @@ impl Storage {
         }
     }
 
-    pub fn clear_deleted_match_intent(&self, match_id: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "DELETE FROM deleted_match_recording_intents WHERE match_id = ?1",
-                params![match_id],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+    pub(crate) fn delete_match_with_intent(&self, id: &str, delete_files: bool) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        self.record_deleted_match_intent(id, delete_files)?;
+        let sql = if delete_files {
+            "DELETE FROM recordings WHERE match_id = ?1"
+        } else {
+            "UPDATE recordings SET match_id = NULL WHERE match_id = ?1"
+        };
+        tx.execute(sql, [id]).map_err(|e| e.to_string())?;
+        self.delete_match(id)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn match_exists(&self, id: &str) -> Result<bool, String> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM matches WHERE id = ?1)",
+            [id], |row| row.get(0),
+        ).map_err(|e| e.to_string())
     }
 
     fn list_all_matches_for_stats(
@@ -960,14 +841,7 @@ impl Storage {
         //   let SQLite/error propagate so the retry queue can re-link once the parent match recovers!
         let effective_match_id: Option<String> = match rec.match_id {
             Some(ref mid) => {
-                let parent_exists: bool = self
-                    .conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM matches WHERE id = ?1)",
-                        params![mid],
-                        |row| Ok(row.get::<_, i32>(0)? != 0),
-                    )
-                    .map_err(|e| e.to_string())?;
+                let parent_exists = self.match_exists(mid)?;
                 if parent_exists {
                     Some(mid.clone())
                 } else {
@@ -1302,7 +1176,7 @@ impl Storage {
                     };
                     let label = if name_counts.get(&base_label).copied().unwrap_or(0) > 1 {
                         if let Some(ref id) = clean_id {
-                            let short = &id[..id.len().min(6)];
+                            let short: String = id.chars().take(6).collect();
                             format!("{} (#{})", base_label, short)
                         } else {
                             format!("{} (未绑定)", base_label)
@@ -1364,19 +1238,62 @@ impl Storage {
             sql_params.push(SqlValue::Text(dname.to_string()));
         }
 
-        let where_sql = if where_clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", where_clauses.join(" AND "))
-        };
+        if let Some(first) = filter.went_first {
+            where_clauses.push("(went_first != 0) = ?".to_string());
+            sql_params.push(SqlValue::Integer(i64::from(first)));
+        }
 
-        let count_sql = format!("SELECT COUNT(*) FROM matches {}", where_sql);
-        let total_count: usize = self
-            .conn
-            .query_row(&count_sql, params_from_iter(sql_params.iter()), |row| {
-                Ok(row.get::<_, i64>(0)?.max(0) as usize)
+        // Group before filtering by opponent so the user can compare and switch
+        // opponents. Count and page the selected group using the same conditions.
+        let conditions = |parts: &[String]| {
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", parts.join(" AND "))
+            }
+        };
+        let opponent_key = "COALESCE(NULLIF(UPPER(TRIM(opponent_class)), ''), 'UNKNOWN')";
+        let group_sql = format!(
+            "SELECT {opponent_key}, COUNT(*), SUM(result = 'WIN'),
+                    SUM(result = 'LOSS'), SUM(went_first != 0),
+                    SUM(went_first != 0 AND result = 'WIN'), SUM(MAX(duration_sec, 0))
+             FROM matches {} GROUP BY {opponent_key}
+             ORDER BY COUNT(*) DESC, {opponent_key}",
+            conditions(&where_clauses)
+        );
+        let mut groups = self.conn.prepare(&group_sql).map_err(|e| e.to_string())?;
+        let matchups = groups
+            .query_map(params_from_iter(sql_params.iter()), |row| {
+                Ok(MatchupBreakdown {
+                    opponent_class: row.get(0)?,
+                    games: row.get(1)?,
+                    wins: row.get(2)?,
+                    losses: row.get(3)?,
+                    first_games: row.get(4)?,
+                    first_wins: row.get(5)?,
+                    duration_sec: row.get(6)?,
+                })
             })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
+        let opponent = filter
+            .opponent_class
+            .as_deref()
+            .map(|cls| cls.trim().to_ascii_uppercase())
+            .filter(|cls| !cls.is_empty() && cls != "ALL");
+        let total_count: usize = if let Some(cls) = opponent {
+            let count = matchups
+                .iter()
+                .find(|m| m.opponent_class == cls)
+                .map_or(0, |m| m.games);
+            where_clauses.push(format!("{opponent_key} = ?"));
+            sql_params.push(SqlValue::Text(cls));
+            count
+        } else {
+            matchups.iter().map(|m| m.games).sum()
+        };
+        let where_sql = conditions(&where_clauses);
 
         let total_pages = if total_count == 0 {
             1
@@ -1436,6 +1353,7 @@ impl Storage {
         }
 
         Ok(MatchPageResult {
+            matchups,
             items,
             total_count,
             page,
@@ -1982,6 +1900,21 @@ impl Storage {
         }
     }
 
+    /// Caller holds the application settings mutex. Publish only a durable snapshot.
+    pub(crate) fn commit_settings(
+        &self,
+        current: &mut AppSettings,
+        mut next: AppSettings,
+    ) -> Result<AppSettings, String> {
+        if next.revision != current.revision {
+            return Err("设置已在其他窗口更新，请刷新后重试".into());
+        }
+        next.revision = current.revision.checked_add(1).ok_or("设置版本号异常")?;
+        self.save_settings(&next)?;
+        *current = next.clone();
+        Ok(next)
+    }
+
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
         let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
         self.conn
@@ -2162,7 +2095,7 @@ impl Storage {
     pub fn update_bnet_account_meta(
         &self,
         id: &str,
-        display_name: &str,
+        display_name: Option<&str>,
         remark: Option<&str>,
         region: Option<&str>,
         updated_at: i64,
@@ -2179,18 +2112,19 @@ impl Storage {
                 self.find_bnet_account_by_email_region(&existing.account_email, &next_region)?
             {
                 if conflict.id != id {
-                    return Err(format!(
-                        "已存在相同邮箱且区服为 {} 的账号「{}」",
-                        if next_region.is_empty() { "默认" } else { &next_region },
-                        conflict.display_name
-                    ));
+                    return Err("已存在相同邮箱和区服的账号".to_string());
                 }
             }
         }
-        let clean_remark = remark
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        // A masked edit only changes the region. Resolve hidden fields from the
+        // latest row while the storage lock is held.
+        let (name, clean_remark) = match display_name {
+            Some(name) => (
+                name.trim(),
+                remark.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            ),
+            None => (existing.display_name.as_str(), existing.remark),
+        };
         self.conn
             .execute(
                 "UPDATE bnet_accounts
@@ -2199,7 +2133,7 @@ impl Storage {
                      region = ?3,
                      updated_at = ?4
                  WHERE id = ?5",
-                params![display_name.trim(), clean_remark, next_region, updated_at, id],
+                params![name, clean_remark, next_region, updated_at, id],
             )
             .map_err(|e| e.to_string())?;
         self.get_bnet_account(id)?
@@ -2403,6 +2337,169 @@ mod tests {
         settings.overlay_opacity = 0.65;
         storage.save_settings(&settings).unwrap();
         assert!((storage.load_settings().overlay_opacity - 0.65).abs() < 0.001);
+    }
+
+    fn sample_decks() -> Storage {
+        let storage = Storage::open_in_memory().unwrap();
+        for id in ["a", "b"] {
+            storage
+                .upsert_deck(&Deck {
+                    id: id.into(),
+                    name: "同名套牌".into(),
+                    hero_class: "MAGE".into(),
+                    format: 2,
+                    deck_code: format!("AAE_{id}"),
+                    cards: Vec::new(),
+                    created_at: 1,
+                    updated_at: 1,
+                    hsguru_deck_id: None,
+                    hsguru_archetype: None,
+                })
+                .unwrap();
+        }
+        storage
+    }
+
+    #[test]
+    fn matchup_breakdown_uses_all_pages_and_intersecting_filters() {
+        let storage = sample_decks();
+        for n in 0..126 {
+            storage
+                .insert_match(&MatchRecord {
+                    id: format!("sample-{n}"),
+                    deck_id: Some(if n == 125 { "b" } else { "a" }.into()),
+                    deck_name: Some("同名套牌".into()),
+                    player_class: "MAGE".into(),
+                    opponent_class: if n < 120 { "HUNTER" } else { "DRUID" }.into(),
+                    opponent_name: None,
+                    game_format: "STANDARD".into(),
+                    result: ["WIN", "LOSS", "TIE"][n % 3].into(),
+                    went_first: n % 2 == 0,
+                    turns: 5,
+                    duration_sec: 90,
+                    played_at: 1000 + n as i64,
+                    recording: None,
+                })
+                .unwrap();
+        }
+        let mut filter = MatchQueryFilter {
+            game_format: Some("standard".into()),
+            deck_id: Some("id:a".into()),
+            opponent_class: Some("hunter".into()),
+            page: Some(99),
+            ..Default::default()
+        };
+        let page = storage.query_matches(&filter).unwrap();
+        assert_eq!(
+            (page.total_count, page.page, page.items.len()),
+            (120, 5, 20)
+        );
+        assert!(page.items.iter().all(|m| m.opponent_class == "HUNTER"));
+        let group = &page.matchups[0];
+        assert_eq!((group.games, group.wins, group.losses), (120, 40, 40));
+        assert_eq!(
+            (group.first_games, group.first_wins, group.duration_sec),
+            (60, 20, 10800)
+        );
+        assert_eq!(page.matchups[1].games, 5);
+        filter.since_ts = Some(1100);
+        filter.went_first = Some(false);
+        filter.result = Some("TIE".into());
+        let page = storage.query_matches(&filter).unwrap();
+        assert_eq!((page.total_count, page.page), (4, 1));
+        assert!(page
+            .items
+            .iter()
+            .all(|m| !m.went_first && m.result == "TIE"));
+        filter.opponent_class = Some("NONE".into());
+        let empty = storage.query_matches(&filter).unwrap();
+        assert!(empty.items.is_empty() && empty.total_count == 0 && !empty.matchups.is_empty());
+    }
+
+    #[test]
+    fn legacy_settings_keep_layout_and_tracking_on_upgrade() {
+        let mut old = AppSettings::default();
+        old.layout.turn_timer.x = 321.0;
+        old.active_deck_id = Some("a".into());
+        let mut json = serde_json::to_value(old).unwrap();
+        for key in ["layoutEpoch", "overlayProfiles", "favoriteDeckIds"] {
+            json.as_object_mut().unwrap().remove(key);
+        }
+        let upgraded: AppSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(upgraded.layout.turn_timer.x, 321.0);
+        assert_eq!(upgraded.active_deck_id.as_deref(), Some("a"));
+        assert!(upgraded.favorite_deck_ids.is_empty() && upgraded.overlay_profiles.is_empty());
+        assert_eq!(upgraded.layout_epoch, 0);
+    }
+
+    #[test]
+    fn removing_a_favorite_preserves_unrelated_tracking_and_history() {
+        let storage = sample_decks();
+        storage
+            .insert_match(&MatchRecord {
+                id: "old".into(),
+                deck_id: Some("a".into()),
+                deck_name: Some("同名套牌".into()),
+                player_class: "MAGE".into(),
+                opponent_class: "DRUID".into(),
+                opponent_name: None,
+                game_format: "STANDARD".into(),
+                result: "WIN".into(),
+                went_first: false,
+                turns: 3,
+                duration_sec: 60,
+                played_at: 1500,
+                recording: None,
+            })
+            .unwrap();
+        let mut settings = AppSettings {
+            favorite_deck_ids: vec!["a".into(), "b".into()],
+            active_deck_id: Some("b".into()),
+            ..Default::default()
+        };
+        storage.save_settings(&settings).unwrap();
+        // Fail the settings write after DELETE. Neither the foreign key nor favorites should change.
+        storage
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_settings BEFORE INSERT ON settings
+             BEGIN SELECT RAISE(ABORT, 'test'); END;",
+            )
+            .unwrap();
+        assert!(storage
+            .delete_deck_with_preferences("a", &mut settings, false)
+            .is_err());
+        assert!(storage.get_deck("a").unwrap().is_some());
+        assert_eq!(settings.favorite_deck_ids, ["a", "b"]);
+        assert_eq!(
+            storage.list_matches(1).unwrap()[0].deck_id.as_deref(),
+            Some("a")
+        );
+        storage
+            .conn
+            .execute_batch("DROP TRIGGER reject_settings;")
+            .unwrap();
+        storage
+            .delete_deck_with_preferences("a", &mut settings, false)
+            .unwrap();
+        let loaded = storage.load_settings();
+        assert_eq!(loaded.favorite_deck_ids, ["b"]);
+        assert!(storage.get_deck("a").unwrap().is_none());
+        assert!(storage.get_deck("b").unwrap().is_some());
+        let unbound = storage
+            .query_matches(&MatchQueryFilter {
+                deck_id: Some("cls:MAGE".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unbound.matchups[0].wins, 1);
+        assert_eq!(unbound.items[0].id, "old");
+        assert_eq!(loaded.active_deck_id.as_deref(), Some("b"));
+        storage
+            .delete_deck_with_preferences("b", &mut settings, true)
+            .unwrap();
+        assert!(storage.load_settings().favorite_deck_ids.is_empty());
+        assert!(settings.active_deck_id.is_none());
     }
 
     #[test]
@@ -2806,11 +2903,23 @@ mod tests {
 
         // Update metadata + touch switched + delete
         let edited = storage
-            .update_bnet_account_meta("bnet-us-1", "美服狂野号", Some("狂野低保"), Some("EU"), 1_700_000_400)
+            .update_bnet_account_meta("bnet-us-1", Some("美服狂野号"), Some("狂野低保"), Some("EU"), 1_700_000_400)
             .unwrap();
         assert_eq!(edited.display_name, "美服狂野号");
         assert_eq!(edited.remark.as_deref(), Some("狂野低保"));
         assert_eq!(edited.region, "EU");
+
+        let masked = storage
+            .update_bnet_account_meta(&edited.id, None, None, Some("KR"), 1_700_000_401)
+            .unwrap();
+        assert_eq!(masked.display_name, edited.display_name);
+        assert_eq!(masked.remark, edited.remark);
+        assert_eq!(masked.region, "KR");
+        let conflict = storage
+            .update_bnet_account_meta(&edited.id, None, None, Some("CN"), 1_700_000_402)
+            .unwrap_err();
+        assert!(!conflict.contains(&saved.display_name));
+        assert!(!conflict.contains(&saved.account_email));
 
         storage.touch_bnet_account_switched("bnet-cn-1", 1_700_000_500).unwrap();
         assert_eq!(
@@ -2918,6 +3027,10 @@ mod tests {
         storage.insert_match(&m1).unwrap();
         storage.unlink_recordings_for_match(&m1.id).unwrap();
         storage.delete_match(&m1.id).unwrap();
+        // A delayed retry or same-session log replay must not resurrect a deleted match.
+        storage.insert_match(&m1).unwrap();
+        assert!(storage.list_matches(10).unwrap().is_empty());
+        assert_eq!(storage.get_deleted_match_intent(&m1.id).unwrap(), Some(false));
         storage.insert_recording(&mk_rec("rec-keep", Some(&m1.id))).unwrap();
         let saved_keep = storage.get_recording("rec-keep").unwrap().unwrap();
         assert_eq!(saved_keep.match_id, None);

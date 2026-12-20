@@ -9,7 +9,9 @@
 ### 1. 实时透明浮窗与智能显隐
 - **双向卡牌追踪**：右侧追踪我方剩余牌库、手牌、已打出（含衍生牌）与抽牌概率；左侧追踪对手职业、手牌来源（起手留牌 / 抽牌 / 衍生 / 回手 / 复制 / 硬币）、费用与 Buff 变化、**对手已知牌库（对局开始时效果牌等）**及已打出卡牌，支持一键复制对手战网 ID。
 - **坟场与牌库秩序**：内置坟场标签页（阵亡随从 / 已施放法术 / 弃牌 / 爆牌四分类）、探底及「波涛形塑」等牌库顶/底秩序记忆、牛头人酋长/奇利亚斯备牌分组，以及宇宙卡组重复牌预警。
+- **回溯追踪**：识别出牌撤销，按回溯后的完整日志恢复手牌来源与入手回合，撤销该次出牌和衍生牌记录。
 - **实时场攻计算器**：独立敌我场攻浮窗，准确区分休眠、冻结、突袭/冲锋、风怒、发射台与本回合可攻击状态；当前行动方回合排除睡眠随从并随每次攻击动态更新。
+- **浮窗方案**：在「系统设置 → 透明浮窗与性能监测」中保存、应用、覆盖或删除命名方案。方案包含面板位置、浮窗主题、缩放、不透明度、模糊度与记牌功能开关。拖动后先按 Esc 保存位置，切换方案时保留锁定状态、录屏设置和当前追踪卡组。
 - **场景自适应与防遮挡**：自动跟随炉石窗口位置并仅在对局场景显示，切出游戏自动隐藏；仅在游戏运行时允许解锁浮窗拖拽，解锁后自动切至游戏画面避免其他窗口遮挡。
 
 ### 2. 起手留牌建议（HSGuru / 驴子网联动）
@@ -19,7 +21,7 @@
 ### 3. 回合计时与标准机制计数器
 - **动态回合倒计时**：独立区分换牌阶段与正式对局各回合时长，临近烧绳自动高亮提醒。
 - **竖向双列机制计数器**（整合于回合计时浮窗下方，我方/敌方分列排布，悬停查看详情）：
-  - **克苏恩**：追踪 4 项技能完成度（愤怒 / 领域 / 凝视 / 仆从）及具体效果说明与累计触发次数。
+  - **克苏恩**：追踪 4 项技能完成度（愤怒 / 领域 / 凝视 / 仆从）及具体效果说明与累计触发次数。兼容本体的技能使用标签，未用完技能时不把克苏恩本体计入可打脸场攻。
   - **兆示**：追踪累计兆示次数与 1 阶（2 次）/ 满阶（4 次）升级状态，支持双倍/三倍战吼递进统计。
   - **死亡之翼减费**：追踪奥卓克希昂递进减费与手牌中实时 `COST` 校准。
   - **灌注 / 延系提醒 / 亚煞极随从法力（仅牌库含亚煞极时显示）/ 疲劳伤害提示**。
@@ -35,6 +37,8 @@
 
 ### 6. 战绩统计、卡组库与环境卡组
 - **多维度战绩复盘与录像管理**：支持后端全量条件筛选与分页浏览，按标准 / 狂野 / 休闲模式统计总胜率、先后手胜率、各卡组与各职业对阵胜率、每日趋势日报与连续上分统计，并提供独立录像管理入口。
+- **对阵分析**：从卡组库点击「对阵分析」，或在战绩总览中点击卡组、对手职业，进入对局记录。可组合模式、日期、卡组、先后手、结果与对手职业筛选。胜率按筛选后的全部页计算，平局计入总局数。职业按钮展示其他条件相同时各职业的表现。
+- **卡组整理**：按名称、职业或代码搜索，按模式过滤，收藏常用套牌，并可按名称或对局数排序。删除卡组需二次确认，历史对局保留并归入未绑定分组。
 - **卡组库体验优化**：套牌详情支持悬停预览卡牌立绘与效果、代码旁一键复制、对局中锁定防误切追踪卡组，以及后台静默识别剪贴板卡组代码（不打断当前页面）。
 - **内嵌环境卡组（HSGuru / 驴子网）**：隔离式内嵌 WebView 同步驴子网热门卡组与环境排行，提供全中文原生卡片视图、最低样本量筛选、一键复制卡组代码及直接入库追踪，也支持随时切回原网页查看。
 
@@ -43,7 +47,7 @@
 - **极致省内存与深色同步**：三家列表均由 Rust 纯 HTTP 直连，**仅看列表 0 额外 WebView 内存占用**；点击文章再按需拉起共享底座子 WebView 阅读，深色模式下自动同步三站网页深色阅读（图片保原色，支持顶部一键开关），切页保留进度，离开页面或进入对局 2 分钟自动销毁释放内存（也支持手动一键释放）。
 
 ### 8. 战网账号快速切换（个人双号）
-- **免密切换与安全边界**：仅通过安全读写战网官方 `Battle.net.config`（不存储密码、不读取内存、首次修改自动备份为 `.hsbuddy.bak`），支持个人自有账号最多保存 **2 个**（支持同邮箱国服与国际服分别保存）、自动区服同步、邮箱脱敏展示、炉石运行中安全确认与「登录新账号」自动清理战网登录态。
+- **免密切换与安全边界**：仅通过安全读写战网官方 `Battle.net.config`（不存储密码、不读取内存、首次修改自动备份为 `.hsbuddy.bak`），支持个人自有账号最多保存 **2 个**（支持同邮箱国服与国际服分别保存）、自动区服同步、昵称与邮箱等信息脱敏展示、炉石运行中安全确认与「登录新账号」自动清理战网登录态。
 
 ### 9. 极简外观、单实例与日志诊断
 - **全局浅色 / 深色 / 随系统主题**：主窗口与 Windows 原生标题栏联动换肤，透明浮窗支持独立浅色/深色/跟随主界面设置。
@@ -67,15 +71,25 @@ hsbuddy/
 ├── src/                        # 前端 React + TypeScript
 │   ├── App.tsx                 # 主窗口布局、主题切换与首次启动引导
 │   ├── components/             # 卡组库、环境卡组、最新资讯、战绩统计、战网账号、回放播放器、系统设置
-│   ├── overlay/                # 透明游戏浮窗独立入口与渲染逻辑（含起手留牌建议浮窗）
+│   ├── overlay/                # 浮窗入口、牌库与对手面板、计时和场攻、发现池、留牌建议、悬停预览
 │   ├── lib/                    # Tauri 命令/事件封装、留牌文案与段位工具、主题工具
 │   └── types/                  # TypeScript 数据类型定义
 ├── src-tauri/                  # 后端 Rust
 │   ├── src/
-│   │   ├── lib.rs              # Tauri 命令注册、后台监听与窗口同步循环
+│   │   ├── lib.rs              # 启动与退出、应用状态、Tauri 命令注册
+│   │   ├── commands/           # 按功能划分的 Tauri 命令
+│   │   ├── background/         # 卡库加载、对局轮询与录屏调度、浮窗跟随、剪贴板监听
+│   │   ├── deck_support.rs     # 卡组职业判定与导入预览
+│   │   ├── game_updates.rs     # 主窗口对局摘要与追踪切换
+│   │   ├── pending.rs          # 战绩与录像的待写入队列、异常恢复和文件清理重试
+│   │   ├── recording_session.rs # 录屏收尾和战绩关联
+│   │   ├── recording_files.rs  # 录像文件删除与保留策略
+│   │   ├── replay.rs           # 本地录像回放协议与分段读取
 │   │   ├── app_log.rs          # 自动轮转本地运行日志与 Panic 持久化
 │   │   ├── parser.rs           # Power.log 事件解析器
-│   │   ├── game_state.rs       # 对局状态机（牌库/手牌/对手已知牌库/坟场/场攻/断线重连）
+│   │   ├── game_state.rs       # 对局事件、职业锁定、区域迁移和断线重连
+│   │   ├── game_state/         # 回溯处理、牌库与场攻计算、浮窗快照
+│   │   ├── overlay_profiles.rs # 命名浮窗方案与布局切换
 │   │   ├── counters.rs         # 标准模式机制计数器引擎
 │   │   ├── secret_engine.rs    # 奥秘候选与动作排除引擎
 │   │   ├── discover_pool.rs    # 发现池规则与候选推理
@@ -104,24 +118,67 @@ hsbuddy/
 
 ### 环境要求
 - **操作系统**：Windows 10 / 11（x64）
-- **Node.js**：18+
+- **Node.js**：推荐 24（前端测试需支持直接加载 TypeScript 的 Node.js 22.18+）
 - **Rust**：1.77+（含 MSVC 工具链）
 - **WebView2 Runtime**（Windows 11 默认自带）
 
 ### 安装依赖与启动开发模式
-```bash
-npm install
-npm run tauri dev
+```powershell
+npm.cmd ci
+npm.cmd run tauri dev
 ```
 
-### 运行后端单元测试
-```bash
-cargo test --manifest-path src-tauri/Cargo.toml
+### 运行测试与构建检查
+
+推送到 `main` 和提交 PR 时，[Windows CI](.github/workflows/ci.yml) 会运行以下检查。网页测试使用 Playwright Core 和已安装的 Chrome，在独立临时环境中加载离线样例。使用 Edge 时可在 PowerShell 中先设置 `$env:HSBUDDY_TEST_BROWSER = "msedge"`。
+
+```powershell
+npm.cmd run check:inject
+npm.cmd test
+npm.cmd run build
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
+
+具备 Windows GPU 硬件编码环境时，可在 Rust 测试命令末尾追加 `-- --include-ignored`，同时验证 H.264 和 HEVC。
+
+### 复测对局更新开销（Windows）
+
+在项目根目录运行下列命令。第一条使用合成事件依次模拟换牌、密集出牌、局内空闲和重连结算，将快照写入 `src-tauri/target/game-updates.json`。第二条通过离线模拟的 Tauri 接口向两个实际 React 界面回放数据，统计对局更新次数、JSON 字节数与 React 提交次数。
+
+```powershell
+cargo run --locked --release --manifest-path src-tauri/Cargo.toml --example game_updates
+node tests/measure-game-updates.mjs
+```
+
+要对比录屏开启时的开销，在第一条命令末尾加 `-- --record` 再运行两条命令。录屏源为基准程序自身的 720p 离屏测试窗口，成功结束后删除临时视频。原生程序输出快照生成耗时 P95、单核等效 CPU 占用和采样工作集峰值。读数只覆盖基准进程，实际游戏和 WebView2 负载需要另测。
+
+### 复测高动态录屏与音画同步（Windows）
+
+`av_sync` 在其他应用后方创建 1280×720 测试窗口，绘制 60 Hz 运动图案和二进制帧号。录制只针对该窗口和自身进程。加 `--tone` 会播放低音量提示音，默认无提示音。每次录制都在 `src-tauri/target/` 下生成独立 MP4，不写入个人录像库。
+
+```powershell
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml --example av_sync
+src-tauri/target/release/examples/av_sync.exe --seconds 12 --tone --source-only
+src-tauri/target/release/examples/av_sync.exe --seconds 12 --tone
+src-tauri/target/release/examples/av_sync.exe --seconds 12 --tone --hevc
+```
+
+时长可选 6 到 600 之间的偶数秒。第一条测试只运行图案和音频，后两条测试指定 H.264 和 HEVC。以输出中的实际编码器为准。CPU 百分比按单核计算，工作集每秒采样一次，两者均包含测试源本身。
+
+可选的离线分析脚本需要 Python 和 PyAV。以下命令分析最新一份合成录像，PyAV 仅安装在构建目录内。
+
+```powershell
+python -m pip install --only-binary=:all: --target src-tauri/target/av-check av
+$env:PYTHONPATH = 'src-tauri/target/av-check'
+$clip = Get-ChildItem src-tauri/target/av-*.mp4 | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+python tests/check-av.py $clip.FullName --tone
+```
+
+分析无提示音的录像时去掉 `--tone`。可用 `--min-unique-fps` 和 `--max-offset-ms` 设置本机验收阈值。正偏差表示声音晚于画面，测量包含测试音播放链路的延迟。源帧号缺失可能来自绘制调度、窗口合成或采集，需和编码器丢帧计数分开看。
 
 ### 打包 Windows Release 绿色单文件
-```bash
-npm run tauri build
+```powershell
+npm.cmd run tauri build -- --no-bundle
 ```
 当前开发预览阶段默认仅输出绿色免安装单文件：
 - 可执行文件：`src-tauri/target/release/hsbuddy.exe`（下载/复制后双击即可运行）
@@ -135,6 +192,7 @@ HSBuddy（包含绿色单文件版 `hsbuddy.exe`）**不会在程序所在目录
 | 目录 | 触发时机 | 说明 |
 | :--- | :--- | :--- |
 | `%LocalAppData%\com.hsbuddy.tracker\` | 启动即生成 | SQLite 数据库（`hsbuddy.db`）、运行日志（`logs\hsbuddy.log`）、卡牌与词典缓存（`cache\`）、内置浏览器数据（`EBWebView\`、`meta_webview\`） |
+| `%LocalAppData%\com.hsbuddy.tracker\pending_persist_queue.json` | 写入或清理需重试时 | 待处理战绩和录像信息。处理完成后自动清理，损坏的队列保留为 `pending_persist_queue.invalid-*` |
 | `%UserProfile%\Videos\HSBuddy\` | 仅开启录屏并打对局时生成 | 对局 `.mp4` 录像文件（若在设置中修改了录像目录，则位于自定义目录） |
 | `%LocalAppData%\Blizzard\Hearthstone\` | 仅点击「一键配置炉石日志」时写入 | 合并写入炉石官方 `log.config`（首次修改前自动备份原文件为 `log.config.hsbuddy.bak`） |
 | `%AppData%\Battle.net\` | 仅使用「战网账号切换」时修改 | 更新战网 `Battle.net.config` 的登录列表与区服字段（首次修改前自动备份原文件为 `Battle.net.config.hsbuddy.bak`） |

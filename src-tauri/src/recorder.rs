@@ -1,3 +1,6 @@
+#[cfg(any(windows, test))]
+mod audio_clock;
+
 use crate::models::{FfmpegDetectResult, FpsMetrics, RecorderStatus, TurnMarker};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -123,9 +126,15 @@ pub fn parse_http_range(range_header: &str, total_len: u64) -> Option<(u64, u64)
     if total_len == 0 {
         return None;
     }
-    let spec = range_header.trim().strip_prefix("bytes=")?;
-    let first_range = spec.split(',').next()?.trim();
-    let (start_s, end_s) = first_range.split_once('-')?;
+    let (unit, spec) = range_header.trim().split_once('=')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (start_s, end_s) = spec.trim().split_once('-')?;
+    // The replay endpoint only supports a single inclusive byte range.
+    if !start_s.bytes().chain(end_s.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
 
     if start_s.is_empty() {
         // Suffix byte range: `-N` => last N bytes
@@ -975,6 +984,7 @@ pub fn bgra_to_nv12(
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use super::audio_clock::{time_hns, AudioClock, SAMPLE_RATE as AUDIO_SAMPLE_RATE};
     use super::{bgra_to_nv12, FpsTracker, QualityPreset, RecorderInitInfo, VideoCodec};
     use std::mem::{size_of, ManuallyDrop};
     use std::path::Path;
@@ -1144,7 +1154,19 @@ mod platform {
         }
     }
 
-    const AUDIO_SAMPLE_RATE: u32 = 48_000;
+    // WASAPI returns the QPC position of the first PCM sample in 100 ns units.
+    fn qpc_hns() -> Option<i128> {
+        use windows::Win32::System::Performance::{
+            QueryPerformanceCounter, QueryPerformanceFrequency,
+        };
+        let (mut frequency, mut ticks) = (0, 0);
+        unsafe {
+            QueryPerformanceFrequency(&mut frequency).ok()?;
+            QueryPerformanceCounter(&mut ticks).ok()?;
+        }
+        (ticks as i128 * 10_000_000).checked_div(frequency as i128)
+    }
+
     const AUDIO_CHANNELS: u16 = 2;
     const AUDIO_BITS_PER_SAMPLE: u16 = 16;
     const AUDIO_BLOCK_ALIGN: u16 = AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8); // 4
@@ -2299,7 +2321,9 @@ mod platform {
         };
 
         // 3. Start dedicated MTA audio capture thread for WASAPI Process Loopback
-        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let (audio_tx, audio_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(128);
+        let epoch = Arc::new(std::sync::OnceLock::<(Instant, Option<i128>)>::new());
+        let audio_epoch = epoch.clone();
         let (audio_ready_tx, audio_ready_rx) = mpsc::channel::<bool>();
         let audio_stop_flag = Arc::new(AtomicBool::new(false));
         let audio_stop_clone = audio_stop_flag.clone();
@@ -2310,7 +2334,7 @@ mod platform {
             match try_init_process_loopback(pid) {
                 Ok(ac) => {
                     let _ = audio_ready_tx.send(true);
-                    let mut chunk = Vec::with_capacity(AUDIO_AVG_BYTES_PER_SEC as usize / 20);
+                    let mut clock = AudioClock::default();
                     while !main_stop_for_audio.load(Ordering::Relaxed)
                         && !audio_stop_clone.load(Ordering::Relaxed)
                     {
@@ -2326,32 +2350,52 @@ mod platform {
                             let mut data_ptr = std::ptr::null_mut();
                             let mut num_frames = 0u32;
                             let mut flags = 0u32;
+                            let mut packet_qpc = 0;
                             let res = unsafe {
                                 ac.capture_client.GetBuffer(
                                     &mut data_ptr,
                                     &mut num_frames,
                                     &mut flags,
                                     None,
-                                    None,
+                                    Some(&mut packet_qpc),
                                 )
                             };
                             if res.is_err() {
                                 break;
                             }
-                            let byte_len = (num_frames as usize) * (AUDIO_BLOCK_ALIGN as usize);
-                            if byte_len > 0 {
-                                chunk.clear();
-                                if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                                    || data_ptr.is_null()
+                            // Drain pre-roll while the encoder is being negotiated, but never
+                            // encode it. A full channel must not move later audio earlier.
+                            if let Some((origin, base)) = audio_epoch.get() {
+                                use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR;
+                                let packet_time = base
+                                    .filter(|_| {
+                                        packet_qpc != 0
+                                            && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32
+                                                == 0
+                                    })
+                                    .map(|qpc| packet_qpc as i128 - qpc);
+                                let elapsed = (origin.elapsed().as_nanos() / 100) as i128;
+                                if let Some((start, trim)) =
+                                    clock.place(packet_time, elapsed, num_frames)
                                 {
-                                    chunk.resize(byte_len, 0u8);
-                                } else {
-                                    let slice = unsafe {
-                                        std::slice::from_raw_parts(data_ptr, byte_len)
+                                    let align = AUDIO_BLOCK_ALIGN as usize;
+                                    let len = (num_frames as usize - trim) * align;
+                                    let pcm = if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0
+                                        || data_ptr.is_null()
+                                    {
+                                        vec![0; len]
+                                    } else {
+                                        // trim is strictly smaller than the acquired frame count.
+                                        unsafe {
+                                            std::slice::from_raw_parts(
+                                                data_ptr.add(trim * align),
+                                                len,
+                                            )
+                                        }
+                                        .to_vec()
                                     };
-                                    chunk.extend_from_slice(slice);
+                                    let _ = audio_tx.try_send((start, pcm));
                                 }
-                                let _ = audio_tx.try_send(chunk.clone());
                             }
                             let _ = unsafe { ac.capture_client.ReleaseBuffer(num_frames) };
                         }
@@ -2598,17 +2642,32 @@ mod platform {
 
             let drain_audio = |written: &mut u64| {
                 if let Some(a_idx) = audio_stream_idx {
-                    while let Ok(pcm) = audio_rx.try_recv() {
-                        let frames = (pcm.len() / (AUDIO_BLOCK_ALIGN as usize)) as u64;
-                        if frames == 0 {
-                            continue;
+                    while let Ok((start, pcm)) = audio_rx.try_recv() {
+                        let frames = (pcm.len() / AUDIO_BLOCK_ALIGN as usize) as u64;
+                        // Preserve small capture/queue gaps as silence. For a long
+                        // suspend, jump directly to the new timestamp instead.
+                        if start > *written && start - *written <= AUDIO_SAMPLE_RATE as u64 {
+                            let silence =
+                                vec![0; (start - *written) as usize * AUDIO_BLOCK_ALIGN as usize];
+                            let _ = write_sample(
+                                &writer,
+                                a_idx,
+                                &silence,
+                                time_hns(*written),
+                                time_hns(start) - time_hns(*written),
+                            );
                         }
-                        let ts_hns = ((*written as u128) * 10_000_000u128
-                            / (AUDIO_SAMPLE_RATE as u128)) as i64;
-                        let dur_hns = ((frames as u128) * 10_000_000u128
-                            / (AUDIO_SAMPLE_RATE as u128)) as i64;
-                        if write_sample(&writer, a_idx, &pcm, ts_hns, dur_hns.max(1)).is_ok() {
-                            *written += frames;
+                        let end = start + frames;
+                        if write_sample(
+                            &writer,
+                            a_idx,
+                            &pcm,
+                            time_hns(start),
+                            time_hns(end) - time_hns(start),
+                        )
+                        .is_ok()
+                        {
+                            *written = end;
                         }
                     }
                 }
@@ -2871,6 +2930,9 @@ mod platform {
             return Err(msg);
         }
 
+        let start_instant = Instant::now();
+        let _ = epoch.set((start_instant, qpc_hns()));
+
         // Notify caller that recording started successfully; if caller already timed out
         // or cancelled (`stop_flag` set or `init_tx` receiver dropped), abort cleanly without capturing!
         if stop_flag.load(Ordering::SeqCst)
@@ -2900,7 +2962,6 @@ mod platform {
         // 6. Event-Driven High-FPS Capture Loop
         //    Primary: Full-GPU Zero-Copy (WGC -> D3D11 VideoProcessor NV12 -> VRAM Pool -> MF DXGI Surface)
         //    Fallback: Ping-Pong GPU Staging -> CPU MemoryBuffer (auto-engaged if DXGI unavailable)
-        let start_instant = Instant::now();
         let frame_interval = Duration::from_secs_f64(1.0 / (fps as f64));
         // Drift-free accumulator so 160Hz/144Hz sources sample cleanly at 60.0fps instead of locking to 160/3=53.3fps
         let mut next_accept_time = start_instant;

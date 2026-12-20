@@ -193,6 +193,20 @@ fn update_tail_fingerprint(fp: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+// Report counts only. A damaged line can still contain player data.
+fn report_invalid_lines(count: usize) {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static INVALID: Mutex<(Option<Instant>, usize)> = Mutex::new((None, 0));
+    if let Ok(mut stats) = INVALID.lock() {
+        stats.1 = stats.1.saturating_add(count);
+        if stats.0.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+            crate::app_log::warn("log_watcher", format!("Skipped {} invalid UTF-8 lines", stats.1));
+            *stats = (Some(Instant::now()), 0);
+        }
+    }
+}
+
 /// Incrementally reads complete `\n`-terminated lines from `path`, detecting both
 /// in-place truncation (`end_pos < offset`) and equal-or-longer in-place replacement
 /// (via a 32-byte boundary fingerprint). Transient 0-byte `end_pos` reads do NOT reset
@@ -219,43 +233,48 @@ fn read_tail_lines(
         let fp_len = tail_fingerprint.len() as u64;
         if *offset >= fp_len && file.seek(SeekFrom::Start(*offset - fp_len)).is_ok() {
             let mut check = vec![0u8; tail_fingerprint.len()];
-            if file.read_exact(&mut check).is_err() || check != *tail_fingerprint {
-                was_reset = true;
+            if file.read_exact(&mut check).is_err() {
+                return (Vec::new(), false, false);
             }
+            was_reset = check != *tail_fingerprint;
         } else {
-            was_reset = true;
+            return (Vec::new(), false, false);
         }
     }
 
+    let start = if was_reset { 0 } else { *offset };
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (Vec::new(), false, false);
+    }
     if was_reset {
         *offset = 0;
         tail_fingerprint.clear();
     }
 
-    if file.seek(SeekFrom::Start(*offset)).is_err() {
-        *offset = 0;
-        tail_fingerprint.clear();
-        was_reset = true;
-        let _ = file.seek(SeekFrom::Start(0));
-    }
-
     let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
-    let mut buf = String::new();
+    let mut buf = Vec::new();
+    let mut invalid = 0;
     let mut has_partial = false;
-    while let Ok(bytes_read) = reader.read_line(&mut buf) {
+    while let Ok(bytes_read) = reader.read_until(b'\n', &mut buf) {
         if bytes_read == 0 {
             break;
         }
-        // Wait for complete newline-terminated lines so partial writes aren't misparsed
-        if !buf.ends_with('\n') {
+        // Keep partial lines, including split multibyte characters, for the next poll.
+        if !buf.ends_with(b"\n") {
             has_partial = true;
             break;
         }
         *offset += bytes_read as u64;
-        update_tail_fingerprint(tail_fingerprint, buf.as_bytes());
-        lines.push(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+        update_tail_fingerprint(tail_fingerprint, &buf);
+        match std::str::from_utf8(&buf) {
+            Ok(line) => lines.push(line.trim_end_matches(['\r', '\n']).to_string()),
+            Err(_) => invalid += 1,
+        }
         buf.clear();
+    }
+    if invalid > 0 {
+        report_invalid_lines(invalid);
     }
     (lines, was_reset, has_partial)
 }
@@ -367,38 +386,38 @@ impl PowerLogTailer {
     }
 
     fn compute_initial_offset_with_running(path: &Path, hs_running: bool) -> u64 {
-        let Ok(mut file) = File::open(path) else {
+        let Ok(file) = File::open(path) else {
             return 0;
         };
-        let mut content = String::new();
-        if file.read_to_string(&mut content).is_err() {
-            return 0;
+        let end = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if !hs_running || read_latest_scene_from_file(&path.with_file_name("LoadingScreen.log"))
+            .is_some_and(|scene| scene != "GAMEPLAY")
+        {
+            return end;
         }
-        // Never replay an old unfinished match when Hearthstone isn't even running
-        if !hs_running {
-            return content.len() as u64;
-        }
-        // If sibling LoadingScreen.log explicitly shows we are NOT in GAMEPLAY (e.g. HUB / TOURNAMENT / LOGIN),
-        // treat any trailing unfinished CREATE_GAME as stale and jump to EOF.
-        let sibling_ls = path.with_file_name("LoadingScreen.log");
-        if let Some(latest_scene) = read_latest_scene_from_file(&sibling_ls) {
-            if latest_scene != "GAMEPLAY" {
-                return content.len() as u64;
+
+        // Scan complete records without converting byte offsets to lossy string offsets.
+        let mut reader = BufReader::new(file);
+        let mut offset = 0;
+        let mut active = None;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let Ok(bytes) = reader.read_until(b'\n', &mut buf) else {
+                return offset;
+            };
+            if !buf.ends_with(b"\n") {
+                return active.unwrap_or(offset);
             }
-        }
-        if let Some(last_create) = content.rfind("GameState.DebugPrintPower() - CREATE_GAME") {
-            let after = &content[last_create..];
-            let finished = after.contains("GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STATE value=COMPLETE");
-            if !finished {
-                // Rewind to the start of the line containing GameState CREATE_GAME
-                let line_start = content[..last_create]
-                    .rfind('\n')
-                    .map(|idx| idx + 1)
-                    .unwrap_or(0);
-                return line_start as u64;
+            if let Ok(line) = std::str::from_utf8(&buf) {
+                if line.contains("GameState.DebugPrintPower() - CREATE_GAME") {
+                    active = Some(offset);
+                } else if line.contains("GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STATE value=COMPLETE") {
+                    active = None;
+                }
             }
+            offset += bytes as u64;
         }
-        content.len() as u64
     }
 
     #[allow(dead_code)]
@@ -723,12 +742,14 @@ pub fn parse_loading_screen_scene(line: &str) -> Option<String> {
 
 fn read_latest_scene_from_file(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut latest = None;
-    for line in reader.lines().map_while(Result::ok) {
-        if let Some(scene) = parse_loading_screen_scene(&line) {
+    let mut buf = Vec::new();
+    while reader.read_until(b'\n', &mut buf).is_ok() && buf.ends_with(b"\n") {
+        if let Some(scene) = std::str::from_utf8(&buf).ok().and_then(parse_loading_screen_scene) {
             latest = Some(scene);
         }
+        buf.clear();
     }
     latest
 }
@@ -763,6 +784,75 @@ mod tests {
         assert_eq!(entries[1].name, "随从克萨");
         assert_eq!(entries[1].hs_deck_id.as_deref(), Some("9603072863"));
         assert!(entries[1].is_selected);
+    }
+
+    #[test]
+    fn malformed_line_does_not_block_following_records_or_split_utf8() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("hsbuddy-tail-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["Power.log", "LoadingScreen.log", "Decks.log"] {
+            let path = dir.join(name);
+            let mut file = File::create(&path).unwrap();
+            let complete = b"before\r\ninvalid\xff\nvalid\n";
+            file.write_all(complete).unwrap();
+            let split = "追加\r\n".as_bytes();
+            file.write_all(&split[..1]).unwrap();
+            let mut pos = 0;
+            let mut fp = Vec::new();
+            let (lines, reset, partial) = read_tail_lines(&path, &mut pos, &mut fp);
+            assert_eq!(lines, ["before", "valid"]);
+            assert!(!reset && partial);
+            assert_eq!(pos, complete.len() as u64);
+            assert_eq!(fp, complete);
+            file.write_all(&split[1..]).unwrap();
+            let (lines, reset, partial) = read_tail_lines(&path, &mut pos, &mut fp);
+            assert_eq!(lines, ["追加"]);
+            assert!(!reset && !partial);
+            assert!(read_tail_lines(&path, &mut pos, &mut fp).0.is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_rollover_after_bad_bytes_never_replays_the_old_session() {
+        let root = std::env::temp_dir().join(format!("hsbuddy-roll-{}", uuid::Uuid::new_v4()));
+        let old = root.join("Hearthstone_A");
+        let new = root.join("Hearthstone_B");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        let mut tailer = PowerLogTailer::default();
+        assert!(tailer.poll_batch_in(&old).lines.is_empty());
+        fs::write(old.join("Power.log"), b"bad\xff\nold\n").unwrap();
+        assert_eq!(tailer.poll_batch_in(&old).lines, ["old"]);
+        assert!(tailer.poll_batch_in(&new).lines.is_empty());
+        fs::write(old.join("Power.log"), b"stale\n").unwrap();
+        assert!(tailer.poll_batch_in(&new).lines.is_empty());
+        fs::write(new.join("Power.log"), b"new\n").unwrap();
+        let batch = tailer.poll_batch_in(&new);
+        assert_eq!(batch.session_id.as_deref(), Some("Hearthstone_B"));
+        assert_eq!(batch.lines, ["new"]);
+        assert!(!batch.was_reset);
+        assert!(tailer.poll_batch_in(&new).lines.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_offsets_use_original_bytes_and_last_complete_scene() {
+        let dir = std::env::temp_dir().join(format!("hsbuddy-attach-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let power = dir.join("Power.log");
+        let scene = dir.join("LoadingScreen.log");
+        let history = b"GameState.DebugPrintPower() - CREATE_GAME\nbad\xff\n";
+        let active = b"D 12:00:00.001 GameState.DebugPrintPower() - CREATE_GAME\n";
+        fs::write(&power, [history.as_slice(), active].concat()).unwrap();
+        fs::write(&scene, b"LoadingScreen.OnSceneLoaded() - prevMode=GAMEPLAY currMode=HUB\n\xff\nLoadingScreen.OnSceneLoaded() - prevMode=HUB currMode=GAMEPLAY\n").unwrap();
+        let offset = PowerLogTailer::compute_initial_offset_with_running;
+        assert_eq!(offset(&power, true), history.len() as u64);
+        assert_eq!(offset(&power, false), (history.len() + active.len()) as u64);
+        fs::write(&power, b"bad\xff\nD 12:00:00.001 GameState.DebugPrintPower() - CREATE_G").unwrap();
+        assert_eq!(offset(&power, true), 5);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

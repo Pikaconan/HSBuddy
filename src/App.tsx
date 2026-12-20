@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { subscribeGame } from "./lib/gameSubscription";
 import {
   AlertTriangle,
   ArrowRight,
@@ -32,7 +33,7 @@ import type {
   CardDbStatus,
   Deck,
   DecodedDeckPreview,
-  GameStateSnapshot,
+  GameSummary,
   LogConfigStatus,
   MatchRecord,
   MatchStatsOverview,
@@ -62,12 +63,12 @@ class TabErrorBoundary extends React.Component<
   static getDerivedStateFromError(err: Error) {
     return { error: err?.message || String(err) };
   }
-  componentDidCatch(err: Error, info: React.ErrorInfo) {
+  componentDidCatch(_err: Error, info: React.ErrorInfo) {
     const stack = info?.componentStack ? ` | ${info.componentStack.slice(0, 600)}` : "";
     void api.writeFrontendLog(
       "ERROR",
       `react-boundary:${this.props.resetKey}`,
-      `${err?.message || String(err)}${stack}`
+      `React render failed${stack}`
     );
   }
   componentDidUpdate(prevProps: { resetKey: string }) {
@@ -80,7 +81,7 @@ class TabErrorBoundary extends React.Component<
       return (
         <div className="mx-auto max-w-xl rounded-2xl border border-rose-500/30 bg-rose-500/10 p-6 text-xs text-rose-700 dark:text-rose-200 space-y-2">
           <div className="text-sm font-semibold">页面渲染出现异常</div>
-          <div className="font-mono break-all opacity-90">{this.state.error}</div>
+          <div className="font-mono break-all opacity-90">{this.props.resetKey === "accounts" ? "请刷新账号页面后重试" : this.state.error}</div>
           <button
             type="button"
             onClick={() => this.setState({ error: null })}
@@ -103,11 +104,16 @@ const THEME_OPTIONS: { id: ThemeMode; label: string; icon: React.ReactNode }[] =
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabId>("decks");
+  const [statsDeck, setStatsDeck] = useState<Pick<Deck, "id" | "name"> | null>(null);
   const [decks, setDecks] = useState<Deck[]>([]);
-  const [gameState, setGameState] = useState<GameStateSnapshot | null>(null);
+  const [gameState, setGameState] = useState<GameSummary | null>(null);
+  const gameSubscription = useRef<ReturnType<typeof subscribeGame<GameSummary>> | null>(null);
   const [stats, setStats] = useState<MatchStatsOverview | null>(null);
   const [matches, setMatches] = useState<MatchRecord[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const settingsSubscription = useRef<ReturnType<typeof subscribeGame<AppSettings>> | null>(null);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => readCachedThemeMode());
   const [logConfig, setLogConfig] = useState<LogConfigStatus | null>(null);
   const [cardDb, setCardDb] = useState<CardDbStatus | null>(null);
@@ -139,8 +145,6 @@ export const App: React.FC = () => {
 
   const handleThemeModeChange = useCallback(
     async (nextMode: ThemeMode) => {
-      setThemeMode(nextMode);
-      applyMainTheme(nextMode);
       if (settings) {
         try {
           const saved = await api.patchSettings({ themeMode: nextMode });
@@ -172,17 +176,19 @@ export const App: React.FC = () => {
     setRecordingSummary(recSum);
   }, []);
 
-  const refreshGameState = useCallback(async () => {
-    setGameState(await api.getGameState());
-  }, []);
-
   const loadInitialData = useCallback(async () => {
+    gameSubscription.current?.close();
+    const game = subscribeGame(events.onGameSummary, api.getGameSummary, setGameState);
+    gameSubscription.current = game;
+    settingsSubscription.current?.close();
+    const prefs = subscribeGame(events.onSettingsUpdated, api.getSettings, setSettings);
+    settingsSubscription.current = prefs;
     const tasks: Array<{ label: string; run: () => Promise<void> }> = [
       { label: "卡组库", run: () => api.listDecks().then(setDecks) },
-      { label: "对局状态", run: () => api.getGameState().then(setGameState) },
+      { label: "对局状态", run: game.refresh },
       { label: "战绩总览", run: () => api.getMatchStats().then(setStats) },
       { label: "近期战绩", run: () => api.listMatches(100).then(setMatches) },
-      { label: "应用设置", run: () => api.getSettings().then(setSettings) },
+      { label: "应用设置", run: prefs.refresh },
       {
         label: "炉石进程检测",
         run: () => api.isHearthstoneRunning().then(setHearthstoneRunning),
@@ -201,7 +207,7 @@ export const App: React.FC = () => {
       if (res.status === "rejected") {
         const label = tasks[idx].label;
         console.error(`[HSBuddy] Init failed (${label}):`, res.reason);
-        void api.writeFrontendLog("ERROR", "main-init", `${label}: ${String(res.reason)}`);
+        void api.writeFrontendLog("ERROR", "main-init", `${label}加载失败`);
         failed.push(`${label}：${String(res.reason)}`);
       }
     });
@@ -210,12 +216,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     void loadInitialData();
+    const warnings = subscribeGame(events.onPendingWarning, api.getPendingWarning, setStorageWarning);
+    void warnings.refresh().catch(console.error);
+    const onSaveError = () => setSaveError(true);
+    window.addEventListener("hsbuddy-settings-error", onSaveError);
 
     const unlisteners: Array<Promise<() => void>> = [
-      events.onGameState(setGameState),
       events.onDecksUpdated(refreshDecks),
       events.onMatchesUpdated(refreshMatches),
-      events.onSettingsUpdated(setSettings),
       events.onClipboardDeck((preview) => {
         setClipboardPreview(preview);
       }),
@@ -230,6 +238,10 @@ export const App: React.FC = () => {
     ];
 
     return () => {
+      gameSubscription.current?.close();
+      settingsSubscription.current?.close();
+      warnings.close();
+      window.removeEventListener("hsbuddy-settings-error", onSaveError);
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
   }, [loadInitialData, refreshDecks, refreshMatches]);
@@ -325,7 +337,7 @@ export const App: React.FC = () => {
               return (
                 <button
                   key={item.id}
-                  onClick={() => setTab(item.id)}
+                  onClick={() => { setStatsDeck(null); setTab(item.id); }}
                   className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-medium transition-all ${
                     active
                       ? "bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)] font-semibold"
@@ -417,7 +429,7 @@ export const App: React.FC = () => {
 
           {recorderStatus?.recording && (
             <button
-              onClick={() => setTab("stats")}
+              onClick={() => { setStatsDeck(null); setTab("stats"); }}
               className="flex w-full items-center justify-between rounded-xl border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-[11px] font-medium text-rose-700 dark:text-rose-200 hover:bg-rose-500/20 transition"
             >
               <span className="flex items-center gap-1.5">
@@ -438,6 +450,17 @@ export const App: React.FC = () => {
             : "overflow-y-auto p-6"
         }`}
       >
+        {storageWarning && (
+          <div role="alert" className="mb-3 rounded-xl bg-amber-500/15 px-4 py-2 text-xs text-amber-700 dark:text-amber-300">
+            {storageWarning}
+          </div>
+        )}
+        {saveError && (
+          <div role="alert" className="mb-3 flex justify-between rounded-xl bg-rose-500/15 px-4 py-2 text-xs">
+            设置保存失败，请检查本地数据目录或稍后重试。
+            <button type="button" onClick={() => setSaveError(false)}>关闭</button>
+          </div>
+        )}
         {/* Startup partial-failure feedback banner (C12) */}
         {tab !== "meta" && tab !== "news" && initErrors.length > 0 && (
           <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs">
@@ -478,7 +501,6 @@ export const App: React.FC = () => {
               <button
                 onClick={async () => {
                   await api.setActiveDeck(gameState.suggestedDeckId!);
-                  refreshGameState();
                 }}
                 className="apple-btn-primary rounded-lg px-3 py-1 font-semibold"
               >
@@ -496,7 +518,10 @@ export const App: React.FC = () => {
               clipboardPreview={clipboardPreview}
               onDismissClipboard={() => setClipboardPreview(null)}
               onDecksChanged={refreshDecks}
-              onActiveDeckChanged={refreshGameState}
+              settings={settings}
+              onSettingsChanged={setSettings}
+              deckStats={stats?.byDeck ?? []}
+              onAnalyze={({ id, name }) => { setStatsDeck({ id, name }); setTab("stats"); }}
             />
           )}
           {tab === "meta" && (
@@ -505,7 +530,6 @@ export const App: React.FC = () => {
               inGame={Boolean(gameState?.inGame)}
               onSettingsChanged={setSettings}
               onDecksChanged={refreshDecks}
-              onActiveDeckChanged={refreshGameState}
             />
           )}
           {tab === "news" && (
@@ -513,6 +537,7 @@ export const App: React.FC = () => {
           )}
           {tab === "stats" && (
             <MatchStats
+              initialDeck={statsDeck}
               stats={stats}
               matches={matches}
               recorderStatus={recorderStatus}

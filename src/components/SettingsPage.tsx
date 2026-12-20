@@ -19,9 +19,9 @@ import {
   Unlock,
   X,
 } from "lucide-react";
+import { OverlayProfiles } from "./OverlayProfiles";
 import { api } from "../lib/tauri";
 import {
-  applyMainTheme,
   normalizeOverlayThemeMode,
   normalizeThemeMode,
 } from "../lib/theme";
@@ -291,9 +291,6 @@ export const SettingsPage: React.FC<Props> = ({
   const ffmpegDirty = ffmpegPathDraft.trim() !== (settings.ffmpegPath ?? "").trim();
 
   const updateSettings = async (patch: Partial<AppSettings>) => {
-    if (patch.themeMode) {
-      applyMainTheme(patch.themeMode);
-    }
     const saved = await api.patchSettings(patch);
     onSettingsChanged(saved);
   };
@@ -813,6 +810,7 @@ export const SettingsPage: React.FC<Props> = ({
         </div>
 
         <div className="p-5 space-y-4">
+          <OverlayProfiles settings={settings} onChanged={onSettingsChanged} />
           {/* Appearance Sliders */}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             <label className="apple-subtle rounded-xl p-3 space-y-2 text-xs">

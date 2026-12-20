@@ -11,7 +11,9 @@ import {
   Link2,
   Plus,
   RefreshCw,
+  Search,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from "lucide-react";
@@ -32,7 +34,9 @@ import {
   cardRenderUrl,
   cardTileUrl,
   rarityAccent,
+  type AppSettings,
   type Deck,
+  type DeckStatSummary,
   type DecodedDeckPreview,
   type MulliganCardStat,
   type MulliganGuide,
@@ -76,24 +80,74 @@ const RACE_ZH: Record<string, string> = {
 
 interface Props {
   decks: Deck[];
+  settings: AppSettings | null;
+  deckStats: DeckStatSummary[];
+  onSettingsChanged: (s: AppSettings) => void;
+  onAnalyze: (deck: Deck) => void;
   activeDeckId?: string | null;
   inGame?: boolean;
   clipboardPreview?: DecodedDeckPreview | null;
   onDismissClipboard: () => void;
   onDecksChanged: () => void;
-  onActiveDeckChanged: () => void;
 }
 
 export const DeckLibrary: React.FC<Props> = ({
   decks,
+  settings,
+  deckStats,
+  onSettingsChanged,
+  onAnalyze,
   activeDeckId,
   inGame = false,
   clipboardPreview,
   onDismissClipboard,
   onDecksChanged,
-  onActiveDeckChanged,
 }) => {
-  const [selectedId, setSelectedId] = useState<string | null>(decks[0]?.id ?? null);
+  const [selected, setSelectedId] = useState<string | null>(null);
+  const [search, setSearch] = useState("");
+  const [format, setFormat] = useState("ALL");
+  const [onlyStars, setOnlyStars] = useState(false);
+  const [sorting, setSorting] = useState("recent");
+  const [busyDeck, setBusyDeck] = useState(false);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+  const favorites = useMemo(() => new Set(settings?.favoriteDeckIds), [settings?.favoriteDeckIds]);
+  const statsById = useMemo(() => new Map(deckStats.map((s) => [s.deckId, s])), [deckStats]);
+  const visibleDecks = useMemo(() => {
+    const words = search.trim().toLowerCase().split(/\s+/);
+    const games = (id: string) => {
+      const s = statsById.get(id);
+      return s ? s.wins + s.losses + s.ties : 0;
+    };
+    return decks.filter((d) => {
+      if (onlyStars && !favorites.has(d.id)) return false;
+      if (format !== "ALL" && d.format !== Number(format)) return false;
+      const text = [d.name, d.heroClass, CLASS_META[d.heroClass]?.zh, d.deckCode].join(" ").toLowerCase();
+      return words.every((word) => text.includes(word));
+    }).sort((a, b) => {
+      const starred = Number(favorites.has(b.id)) - Number(favorites.has(a.id));
+      if (starred && sorting === "recent") return starred;
+      if (sorting === "name") return a.name.localeCompare(b.name, "zh-CN");
+      if (sorting === "games") return games(b.id) - games(a.id);
+      return b.updatedAt - a.updatedAt;
+    });
+  }, [decks, favorites, format, onlyStars, search, sorting, statsById]);
+  const selectedDeck = visibleDecks.find((d) => d.id === selected) ?? visibleDecks[0] ?? null;
+  const selectedId = selectedDeck?.id ?? null;
+  const resetFilters = () => { setFormat("ALL"); setOnlyStars(false); setSearch(""); };
+  const toggleStar = async (id: string) => {
+    const next = new Set(favorites);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    setBusyDeck(true);
+    setError(null);
+    try {
+      onSettingsChanged(await api.patchSettings({ favoriteDeckIds: [...next] }));
+    } catch {
+      setError("收藏保存失败，请重试");
+    } finally {
+      setBusyDeck(false);
+    }
+  };
   const [resolvedCards, setResolvedCards] = useState<ResolvedDeckCard[]>([]);
   const [rawCode, setRawCode] = useState("");
   const [customName, setCustomName] = useState("");
@@ -162,6 +216,7 @@ export const DeckLibrary: React.FC<Props> = ({
   }, [selectedId, decks]);
 
   useEffect(() => {
+    setMulliganGuides([]);
     setMulliganNotice(null);
     setShowLinkEditor(false);
     setMulliganOppFilter("ALL");
@@ -197,19 +252,13 @@ export const DeckLibrary: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    if (!selectedId && decks.length > 0) {
-      setSelectedId(decks[0].id);
-    } else if (selectedId && !decks.some((d) => d.id === selectedId)) {
-      setSelectedId(decks[0]?.id ?? null);
-    }
-  }, [decks, selectedId]);
+    setDeleteId(null);
+  }, [search, format, onlyStars, sorting, inGame]);
 
   useEffect(() => {
     const seq = ++cardsReqSeqRef.current;
-    if (!selectedId) {
-      setResolvedCards([]);
-      return;
-    }
+    setResolvedCards([]);
+    if (!selectedId) return;
     api
       .resolveDeckCards(selectedId)
       .then((cards) => {
@@ -221,11 +270,6 @@ export const DeckLibrary: React.FC<Props> = ({
         setResolvedCards([]);
       });
   }, [selectedId, decks]);
-
-  const selectedDeck = useMemo(
-    () => decks.find((d) => d.id === selectedId) ?? null,
-    [decks, selectedId]
-  );
 
   const availableOppClasses = useMemo(() => {
     const set = new Set<string>(["ALL"]);
@@ -384,12 +428,12 @@ export const DeckLibrary: React.FC<Props> = ({
       setRawCode("");
       setCustomName("");
       setPreview(null);
+      resetFilters();
       setSelectedId(created.id);
       if (!inGame) {
         await api.setActiveDeck(created.id);
       }
       onDecksChanged();
-      onActiveDeckChanged();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -400,11 +444,14 @@ export const DeckLibrary: React.FC<Props> = ({
   const handleDelete = async (id: string) => {
     setError(null);
     try {
+      setBusyDeck(true);
       await api.deleteDeck(id);
+      setDeleteId(null);
       onDecksChanged();
-      onActiveDeckChanged();
     } catch (e) {
       setError(String(e));
+    } finally {
+      setBusyDeck(false);
     }
   };
 
@@ -413,7 +460,6 @@ export const DeckLibrary: React.FC<Props> = ({
     setError(null);
     try {
       await api.setActiveDeck(id);
-      onActiveDeckChanged();
     } catch (e) {
       setError(String(e));
     }
@@ -503,23 +549,55 @@ export const DeckLibrary: React.FC<Props> = ({
         <div className="lg:col-span-5 space-y-2.5">
           <div className="flex items-center justify-between px-1">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
-              已保存卡组 ({decks.length})
+              已保存卡组 ({visibleDecks.length}/{decks.length})
             </h3>
           </div>
+          {decks.length > 0 && (
+            <div className="space-y-2">
+              <label className="apple-input flex items-center gap-2 rounded-xl px-3 py-2 text-xs">
+                <Search className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
+                <input type="search" aria-label="搜索卡组" value={search} onChange={(e) => setSearch(e.target.value)}
+                  placeholder="名称、职业或卡组代码" className="min-w-0 flex-1 bg-transparent outline-none" />
+              </label>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <select className="apple-input rounded-lg px-2 py-1.5" aria-label="卡组模式" value={format}
+                  onChange={(e) => setFormat(e.target.value)}>
+                  <option value="ALL">全部模式</option><option value="2">标准</option><option value="1">狂野</option>
+                </select>
+                <select className="apple-input rounded-lg px-2 py-1.5" aria-label="卡组排序" value={sorting}
+                  onChange={(e) => setSorting(e.target.value)}>
+                  <option value="recent">收藏优先 · 最近更新</option>
+                  <option value="games">对局最多</option>
+                  <option value="name">名称排序</option>
+                </select>
+                <button type="button" aria-pressed={onlyStars} onClick={() => setOnlyStars(!onlyStars)}
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 ${onlyStars ? "apple-btn-primary" : "apple-btn-secondary"}`}>
+                  <Star className="h-3 w-3" /> 只看收藏
+                </button>
+              </div>
+            </div>
+          )}
           {decks.length === 0 ? (
             <div className="apple-card rounded-2xl border-dashed p-8 text-center text-xs text-[var(--text-tertiary)]">
               还没有保存的卡组，请在上方粘贴卡组代码导入
             </div>
+          ) : !visibleDecks.length ? (
+            <div className="apple-card rounded-xl p-5 text-center text-xs text-[var(--text-secondary)]">
+              暂无匹配卡组
+              <button className="ml-2 text-[var(--accent-text)]" onClick={resetFilters}>清空筛选</button>
+            </div>
           ) : (
             <div className="space-y-2">
-              {decks.map((d) => {
+              {visibleDecks.map((d) => {
+                const summary = statsById.get(d.id);
+                const starred = favorites.has(d.id);
                 const cls = CLASS_META[d.heroClass] ?? CLASS_META.NEUTRAL;
                 const isSelected = d.id === selectedId;
                 const isActive = d.id === activeDeckId;
                 return (
                   <div
                     key={d.id}
-                    onClick={() => setSelectedId(d.id)}
+                    onClick={() => { setSelectedId(d.id); setDeleteId(null); }}
                     className={`group cursor-pointer rounded-2xl border p-3.5 transition-all ${
                       isSelected
                         ? "border-[var(--accent)] bg-[var(--bg-elevated)] shadow-[var(--shadow-hover)] ring-1 ring-[var(--accent-border)]"
@@ -551,6 +629,12 @@ export const DeckLibrary: React.FC<Props> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
+                        <button type="button" aria-pressed={starred} disabled={busyDeck || !settings}
+                          title={starred ? "取消收藏卡组" : "收藏卡组"}
+                          onClick={(e) => { e.stopPropagation(); void toggleStar(d.id); }}
+                          className="rounded-lg p-1.5 text-[var(--text-tertiary)] hover:text-amber-500">
+                          <Star className={`h-3.5 w-3.5 ${starred ? "fill-amber-400 text-amber-500" : ""}`} />
+                        </button>
                         {!isActive && (
                           <button
                             disabled={inGame}
@@ -565,10 +649,10 @@ export const DeckLibrary: React.FC<Props> = ({
                           </button>
                         )}
                         <button
-                          disabled={inGame && isActive}
+                          disabled={busyDeck || (inGame && isActive)}
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleDelete(d.id);
+                            setDeleteId(deleteId === d.id ? null : d.id);
                           }}
                           className="rounded-lg p-1.5 text-[var(--text-tertiary)] hover:bg-rose-500/12 hover:text-rose-500 disabled:opacity-35 disabled:cursor-not-allowed transition"
                           title={inGame && isActive ? "对局中不可删除正在追踪的卡组" : "删除卡组"}
@@ -577,6 +661,22 @@ export const DeckLibrary: React.FC<Props> = ({
                         </button>
                       </div>
                     </div>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                      <span>{summary ? `${summary.wins + summary.losses + summary.ties} 局 · 胜率 ${summary.winRate.toFixed(1)}%` : "暂无战绩"}</span>
+                      <button type="button" className="inline-flex items-center gap-1 text-[var(--accent-text)] hover:underline"
+                        onClick={(e) => { e.stopPropagation(); onAnalyze(d); }}>
+                        <BarChart3 className="h-3 w-3" /> 对阵分析
+                      </button>
+                    </div>
+                    {deleteId === d.id && (
+                      <div className="mt-2 flex flex-wrap items-center gap-3 border-t border-[var(--border)] pt-2 text-[11px]"
+                        onClick={(e) => e.stopPropagation()}>
+                        <span className="flex-1 text-[var(--text-secondary)]">删除后保留历史对局，解除卡组关联。</span>
+                        <button disabled={busyDeck} onClick={() => setDeleteId(null)}>取消</button>
+                        <button disabled={busyDeck || (inGame && isActive)} onClick={() => handleDelete(d.id)}
+                          className="font-semibold text-rose-500">确认删除</button>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -588,9 +688,9 @@ export const DeckLibrary: React.FC<Props> = ({
         <div className="apple-card lg:col-span-7 rounded-2xl p-4">
           {selectedDeck ? (
             <div className="space-y-4">
-              <div className="flex items-center justify-between border-b border-[var(--border)] pb-3">
-                <div>
-                  <h3 className="text-base font-bold text-[var(--text-primary)]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
+                <div className="min-w-0">
+                  <h3 className="break-all text-base font-bold text-[var(--text-primary)]">
                     {selectedDeck.name}
                   </h3>
                   <p className="text-xs text-[var(--text-secondary)]">

@@ -53,9 +53,35 @@ pub struct Deck {
     pub hsguru_archetype: Option<String>,
 }
 
+/// Classify by canonical/cosmetic ID even before the card cache is loaded.
+/// A translated name alone is insufficient for a non-spell or a paid card.
+pub fn is_coin_card(card_id: &str, info: Option<&CardInfo>) -> bool {
+    let normalized;
+    let id = if card_id.bytes().any(|b| b.is_ascii_lowercase()) {
+        normalized = card_id.to_ascii_uppercase();
+        normalized.as_str()
+    } else {
+        card_id
+    };
+    id == "GAME_005"
+        || id.ends_with("_GAME_005")
+        || id.contains("_COIN")
+        || id.strip_prefix("COIN").is_some_and(|suffix| {
+            suffix.is_empty() || suffix.starts_with('_')
+                || suffix.chars().all(|c| c.is_ascii_digit() || matches!(c, 'A' | 'B' | 'T'))
+        })
+        || info.is_some_and(|card| {
+            let name = card.name.trim();
+            card.cost == 0 && card.card_type.eq_ignore_ascii_case("SPELL")
+                && (matches!(name, "幸运币" | "幸運幣") || name.eq_ignore_ascii_case("The Coin"))
+        })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedDeckCard {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_coin: bool,
     pub dbf_id: u32,
     pub card_id: String,
     pub name: String,
@@ -87,6 +113,7 @@ impl ResolvedDeckCard {
         generated: bool,
     ) -> Self {
         Self {
+            is_coin: is_coin_card(&card_id, info),
             dbf_id: info.map(|c| c.dbf_id).unwrap_or(dbf_id),
             card_id,
             name: info.map(|c| c.name.clone()).unwrap_or(fallback_name),
@@ -270,10 +297,6 @@ pub struct GameStateSnapshot {
     pub opponent_board_attack: i32,
     #[serde(default)]
     pub opponent_ready_attack: i32,
-    #[serde(default)]
-    pub opponent_has_taunt: bool,
-    #[serde(default)]
-    pub player_has_taunt: bool,
     pub active_secrets: Vec<ActiveSecretGroup>,
     pub last_event: String,
     #[serde(default)]
@@ -335,8 +358,6 @@ impl Default for GameStateSnapshot {
             player_ready_attack: 0,
             opponent_board_attack: 0,
             opponent_ready_attack: 0,
-            opponent_has_taunt: false,
-            player_has_taunt: false,
             active_secrets: Vec::new(),
             last_event: "等待对局开始...".to_string(),
             deck_status: DeckStatusSummary::default(),
@@ -467,6 +488,8 @@ pub struct MatchQueryFilter {
     pub deck_name: Option<String>,
     pub result: Option<String>,
     pub since_ts: Option<i64>,
+    pub opponent_class: Option<String>,
+    pub went_first: Option<bool>,
     pub page: Option<usize>,
     pub page_size: Option<usize>,
 }
@@ -483,7 +506,21 @@ pub struct MatchDeckOption {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MatchupBreakdown {
+    pub opponent_class: String,
+    pub games: usize,
+    pub wins: usize,
+    pub losses: usize,
+    pub first_games: usize,
+    pub first_wins: usize,
+    pub duration_sec: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MatchPageResult {
+    /// Across all pages and all opponents, with the other filters applied.
+    pub matchups: Vec<MatchupBreakdown>,
     pub items: Vec<MatchRecord>,
     pub total_count: usize,
     pub page: usize,
@@ -773,6 +810,14 @@ fn default_overlay_theme() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub favorite_deck_ids: Vec<String>,
+    #[serde(default)]
+    pub layout_epoch: u64,
+    #[serde(default)]
+    pub overlay_profiles: Vec<crate::overlay_profiles::OverlayProfile>,
+    #[serde(default)]
+    pub revision: u64,
     pub locale: String,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String, // "system" | "light" | "dark"
@@ -844,6 +889,10 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            favorite_deck_ids: Vec::new(),
+            layout_epoch: 0,
+            overlay_profiles: Vec::new(),
+            revision: 0,
             locale: "zhCN".to_string(),
             theme_mode: default_theme_mode(),
             overlay_theme: default_overlay_theme(),

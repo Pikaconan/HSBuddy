@@ -49,7 +49,11 @@ export function formatTime(sec: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-export const ReplayVideoModal: React.FC<Props> = ({
+export const ReplayVideoModal: React.FC<Props> = (props) => (
+  <ReplaySession key={props.recording.id} {...props} />
+);
+
+const ReplaySession: React.FC<Props> = ({
   match,
   recording: initialRecording,
   compressingId,
@@ -64,7 +68,7 @@ export const ReplayVideoModal: React.FC<Props> = ({
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(0.85);
   const [videoRevision, setVideoRevision] = useState(0);
-  const [unmountedForCompress, setUnmountedForCompress] = useState(false);
+  const [operation, setOperation] = useState<"compress" | "delete" | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
 
@@ -75,7 +79,11 @@ export const ReplayVideoModal: React.FC<Props> = ({
     setRecording(initialRecording);
   }, [initialRecording]);
 
-  const isCompressing = compressingId === recording.id || unmountedForCompress;
+  const isCompressing = compressingId === recording.id || operation === "compress";
+  const busy = isCompressing || operation === "delete";
+  const unavailable = busy || !!videoError;
+  const resumeAt = useRef(0);
+  const failedSource = useRef<string | null>(null);
 
   const videoSrc = useMemo(() => {
     const base = recordingStreamUrl(recording.id);
@@ -84,7 +92,7 @@ export const ReplayVideoModal: React.FC<Props> = ({
 
   const activeMarkerIdx = useMemo(() => {
     if (!recording.markers || recording.markers.length === 0) return -1;
-    let idx = 0;
+    let idx = -1;
     for (let i = 0; i < recording.markers.length; i++) {
       if (currentTime + 0.35 >= recording.markers[i].offsetSec) {
         idx = i;
@@ -95,30 +103,60 @@ export const ReplayVideoModal: React.FC<Props> = ({
     return idx;
   }, [recording.markers, currentTime]);
 
+  const reloadVideo = () => {
+    failedSource.current = null;
+    setVideoError(null);
+    setPlaying(false);
+    setVideoRevision((v) => v + 1);
+  };
+
+  const reportError = (v: HTMLVideoElement) => {
+    if (v !== videoRef.current || busy) return;
+    failedSource.current = videoSrc;
+    setPlaying(false);
+    resumeAt.current = v.currentTime || currentTime;
+    const reason = v.error?.code;
+    setVideoError(reason === 3 || reason === 4
+      ? "无法解码录像。请检查文件是否完整，HEVC 录像需要系统支持 H.265 解码。"
+      : "录像读取中断，请检查文件后重试。");
+    // MediaError does not distinguish a missing file from an unsupported codec.
+    void fetch(videoSrc, { method: "HEAD", cache: "no-store" }).then((response) => {
+      if (failedSource.current !== videoSrc) return;
+      if (response.status === 404) setVideoError("找不到录像文件，可能已移动或删除。");
+      else if (response.status === 422) setVideoError("录像文件为空，无法播放。");
+      else if (!response.ok) setVideoError("暂时无法读取录像，请检查文件占用或访问权限后重试。");
+    }).catch(() => {});
+  };
+
+  const play = (v: HTMLVideoElement) => {
+    void v.play().catch((error) => {
+      if (videoRef.current !== v || error?.name === "AbortError" || v.error) return;
+      setPlaying(false);
+      setActionMsg("播放未能开始，请点击播放按钮重试。");
+    });
+  };
+
   const togglePlay = () => {
     const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) {
-      v.play().catch(() => {});
-    } else {
-      v.pause();
-    }
+    if (!v || unavailable) return;
+    if (v.paused) play(v);
+    else v.pause();
   };
 
   const seekTo = (sec: number) => {
     const v = videoRef.current;
-    if (!v) return;
-    const clamped = Math.max(0, Math.min(duration || recording.durationSec || 0, sec));
-    v.currentTime = clamped;
+    if (!v || unavailable || !Number.isFinite(sec)) return;
+    const end = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration;
+    const clamped = Math.max(0, Math.min(end || sec, sec));
+    if (v.readyState === 0) resumeAt.current = clamped;
+    else v.currentTime = clamped;
     setCurrentTime(clamped);
   };
 
   const jumpToMarker = (marker: TurnMarker) => {
     seekTo(marker.offsetSec);
     const v = videoRef.current;
-    if (v && v.paused) {
-      v.play().catch(() => {});
-    }
+    if (v?.paused && !unavailable) play(v);
   };
 
   const changeSpeed = (nextSpeed: number) => {
@@ -158,8 +196,13 @@ export const ReplayVideoModal: React.FC<Props> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        onClose();
-      } else if (e.key === " ") {
+        if (!document.fullscreenElement) onClose();
+        return;
+      }
+      if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || unavailable) return;
+      if (e.target instanceof HTMLElement && e.target.matches("input, select, textarea, [contenteditable=true]")) return;
+      if (e.key === " ") {
+        if (e.target instanceof HTMLButtonElement) return;
         e.preventDefault();
         togglePlay();
       } else if (e.key === "ArrowLeft") {
@@ -186,16 +229,17 @@ export const ReplayVideoModal: React.FC<Props> = ({
   };
 
   const handleCompress = async () => {
-    if (isCompressing) return;
+    if (busy) return;
     const beforeSize = recording.fileSizeBytes;
     // Unmount <video> so Windows releases any file read handle before FFmpeg replaces the MP4
-    setUnmountedForCompress(true);
+    resumeAt.current = videoRef.current?.currentTime ?? currentTime;
+    setOperation("compress");
     setPlaying(false);
     setActionMsg("正在调用本机 FFmpeg 进行高压缩比转码，请稍候...");
     try {
       const updated = await api.compressRecording(recording.id);
       setRecording(updated);
-      setVideoRevision((v) => v + 1);
+      reloadVideo();
       onUpdated();
       const savedPct =
         beforeSize > 0
@@ -207,25 +251,28 @@ export const ReplayVideoModal: React.FC<Props> = ({
     } catch (e) {
       setActionMsg(`压缩失败：${String(e)}`);
     } finally {
-      setUnmountedForCompress(false);
+      setOperation(null);
     }
   };
 
   const handleDelete = async () => {
+    if (busy) return;
     try {
-      setUnmountedForCompress(true);
+      resumeAt.current = videoRef.current?.currentTime ?? currentTime;
+      setPlaying(false);
+      setOperation("delete");
       await api.deleteRecording(recording.id);
       onUpdated();
       onClose();
     } catch (e) {
-      setUnmountedForCompress(false);
+      setOperation(null);
       setActionMsg(`删除失败：${String(e)}`);
     }
   };
 
   const pCls = CLASS_META[match.playerClass] ?? CLASS_META.NEUTRAL;
   const oCls = CLASS_META[match.opponentClass] ?? CLASS_META.NEUTRAL;
-  const effectiveDuration = Math.max(duration, recording.durationSec, 1);
+  const effectiveDuration = Number.isFinite(duration) && duration > 0 ? duration : 1;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 dark:bg-black/80 p-4 backdrop-blur-md">
@@ -295,7 +342,7 @@ export const ReplayVideoModal: React.FC<Props> = ({
 
             <button
               onClick={handleCompress}
-              disabled={isCompressing}
+              disabled={busy}
               className="flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent-text)] hover:brightness-105 disabled:opacity-50 transition"
               title="使用本机 FFmpeg 手动压缩体积"
             >
@@ -308,7 +355,7 @@ export const ReplayVideoModal: React.FC<Props> = ({
             </button>
 
             <button
-              onClick={() => api.openRecordingFolder(recording.id)}
+              onClick={() => api.openRecordingFolder(recording.id).catch(() => setActionMsg("无法打开录像所在目录。"))}
               className="apple-btn-secondary rounded-lg p-1.5"
               title="在文件夹中定位 MP4"
             >
@@ -317,6 +364,7 @@ export const ReplayVideoModal: React.FC<Props> = ({
 
             <button
               onClick={handleDelete}
+              disabled={busy}
               className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 transition"
               title="删除该录像文件（保留文字战绩）"
             >
@@ -350,23 +398,26 @@ export const ReplayVideoModal: React.FC<Props> = ({
               onClick={togglePlay}
               className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black cursor-pointer"
             >
-              {unmountedForCompress ? (
+              {busy ? (
                 <div className="flex flex-col items-center gap-3 text-xs text-zinc-300">
                   <RefreshCw className="h-8 w-8 animate-spin text-[#2997ff]" />
-                  <div>正在调用 FFmpeg 压缩视频并替换原文件...</div>
+                  <div>{isCompressing ? "正在使用 FFmpeg 压缩录像…" : "正在删除录像…"}</div>
                 </div>
               ) : videoError ? (
                 <div className="px-6 text-center text-xs text-rose-300 space-y-3 max-w-md">
-                  <div className="leading-relaxed">{videoError}</div>
-                  <div className="text-zinc-500 break-all text-[11px]">{recording.filePath}</div>
-                  <div>
+                  <div role="alert" className="leading-relaxed">{videoError}</div>
+                  <div className="flex justify-center gap-2">
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        api.openRecordingFolder(recording.id);
-                      }}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/20 transition"
+                      onClick={reloadVideo}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-3 py-1.5 text-xs text-white hover:bg-white/25"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" /> 重新加载
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => api.openRecordingFolder(recording.id).catch(() => setActionMsg("无法打开录像所在目录。"))}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white hover:bg-white/20"
                     >
                       <FolderOpen className="h-3.5 w-3.5" /> 打开文件所在目录
                     </button>
@@ -383,6 +434,11 @@ export const ReplayVideoModal: React.FC<Props> = ({
                     const v = e.currentTarget;
                     if (Number.isFinite(v.duration) && v.duration > 0) {
                       setDuration(v.duration);
+                      if (resumeAt.current > 0) {
+                        v.currentTime = Math.min(resumeAt.current, v.duration);
+                        setCurrentTime(v.currentTime);
+                        resumeAt.current = 0;
+                      }
                     }
                     v.playbackRate = speed;
                     v.volume = volume;
@@ -393,11 +449,7 @@ export const ReplayVideoModal: React.FC<Props> = ({
                   onPlay={() => setPlaying(true)}
                   onPause={() => setPlaying(false)}
                   onEnded={() => setPlaying(false)}
-                  onError={() =>
-                    setVideoError(
-                      "无法在内置播放器中解码或加载该录像。若文件未被移动且采用了 HEVC (H.265) 编码，可能是系统缺少 HEVC 视频扩展，可点击下方按钮用外部播放器（如 mpv / PotPlayer）观看。"
-                    )
-                  }
+                  onError={(e) => reportError(e.currentTarget)}
                 />
               )}
             </div>
@@ -409,6 +461,8 @@ export const ReplayVideoModal: React.FC<Props> = ({
                 <input
                   type="range"
                   min={0}
+                  aria-label="播放进度"
+                  disabled={unavailable}
                   max={effectiveDuration}
                   step={0.1}
                   value={Math.min(currentTime, effectiveDuration)}
@@ -443,6 +497,7 @@ export const ReplayVideoModal: React.FC<Props> = ({
                 <div className="flex items-center gap-3">
                   <button
                     onClick={togglePlay}
+                    disabled={unavailable}
                     className="apple-btn-primary flex h-8 w-8 items-center justify-center rounded-full"
                     title="播放 / 暂停 (空格)"
                   >
@@ -468,6 +523,7 @@ export const ReplayVideoModal: React.FC<Props> = ({
                     <input
                       type="range"
                       min={0}
+                      aria-label="播放音量"
                       max={1}
                       step={0.05}
                       value={muted ? 0 : volume}
@@ -524,6 +580,8 @@ export const ReplayVideoModal: React.FC<Props> = ({
                     <button
                       key={`${marker.phase}-${marker.turn}-${idx}`}
                       onClick={() => jumpToMarker(marker)}
+                      aria-current={isActive ? "step" : undefined}
+                      disabled={unavailable}
                       className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
                         isActive
                           ? "border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold"
