@@ -22,6 +22,10 @@ src-tauri/gen/schemas/
 # Local Reference Docs
 docs/
 
+# Local Claude skills and promotional materials
+/.claude/skills/
+/promo/
+
 # Editor & OS Files
 .DS_Store
 Thumbs.db
