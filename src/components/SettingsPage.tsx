@@ -1012,7 +1012,7 @@ export const SettingsPage: React.FC<Props> = ({
             />
             <SettingRow
               title="发现 / 随机衍生池预览"
-              description="悬停手牌发现卡查看候选池数量与命中率，触发发现抉择时自动弹出候选池浮窗"
+              description="出牌前悬停我方手牌/牌库中的发现牌查看候选池与命中率，悬停对手发现衍生的未知手牌也可查看对手可能的候选池"
               right={
                 <ToggleSwitch
                   checked={settings.showDiscoverPool ?? true}

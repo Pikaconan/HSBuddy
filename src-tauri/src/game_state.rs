@@ -99,6 +99,7 @@ struct DeckOrderState {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 struct PendingChoice {
     choice_id: i32,
     player_id: i32,
@@ -189,6 +190,8 @@ pub struct GameState {
     mechanic_states: HashMap<i32, PlayerMechanicState>,
     sog_triggers: Vec<(i32, Option<i32>, String)>,
     player_playstates: HashMap<i32, String>,
+    player_mulligan_states: HashMap<i32, String>,
+    mulligan_choice_ids: HashMap<i32, i32>,
     known_local_player_name: Option<String>,
     pub match_recorded: bool,
     pub secret_engine: SecretEngine,
@@ -252,6 +255,8 @@ impl Default for GameState {
             mechanic_states: HashMap::new(),
             sog_triggers: Vec::new(),
             player_playstates: HashMap::new(),
+            player_mulligan_states: HashMap::new(),
+            mulligan_choice_ids: HashMap::new(),
             known_local_player_name: None,
             match_recorded: false,
             secret_engine: SecretEngine::default(),
@@ -555,6 +560,8 @@ impl GameState {
         self.player_fatigue.clear();
         self.player_timeouts.clear();
         self.player_playstates.clear();
+        self.player_mulligan_states.clear();
+        self.mulligan_choice_ids.clear();
         self.first_player_id = prev_first_player_id;
         self.went_first = prev_went_first;
         self.refresh_went_first();
@@ -958,6 +965,9 @@ impl GameState {
                 let is_put_others_on_bottom =
                     is_put_others_on_bottom_source(&src_cid, card_db);
                 let is_dredge = !is_put_others_on_bottom && is_dredge_source(&src_cid, card_db);
+                if choice_type == "MULLIGAN" && resolved_pid > 0 {
+                    self.mulligan_choice_ids.insert(choice_id, resolved_pid);
+                }
                 self.recent_chosen_cthun = None;
                 self.resolving_choice = None;
                 self.pending_choice = Some(PendingChoice {
@@ -1034,7 +1044,28 @@ impl GameState {
                     }
                 }
             }
-            PowerEvent::EntitiesChosen { choice_id, .. } => {
+            PowerEvent::EntitiesChosen {
+                choice_id,
+                player_id,
+            } => {
+                if let Some(pid) = self
+                    .mulligan_choice_ids
+                    .remove(&choice_id)
+                    .or_else(|| {
+                        self.pending_choice
+                            .as_ref()
+                            .filter(|pc| pc.choice_id == choice_id && pc.choice_type == "MULLIGAN")
+                            .map(|pc| player_id.filter(|&p| p > 0).unwrap_or(pc.player_id))
+                    })
+                {
+                    let entry = self
+                        .player_mulligan_states
+                        .entry(pid)
+                        .or_insert_with(|| "DEALING".to_string());
+                    if !matches!(entry.as_str(), "WAITING" | "DONE") {
+                        *entry = "DEALING".to_string();
+                    }
+                }
                 if self
                     .pending_choice
                     .as_ref()
@@ -1571,6 +1602,9 @@ impl GameState {
                     if let Ok(f) = value.parse::<i32>() {
                         self.player_fatigue.insert(pid, f);
                     }
+                }
+                "MULLIGAN_STATE" => {
+                    self.player_mulligan_states.insert(pid, value.to_string());
                 }
                 "PLAYSTATE" => {
                     self.player_playstates.insert(pid, value.to_string());
@@ -3607,7 +3641,8 @@ mod tests {
         assert_eq!(gy.burned_cards.len(), 1);
         assert_eq!(gy.burned_cards[0].card_id, "CORE_CS2_032");
 
-        // Step 5: Live Discover trigger via DebugPrintEntityChoices (Wand Thief SCH_350 -> Standard Mage Spells)
+        // Step 5: Live Discover choice does NOT auto-pop active_discover_pool (player is already
+        // locked into 3 choices); on-demand hover preview uses query_discover_pool directly.
         for line in [
             "D 21:03:00.001 GameState.DebugPrintEntityChoices() - id=9 Player=Alice#1234 TaskList=99 ChoiceType=GENERAL CountMin=1 CountMax=1",
             "D 21:03:00.002 GameState.DebugPrintEntityChoices() -   Source=[entityName=魔杖窃贼 id=80 zone=PLAY zonePos=1 cardId=SCH_350 player=1]",
@@ -3616,14 +3651,20 @@ mod tests {
                 gs.apply_event(ev, &db, &[]);
             }
         }
-        let pool = gs
-            .snapshot(&db)
-            .active_discover_pool
-            .expect("live discover pool should trigger");
+        assert!(
+            gs.snapshot(&db).active_discover_pool.is_none(),
+            "local 3-choice screen must not auto-pop active_discover_pool"
+        );
+        let pool = crate::discover_pool::query_discover_pool(
+            "SCH_350",
+            "ROGUE",
+            gs.is_standard_card_pool(),
+            &db,
+        )
+        .expect("on-demand discover pool query should succeed");
         assert!(pool.is_standard_pool, "Casual + FT_STANDARD must use Standard discover pool");
         assert!(!pool.candidates.iter().any(|c| c.card_id == "EX1_295"));
 
-        // EntitiesChosen clears active_discover_pool
         if let Some(ev) = parse_power_line(
             "D 21:03:03.000 GameState.DebugPrintEntitiesChosen() - id=9 Player=Alice#1234 EntitiesCount=1",
         ) {
@@ -3768,6 +3809,7 @@ mod tests {
                 races: Vec::new(),
                 classes: Vec::new(),
                 referenced_tags: Vec::new(),
+                ..Default::default()
             }
         };
         db.insert_card_for_test(make(
@@ -3902,6 +3944,7 @@ mod tests {
                 races: Vec::new(),
                 classes: Vec::new(),
                 referenced_tags: Vec::new(),
+                ..Default::default()
             }
         };
         db.insert_card_for_test(make(
@@ -4509,6 +4552,7 @@ mod tests {
             races: Vec::new(),
             classes: Vec::new(),
             referenced_tags: Vec::new(),
+            ..Default::default()
         });
         db.insert_card_for_test(crate::models::CardInfo {
             dbf_id: 69702,
@@ -4528,6 +4572,7 @@ mod tests {
             races: vec!["DRAGON".to_string()],
             classes: Vec::new(),
             referenced_tags: Vec::new(),
+            ..Default::default()
         });
 
         let mut gs = GameState::default();
@@ -5008,6 +5053,7 @@ mod tests {
             collectible: true,
             classes: vec![],
             referenced_tags: vec![],
+            ..Default::default()
         });
         db.insert_card_for_test(crate::models::CardInfo {
             card_id: "BE_730".to_string(),
@@ -5027,6 +5073,7 @@ mod tests {
             collectible: true,
             classes: vec![],
             referenced_tags: vec![],
+            ..Default::default()
         });
         db.insert_card_for_test(crate::models::CardInfo {
             card_id: "TEST_HERO_MAGE".to_string(),
@@ -5046,6 +5093,7 @@ mod tests {
             collectible: true,
             classes: vec![],
             referenced_tags: vec![],
+            ..Default::default()
         });
 
         let mut gs = GameState::default();
@@ -5120,6 +5168,59 @@ mod tests {
     }
 
     #[test]
+    fn test_local_mulligan_done_locks_on_confirm_before_replacement_cards() {
+        let db = CardDb::new(PathBuf::from("target/test_cache_mulligan_done"), "zhCN");
+        let mut gs = GameState::default();
+        for line in [
+            "D 12:00:00.001 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Local#1",
+            "D 12:00:00.006 GameState.DebugPrintGame() - PlayerID=2, PlayerName=Opp#2",
+            "D 12:00:01.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=BEGIN_MULLIGAN",
+            "D 12:00:01.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=Local#1 tag=MULLIGAN_STATE value=INPUT",
+            "D 12:00:01.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=Opp#2 tag=MULLIGAN_STATE value=INPUT",
+            "D 12:00:01.003 GameState.DebugPrintEntityChoices() - id=1 Player=Local#1 TaskList=0 ChoiceType=MULLIGAN CountMin=0 CountMax=3",
+            "D 12:00:01.004 GameState.DebugPrintEntityChoices() - id=2 Player=Opp#2 TaskList=0 ChoiceType=MULLIGAN CountMin=0 CountMax=4",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+
+        // Still deciding mulligan
+        let snap1 = gs.snapshot(&db);
+        assert_eq!(snap1.phase, "MULLIGAN");
+        assert!(!snap1.local_mulligan_done);
+
+        // Opponent finishes first — local player is STILL deciding!
+        for line in [
+            "D 12:00:05.000 GameState.DebugPrintEntitiesChosen() - id=2 Player=Opp#2 EntitiesCount=2",
+            "D 12:00:05.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=Opp#2 tag=MULLIGAN_STATE value=WAITING",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert!(!gs.snapshot(&db).local_mulligan_done);
+
+        // Local player confirms mulligan -> immediately marks local_mulligan_done even while phase is still MULLIGAN
+        gs.apply_event(
+            parse_power_line(
+                "D 12:00:08.000 GameState.SendChoices() - id=1 ChoiceType=MULLIGAN",
+            )
+            .or_else(|| {
+                parse_power_line(
+                    "D 12:00:08.000 GameState.DebugPrintEntitiesChosen() - id=1 Player=Local#1 EntitiesCount=2",
+                )
+            })
+            .unwrap(),
+            &db,
+            &[],
+        );
+        let snap2 = gs.snapshot(&db);
+        assert_eq!(snap2.phase, "MULLIGAN");
+        assert!(snap2.local_mulligan_done);
+    }
+
+    #[test]
     fn test_herald_token_stays_on_board_and_bounce_via_hide_entity_marks_bounced() {
         let mut db = CardDb::new(PathBuf::from("target/test_cache_herald_bounce"), "zhCN");
         db.insert_card_for_test(crate::models::CardInfo {
@@ -5140,6 +5241,7 @@ mod tests {
             collectible: true,
             classes: vec![],
             referenced_tags: vec![],
+            ..Default::default()
         });
         db.insert_card_for_test(crate::models::CardInfo {
             card_id: "CATA_565t".to_string(),
@@ -5159,6 +5261,7 @@ mod tests {
             collectible: false,
             classes: vec![],
             referenced_tags: vec![],
+            ..Default::default()
         });
 
         let mut gs = GameState::default();

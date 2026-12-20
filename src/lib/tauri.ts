@@ -7,7 +7,11 @@ import type {
   BnetStatusSnapshot,
   BnetSwitchResult,
   CardDbStatus,
+  CardDetailResult,
+  CardFacetOptions,
   CardInfo,
+  CardPageResult,
+  CardQueryFilter,
   CursorPosEvent,
   DailyReportOverview,
   Deck,
@@ -105,6 +109,7 @@ export const api = {
     writeSettings(() => invoke<AppSettings>("set_overlay_locked", { locked })),
   setOverlayInteractive: (interactive: boolean) =>
     invoke<void>("set_overlay_interactive", { interactive }),
+  openMainTab: (tab: string) => invoke<void>("open_main_tab", { tab }),
   copyToClipboard: (text: string) =>
     invoke<void>("copy_to_clipboard", { text }),
 
@@ -123,6 +128,18 @@ export const api = {
     invoke<DiscoverPoolPreview | null>("query_discover_pool_cmd", {
       cardId,
       heroClass: heroClass ?? null,
+      gameFormat: gameFormat ?? null,
+    }),
+  queryCards: (filter: CardQueryFilter) =>
+    invoke<CardPageResult>("query_cards", { filter }),
+  getCardFacets: (format?: string | null, includeUncollectible = false) =>
+    invoke<CardFacetOptions>("get_card_facets", {
+      format: format ?? null,
+      includeUncollectible,
+    }),
+  getCardDetail: (cardId: string, gameFormat?: string | null) =>
+    invoke<CardDetailResult>("get_card_detail", {
+      cardId,
       gameFormat: gameFormat ?? null,
     }),
 
@@ -363,6 +380,8 @@ export const events = {
     listen<NewsFeedSnapshot>("news-feed-updated", (e) => cb(e.payload)),
   onNewsStatusUpdated: (cb: (status: NewsBrowserStatus) => void): Promise<UnlistenFn> =>
     listen<NewsBrowserStatus>("news-status-updated", (e) => cb(e.payload)),
+  onNavigateMainTab: (cb: (tab: string) => void): Promise<UnlistenFn> =>
+    listen<string>("navigate-main-tab", (e) => cb(e.payload), { target: "main" }),
 };
 
 export function recordingStreamUrl(recordingId: string): string {

@@ -4,7 +4,6 @@ use crate::card_db::CardDb;
 use crate::counters::{
     build_mechanic_counters, is_yshaarj_card, CounterContext, PlayerMechanicState,
 };
-use crate::discover_pool::query_discover_pool;
 use crate::models::{GameStateSnapshot, GraveyardSnapshot, OpponentHandCard, ResolvedDeckCard};
 use std::collections::{HashMap, HashSet};
 
@@ -374,40 +373,22 @@ impl GameState {
             card_db,
         );
 
-        // Active Discover Pool (live EntityChoices trigger for local player, finite pool <= 80)
-        let player_class_str = self
-            .player_classes
-            .get(&local_pid)
-            .cloned()
-            .or_else(|| self.active_deck.as_ref().map(|d| d.hero_class.clone()))
-            .unwrap_or_else(|| "NEUTRAL".to_string());
-        let active_discover_pool = self.pending_choice.as_ref().and_then(|pc| {
-            if pc.player_id != local_pid
-                || pc.choice_type != "GENERAL"
-                || pc.is_dredge
-                || pc.is_put_others_on_bottom
-                || pc.source_card_id.is_empty()
-            {
-                return None;
-            }
-            let pool = query_discover_pool(
-                &pc.source_card_id,
-                &player_class_str,
-                self.is_standard_card_pool(),
-                card_db,
-            )?;
-            if pool.total_count <= 80 {
-                Some(pool)
-            } else {
-                None
-            }
-        });
+        // Discover pool preview is queried on-demand via hover (pre-play deck/hand cards and
+        // opponent's unrevealed discovered hand cards) rather than auto-popping after the
+        // local player is already locked into the 3-choice screen.
+        let active_discover_pool = None;
 
         // Face-reachable Board Attack Calculator (respects Windfury/Frozen/CantAttack/CantAttackHeroes/Rush/Charge/Dormant/Launchpad/Exhausted/Titan)
         let (player_board_attack, player_ready_attack) =
             self.compute_board_attack(local_pid, card_db);
         let (opponent_board_attack, opponent_ready_attack) =
             self.compute_board_attack(opp_pid, card_db);
+
+        let local_mulligan_done = self
+            .player_mulligan_states
+            .get(&local_pid)
+            .map(|s| matches!(s.as_str(), "DEALING" | "WAITING" | "DONE"))
+            .unwrap_or(false);
 
         // Turn / Mulligan timer (driven by Power.log `tag=TIMEOUT`: T1=45s, T2=55s, T3+=75s; Mulligan=75s)
         let player_turn_num = (self.turn + 1) / 2;
@@ -479,6 +460,7 @@ impl GameState {
             player_counters,
             opponent_counters,
             active_discover_pool,
+            local_mulligan_done,
         }
     }
 }

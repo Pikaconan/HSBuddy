@@ -80,10 +80,13 @@ const RACE_ZH: Record<string, string> = {
 
 interface Props {
   decks: Deck[];
+  initialDeckId?: string | null;
+  onInitialDeckConsumed?: () => void;
   settings: AppSettings | null;
   deckStats: DeckStatSummary[];
   onSettingsChanged: (s: AppSettings) => void;
   onAnalyze: (deck: Deck) => void;
+  onOpenMeta?: () => void;
   activeDeckId?: string | null;
   inGame?: boolean;
   clipboardPreview?: DecodedDeckPreview | null;
@@ -93,20 +96,32 @@ interface Props {
 
 export const DeckLibrary: React.FC<Props> = ({
   decks,
+  initialDeckId,
+  onInitialDeckConsumed,
   settings,
   deckStats,
   onSettingsChanged,
   onAnalyze,
+  onOpenMeta,
   activeDeckId,
   inGame = false,
   clipboardPreview,
   onDismissClipboard,
   onDecksChanged,
 }) => {
-  const [selected, setSelectedId] = useState<string | null>(null);
+  const [selected, setSelectedId] = useState<string | null>(initialDeckId ?? null);
   const [search, setSearch] = useState("");
   const [format, setFormat] = useState("ALL");
   const [onlyStars, setOnlyStars] = useState(false);
+
+  useEffect(() => {
+    if (!initialDeckId) return;
+    setFormat("ALL");
+    setOnlyStars(false);
+    setSearch("");
+    setSelectedId(initialDeckId);
+    onInitialDeckConsumed?.();
+  }, [initialDeckId, onInitialDeckConsumed]);
   const [sorting, setSorting] = useState("recent");
   const [busyDeck, setBusyDeck] = useState(false);
   const [deleteId, setDeleteId] = useState<string | null>(null);
@@ -911,7 +926,20 @@ export const DeckLibrary: React.FC<Props> = ({
                         : "border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                     }`}
                   >
-                    <span className="leading-snug">{mulliganNotice.text}</span>
+                    <span className="leading-snug flex-1">{mulliganNotice.text}</span>
+                    {mulliganNotice.tone === "error" &&
+                      onOpenMeta &&
+                      (mulliganNotice.text.includes("Cloudflare") ||
+                        mulliganNotice.text.includes("验证") ||
+                        mulliganNotice.text.includes("环境卡组")) && (
+                        <button
+                          type="button"
+                          onClick={onOpenMeta}
+                          className="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 transition"
+                        >
+                          前往环境卡组
+                        </button>
+                      )}
                     <button
                       type="button"
                       onClick={() => setMulliganNotice(null)}

@@ -1152,6 +1152,7 @@ mod tests {
             races: Vec::new(),
             classes: Vec::new(),
             referenced_tags: Vec::new(),
+            ..Default::default()
         }
     }
 

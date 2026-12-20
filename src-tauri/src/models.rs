@@ -1,7 +1,18 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuneCost {
+    #[serde(default)]
+    pub blood: u32,
+    #[serde(default)]
+    pub frost: u32,
+    #[serde(default)]
+    pub unholy: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardInfo {
     pub dbf_id: u32,
@@ -14,6 +25,10 @@ pub struct CardInfo {
     pub text: String,
     pub attack: Option<i32>,
     pub health: Option<i32>,
+    #[serde(default)]
+    pub durability: Option<i32>,
+    #[serde(default)]
+    pub armor: Option<i32>,
     pub set: String,
     pub mechanics: Vec<String>,
     pub collectible: bool,
@@ -25,6 +40,12 @@ pub struct CardInfo {
     pub classes: Vec<String>,
     #[serde(default)]
     pub referenced_tags: Vec<String>,
+    #[serde(default)]
+    pub flavor: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub rune_cost: Option<RuneCost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +340,8 @@ pub struct GameStateSnapshot {
     pub opponent_counters: Vec<MechanicCounter>,
     #[serde(default)]
     pub active_discover_pool: Option<DiscoverPoolPreview>,
+    #[serde(default)]
+    pub local_mulligan_done: bool,
 }
 
 impl Default for GameStateSnapshot {
@@ -370,6 +393,7 @@ impl Default for GameStateSnapshot {
             player_counters: Vec::new(),
             opponent_counters: Vec::new(),
             active_discover_pool: None,
+            local_mulligan_done: false,
         }
     }
 }
@@ -977,6 +1001,8 @@ pub struct MetaDeckItem {
     pub deck_url: Option<String>,
     #[serde(default)]
     pub hsguru_deck_id: Option<String>,
+    #[serde(default)]
+    pub hsguru_archetype: Option<String>,
     pub total_cards: u32,
     pub mana_curve: [u32; 8], // 0, 1, 2, 3, 4, 5, 6, 7+
     pub cards: Vec<ResolvedDeckCard>,

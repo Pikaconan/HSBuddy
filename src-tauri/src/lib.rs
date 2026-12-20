@@ -1,6 +1,7 @@
 pub mod app_log;
 mod background;
 pub mod bnet_account;
+pub mod card_browser;
 pub mod card_db;
 mod commands;
 pub mod counters;
@@ -344,12 +345,16 @@ pub fn run() {
             commands::overlay::is_hearthstone_running,
             commands::overlay::set_overlay_locked,
             commands::overlay::set_overlay_interactive,
+            commands::overlay::open_main_tab,
             commands::cards::copy_to_clipboard,
             commands::cards::get_card_db_status,
             commands::cards::sync_card_db,
             commands::cards::get_card_art_path,
             commands::cards::get_related_cards,
             commands::cards::query_discover_pool_cmd,
+            commands::cards::query_cards,
+            commands::cards::get_card_facets,
+            commands::cards::get_card_detail,
             commands::diagnostics::get_log_config_status,
             commands::diagnostics::apply_log_config,
             commands::meta::meta_browser_sync,

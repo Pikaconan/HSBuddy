@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { BarChart3, Check, ChevronDown, RefreshCw } from "lucide-react";
+import { BarChart3, Check, ChevronDown, Globe, RefreshCw } from "lucide-react";
+import { api } from "../lib/tauri";
 import {
   MULLIGAN_RANK_OPTIONS,
   formatGamesCount,
@@ -65,9 +66,12 @@ export function MulliganPanel({
     return null;
   }, [mulliganRefreshNote, mulliganLookup]);
 
+  const inMulliganDecision = Boolean(
+    state?.inGame && state.phase === "MULLIGAN" && !state.localMulliganDone
+  );
+
   const shouldShowMulliganPanel =
-    ((Boolean(state?.inGame) &&
-      state?.phase === "MULLIGAN" &&
+    ((inMulliganDecision &&
       (Boolean(mulliganLookup?.guide && mulliganLookup.guide.cards.length > 0) ||
         Boolean(mulliganLookup?.refreshingMatchup) ||
         Boolean(mulliganLookup?.linkedSourceKey) ||
@@ -135,7 +139,7 @@ export function MulliganPanel({
               </span>
             ) : (
               <span className="truncate text-slate-400">
-                {state?.inGame && state.phase === "MULLIGAN"
+                {inMulliganDecision
                   ? "当前分段暂未缓存"
                   : "换牌阶段自动显示"}
               </span>
@@ -164,7 +168,7 @@ export function MulliganPanel({
           </div>
         </div>
 
-        {state?.inGame && state.phase === "MULLIGAN" ? (
+        {inMulliganDecision ? (
           <div className="p-2 space-y-1.5">
             {effectiveMulliganNote &&
               (effectiveMulliganNote.status === "cf_challenge" ||
@@ -176,10 +180,19 @@ export function MulliganPanel({
                       : "需先在「环境卡组」完成一次验证"}
                   </div>
                   <div className="text-amber-100/90 space-y-0.5">
-                    <div>1. 切回 HSBuddy 主窗口 → 点击左侧「环境卡组」</div>
+                    <div>1. 点击下方按钮前往主窗口「环境卡组」</div>
                     <div>2. 在页面中完成 Cloudflare 人机验证</div>
                     <div>3. 完成后切回游戏自动刷新（或点右上角「重试」）</div>
                   </div>
+                  <button
+                    ref={registerInteractiveTarget("mulligan-open-meta-btn")}
+                    type="button"
+                    onClick={() => void api.openMainTab("meta")}
+                    className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-400/25 border border-amber-300/45 px-2.5 py-1.5 text-[10px] font-bold text-amber-100 hover:bg-amber-400/35 transition cursor-pointer"
+                  >
+                    <Globe className="h-3 w-3 shrink-0" />
+                    一键前往「环境卡组」过验证
+                  </button>
                 </div>
               )}
             {openingHandCards.length === 0 ? (

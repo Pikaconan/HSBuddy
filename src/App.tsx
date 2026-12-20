@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowRight,
   BarChart3,
+  BookOpen,
   CheckCircle2,
   Database,
   Download,
@@ -43,6 +44,7 @@ import type {
 } from "./types/tracker";
 import { BrandLogo } from "./components/BrandLogo";
 import { BnetAccountManager } from "./components/BnetAccountManager";
+import { CardBrowser } from "./components/CardBrowser";
 import { DeckLibrary } from "./components/DeckLibrary";
 import { MatchStats } from "./components/MatchStats";
 import { MetaBrowser } from "./components/MetaBrowser";
@@ -50,7 +52,7 @@ import { NewsBrowser, resetPersistedNewsReader } from "./components/NewsBrowser"
 import { SettingsPage } from "./components/SettingsPage";
 import { formatTime } from "./components/ReplayVideoModal";
 
-type TabId = "decks" | "meta" | "news" | "stats" | "accounts" | "settings";
+type TabId = "decks" | "cards" | "meta" | "news" | "stats" | "accounts" | "settings";
 
 class TabErrorBoundary extends React.Component<
   { children: React.ReactNode; resetKey: string },
@@ -105,6 +107,7 @@ const THEME_OPTIONS: { id: ThemeMode; label: string; icon: React.ReactNode }[] =
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabId>("decks");
   const [statsDeck, setStatsDeck] = useState<Pick<Deck, "id" | "name"> | null>(null);
+  const [focusDeckId, setFocusDeckId] = useState<string | null>(null);
   const [decks, setDecks] = useState<Deck[]>([]);
   const [gameState, setGameState] = useState<GameSummary | null>(null);
   const gameSubscription = useRef<ReturnType<typeof subscribeGame<GameSummary>> | null>(null);
@@ -235,6 +238,21 @@ export const App: React.FC = () => {
           resetPersistedNewsReader();
         }
       }),
+      events.onNavigateMainTab((nextTab) => {
+        if (
+          nextTab === "decks" ||
+          nextTab === "cards" ||
+          nextTab === "meta" ||
+          nextTab === "news" ||
+          nextTab === "stats" ||
+          nextTab === "accounts" ||
+          nextTab === "settings"
+        ) {
+          setStatsDeck(null);
+          setFocusDeckId(null);
+          setTab(nextTab);
+        }
+      }),
     ];
 
     return () => {
@@ -297,6 +315,7 @@ export const App: React.FC = () => {
 
   const navItems: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: "decks", label: "卡组库", icon: <Layers className="h-4 w-4" /> },
+    { id: "cards", label: "卡牌图鉴", icon: <BookOpen className="h-4 w-4" /> },
     { id: "meta", label: "环境卡组", icon: <Globe className="h-4 w-4" /> },
     { id: "news", label: "最新资讯", icon: <Newspaper className="h-4 w-4" /> },
     { id: "stats", label: "战绩统计", icon: <BarChart3 className="h-4 w-4" /> },
@@ -337,7 +356,7 @@ export const App: React.FC = () => {
               return (
                 <button
                   key={item.id}
-                  onClick={() => { setStatsDeck(null); setTab(item.id); }}
+                  onClick={() => { setStatsDeck(null); setFocusDeckId(null); setTab(item.id); }}
                   className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-xs font-medium transition-all ${
                     active
                       ? "bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--accent-border)] font-semibold"
@@ -513,6 +532,8 @@ export const App: React.FC = () => {
           {tab === "decks" && (
             <DeckLibrary
               decks={decks}
+              initialDeckId={focusDeckId}
+              onInitialDeckConsumed={() => setFocusDeckId(null)}
               activeDeckId={gameState?.activeDeckId}
               inGame={Boolean(gameState?.inGame)}
               clipboardPreview={clipboardPreview}
@@ -522,6 +543,20 @@ export const App: React.FC = () => {
               onSettingsChanged={setSettings}
               deckStats={stats?.byDeck ?? []}
               onAnalyze={({ id, name }) => { setStatsDeck({ id, name }); setTab("stats"); }}
+              onOpenMeta={() => { setStatsDeck(null); setFocusDeckId(null); setTab("meta"); }}
+            />
+          )}
+          {tab === "cards" && (
+            <CardBrowser
+              cardDb={cardDb}
+              decks={decks}
+              settings={settings}
+              onCardDbChanged={setCardDb}
+              onOpenDeck={(deckId) => {
+                setStatsDeck(null);
+                setFocusDeckId(deckId);
+                setTab("decks");
+              }}
             />
           )}
           {tab === "meta" && (

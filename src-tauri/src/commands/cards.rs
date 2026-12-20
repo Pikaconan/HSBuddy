@@ -1,6 +1,9 @@
+use crate::card_browser::{
+    CardDetailResult, CardFacetOptions, CardPageResult, CardQueryFilter,
+};
 use crate::card_db::CardDb;
 use crate::models::{CardDbStatus, CardInfo, DiscoverPoolPreview};
-use crate::{discover_pool, meta_browser, related_cards, AppState};
+use crate::{card_browser, discover_pool, meta_browser, related_cards, AppState};
 use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
@@ -96,4 +99,37 @@ pub(crate) async fn query_discover_pool_cmd(
         is_standard,
         &db,
     ))
+}
+
+#[tauri::command]
+pub(crate) async fn query_cards(
+    filter: CardQueryFilter,
+    state: State<'_, AppState>,
+) -> Result<CardPageResult, String> {
+    let db = state.card_db.read().await;
+    Ok(card_browser::query_cards(&db, &filter))
+}
+
+#[tauri::command]
+pub(crate) async fn get_card_facets(
+    format: Option<String>,
+    include_uncollectible: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<CardFacetOptions, String> {
+    let db = state.card_db.read().await;
+    Ok(card_browser::get_card_facets(
+        &db,
+        format.as_deref(),
+        include_uncollectible.unwrap_or(false),
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn get_card_detail(
+    card_id: String,
+    game_format: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<CardDetailResult, String> {
+    let db = state.card_db.read().await;
+    card_browser::get_card_detail(&db, &card_id, game_format.as_deref())
 }

@@ -1,4 +1,4 @@
-use crate::models::{CardDbStatus, CardInfo};
+use crate::models::{CardDbStatus, CardInfo, RuneCost};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
@@ -19,6 +19,8 @@ struct HsJsonCard {
     text: Option<String>,
     attack: Option<i32>,
     health: Option<i32>,
+    durability: Option<i32>,
+    armor: Option<i32>,
     set: Option<String>,
     mechanics: Option<Vec<String>>,
     collectible: Option<bool>,
@@ -29,6 +31,10 @@ struct HsJsonCard {
     classes: Option<Vec<String>>,
     #[serde(rename = "referencedTags")]
     referenced_tags: Option<Vec<String>>,
+    flavor: Option<String>,
+    artist: Option<String>,
+    #[serde(rename = "runeCost")]
+    rune_cost: Option<RuneCost>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +54,7 @@ pub struct CardDb {
     by_dbf: HashMap<u32, CardInfo>,
     by_id: HashMap<String, CardInfo>,
     en_to_zh_names: HashMap<String, String>,
+    zh_to_en_names: HashMap<String, String>,
 }
 
 impl CardDb {
@@ -60,10 +67,26 @@ impl CardDb {
             by_dbf: HashMap::new(),
             by_id: HashMap::new(),
             en_to_zh_names: HashMap::new(),
+            zh_to_en_names: HashMap::new(),
         };
         db.load_seed_cards();
         db.load_builtin_en_to_zh_seeds();
         db
+    }
+
+    fn rebuild_zh_to_en_index(&mut self) {
+        let mut reverse: HashMap<String, String> = HashMap::with_capacity(self.en_to_zh_names.len());
+        let mut pairs: Vec<(&String, &String)> = self.en_to_zh_names.iter().collect();
+        // Deterministic ordering: prefer shorter canonical English names if multiple map to the same zh name
+        pairs.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+        for (en, zh) in pairs {
+            reverse.entry(zh.clone()).or_insert_with(|| en.clone());
+        }
+        self.zh_to_en_names = reverse;
+    }
+
+    pub fn english_name_for_zh(&self, zh: &str) -> Option<&str> {
+        self.zh_to_en_names.get(zh.trim()).map(|s| s.as_str())
     }
 
     fn insert_card(&mut self, card: CardInfo) {
@@ -99,6 +122,7 @@ impl CardDb {
         for (en, zh) in map {
             self.en_to_zh_names.insert(en, zh);
         }
+        self.rebuild_zh_to_en_index();
         Ok(self.en_to_zh_names.len())
     }
 
@@ -166,6 +190,7 @@ impl CardDb {
         for (en, zh) in map {
             self.en_to_zh_names.insert(en, zh);
         }
+        self.rebuild_zh_to_en_index();
         Ok(self.en_to_zh_names.len())
     }
 
@@ -243,6 +268,7 @@ impl CardDb {
                 .entry(en.to_string())
                 .or_insert_with(|| zh.to_string());
         }
+        self.rebuild_zh_to_en_index();
     }
 
     pub fn load_from_disk_cache(&mut self) -> Result<usize, String> {
@@ -300,6 +326,18 @@ impl CardDb {
                 .map(|s| s.trim().to_uppercase())
                 .filter(|s| !s.is_empty() && s != "NONE");
 
+            let flavor = item
+                .flavor
+                .map(|f| strip_html_tags(&f))
+                .filter(|f| !f.is_empty());
+            let artist = item
+                .artist
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty());
+            let rune_cost = item
+                .rune_cost
+                .filter(|rc| rc.blood > 0 || rc.frost > 0 || rc.unholy > 0);
+
             cards.push(CardInfo {
                 dbf_id,
                 card_id,
@@ -311,6 +349,8 @@ impl CardDb {
                 text: strip_html_tags(&item.text.unwrap_or_default()),
                 attack: item.attack,
                 health: item.health,
+                durability: item.durability,
+                armor: item.armor,
                 set: item.set.unwrap_or_default(),
                 mechanics: item.mechanics.unwrap_or_default(),
                 collectible: item.collectible.unwrap_or(false),
@@ -318,11 +358,18 @@ impl CardDb {
                 races,
                 classes,
                 referenced_tags,
+                flavor,
+                artist,
+                rune_cost,
             });
         }
         if cards.is_empty() {
             return Err("HearthstoneJSON 卡牌数据为空或缺少关键字段，已拒绝加载".to_string());
         }
+        // Replace builtin offline seed cards completely so obsolete/placeholder seed IDs
+        // (e.g. rotated CORE_* entries) never linger alongside the authoritative HearthstoneJSON dataset.
+        self.by_dbf.clear();
+        self.by_id.clear();
         let loaded = cards.len();
         for info in cards {
             self.insert_card(info);
@@ -377,6 +424,7 @@ impl CardDb {
 
         staged.source = "hearthstonejson".to_string();
         staged.en_to_zh_names = std::mem::take(&mut self.en_to_zh_names);
+        staged.rebuild_zh_to_en_index();
         let unknown_sets = staged.unknown_collectible_sets();
         if !unknown_sets.is_empty() {
             crate::app_log::warn(
@@ -685,23 +733,34 @@ fn seed_ext(
         races: races.iter().map(|s| s.to_string()).collect(),
         classes: Vec::new(),
         referenced_tags: referenced_tags.iter().map(|s| s.to_string()).collect(),
+        durability: None,
+        armor: None,
+        flavor: None,
+        artist: None,
+        rune_cost: None,
     }
 }
 
-/// Version metadata for the active Standard rotation table (C5).
-pub const STANDARD_ROTATION_VERSION: &str = "2026-Standard-Pool-v1";
+/// Version metadata for the active Standard rotation table (2026 Year of the Scarab).
+pub const STANDARD_ROTATION_VERSION: &str = "2026-Year-of-the-Scarab-v2";
 pub const STANDARD_SETS: &[&str] = &[
     "CORE",
-    "WHIZBANGS_WORKSHOP",
-    "ISLAND_VACATION",
-    "SPACE",
+    "EVENT",
+    // 2025 (Year of the Raptor)
     "EMERALD_DREAM",
     "THE_LOST_CITY",
     "TIME_TRAVEL",
-    "EVENT",
+    // 2026 (Year of the Scarab)
+    "CATACLYSM",
+    "ESCAPEFROM_VIOLET_HOLD",
+    "BE",
 ];
 
 const KNOWN_NON_STANDARD_SETS: &[&str] = &[
+    "SPACE",
+    "ISLAND_VACATION",
+    "WHIZBANGS_WORKSHOP",
+    "CORE_HIDDEN",
     "LEGACY",
     "EXPERT1",
     "NAXX",
@@ -822,7 +881,23 @@ mod tests {
     #[test]
     fn test_parse_rejects_empty_and_invalid_dataset() {
         let mut db = CardDb::new(PathBuf::from("target/test_cache_empty"), "zhCN");
+        let seed_count = db.by_id.len();
+        assert!(seed_count > 0);
         assert!(db.parse_and_load_json("[]").is_err());
         assert!(db.parse_and_load_json(r#"[{"dbfId":0,"id":"","name":""}]"#).is_err());
+        assert_eq!(db.by_id.len(), seed_count);
+    }
+
+    #[test]
+    fn test_parse_replaces_builtin_seed_cards() {
+        let mut db = CardDb::new(PathBuf::from("target/test_cache_replace"), "zhCN");
+        assert!(db.get_by_id("CORE_EX1_277").is_some());
+        let raw = r#"[
+            {"dbfId": 564, "id": "EX1_277", "name": "奥术飞弹", "cost": 1, "cardClass": "MAGE", "rarity": "FREE", "type": "SPELL", "set": "LEGACY", "collectible": true}
+        ]"#;
+        let loaded = db.parse_and_load_json(raw).unwrap();
+        assert_eq!(loaded, 1);
+        assert!(db.get_by_id("CORE_EX1_277").is_none());
+        assert!(db.get_by_id("EX1_277").is_some());
     }
 }

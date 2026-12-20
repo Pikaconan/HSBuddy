@@ -53,7 +53,8 @@ test("overlay panels preserve interactions, visibility and per-turn values", asy
     await update(live);
     await send("recorder-status-updated", { recording: true, elapsedSec: 125, fps: 60, codec: "h264" });
     await send("fps-metrics-updated", { gameFps: 58, low1Fps: 43 });
-    for (const label of ["9", "7", "02:05", "58", "43", "测试候选池"]) assert.equal(await count(label), 1, label);
+    for (const label of ["9", "7", "02:05", "58", "43"]) assert.equal(await count(label), 1, label);
+    assert.equal(await count("测试候选池"), 0, "discover pool must not auto-popup on 3-choice");
     await moveTo(page.getByText("测试计数", { exact: true }));
     assert.equal(await count("• 计数详情"), 1);
     await send("overlay-cursor-pos", { inside: false });
@@ -64,15 +65,12 @@ test("overlay panels preserve interactions, visibility and per-turn values", asy
     assert.deepEqual(await page.evaluate(() => window.interactive), [true, false]);
     await grave.click({ timeout: 2000 });
     await page.getByText("测试随从", { exact: true }).waitFor({ timeout: 2000 });
-    await page.getByTitle("关闭本次发现池").click({ timeout: 2000 });
     await update({ ...live, isPlayerTurn: true });
-    assert.equal(await count("测试候选池"), 0);
     assert.equal(await count("17"), 1);
     assert.equal(await count("3"), 1);
     await update(trace.initial);
     assert.equal(await count("我方场攻"), 0);
     await update(live);
-    assert.equal(await count("测试候选池"), 1);
     assert.equal(await count("测试随从"), 1);
     await update(trace.initial);
     await send("overlay-settings-updated", {
@@ -82,10 +80,10 @@ test("overlay panels preserve interactions, visibility and per-turn values", asy
         opponentPanel: { x: 20, y: 25 }, secretPanel: { x: 300, y: 30 },
       },
     });
-    assert.equal(await count("拖拽移动"), 10);
+    assert.equal(await count("拖拽移动"), 9);
     // A web sync started before the unlock can deliver an older settings event later.
     await send("overlay-settings-updated", { revision: 1, overlayLocked: true });
-    assert.equal(await count("拖拽移动"), 10, "stale settings must not undo an unlock");
+    assert.equal(await count("拖拽移动"), 9, "stale settings must not undo an unlock");
     await page.getByText("回合计时与机制计数", { exact: true }).dispatchEvent("mousedown", {
       clientX: 85, clientY: 45,
     });

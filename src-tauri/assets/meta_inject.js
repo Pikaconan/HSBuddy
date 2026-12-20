@@ -632,6 +632,19 @@
     return null;
   }
 
+  function extractArchetypeFromHref(href) {
+    if (!href) return null;
+    try {
+      const u = new URL(href, location.origin);
+      const val =
+        u.searchParams.get("archetype") ||
+        u.searchParams.get("player_deck_archetype[]") ||
+        u.searchParams.get("player_deck_archetype");
+      if (val && val.trim()) return val.trim();
+    } catch (_) {}
+    return null;
+  }
+
   function isCardStatsPage() {
     const p = (location.pathname || "").toLowerCase();
     return /^\/card-stats(\/|$)/.test(p);
@@ -1072,11 +1085,62 @@
     return { rawName, winrate, games, turns, dust };
   }
 
-  function extractAndEmitSnapshot(force) {
-    if (isCloudflareChallenge() || !document.body) return;
+  function extractDeckMetaFromContainer(container, primaryHref) {
+    let deckUrl = null;
+    let numericDeckId = extractNumericDeckId(primaryHref);
+    let archetype = extractArchetypeFromHref(primaryHref);
 
+    if (primaryHref && primaryHref.includes("/deck/")) {
+      try {
+        deckUrl = new URL(primaryHref, location.origin).toString();
+      } catch (_) {}
+    }
+
+    // Scan ALL links inside the container so `/deck/AAE...` never shadows `/card-stats?deck_id=...`
+    // or `/decks?player_deck_archetype[]=...`.
+    const links = container && container.querySelectorAll ? container.querySelectorAll("a[href]") : [];
+    for (const a of links) {
+      const aHref = a.getAttribute("href") || "";
+      if (!aHref) continue;
+      if (!numericDeckId) {
+        const did = extractNumericDeckId(aHref);
+        if (did) numericDeckId = did;
+      }
+      if (!archetype) {
+        const arch = extractArchetypeFromHref(aHref);
+        if (arch) archetype = arch;
+      }
+      if (!deckUrl && aHref.includes("/deck/")) {
+        try {
+          deckUrl = new URL(aHref, location.origin).toString();
+        } catch (_) {}
+      }
+    }
+
+    if (!numericDeckId && container && container.querySelectorAll) {
+      const idNodes = container.querySelectorAll(
+        "[data-deck-id], [phx-value-deck-id], [phx-value-deck_id], [data-id]"
+      );
+      for (const node of idNodes) {
+        for (const attr of ["data-deck-id", "phx-value-deck-id", "phx-value-deck_id", "data-id"]) {
+          const val = (node.getAttribute(attr) || "").trim();
+          if (/^\d{4,12}$/.test(val)) {
+            numericDeckId = val;
+            break;
+          }
+        }
+        if (numericDeckId) break;
+      }
+    }
+
+    return { deckUrl, numericDeckId, archetype };
+  }
+
+  function extractDecksFromDoc(doc, pageUrl) {
     const byCode = new Map();
-    const candidates = document.querySelectorAll(
+    if (!doc || !doc.body) return [];
+
+    const candidates = doc.querySelectorAll(
       "a[href*='/deck/'], a[href*='deck_code='], [data-clipboard-text], [data-deck-code], [data-code], [phx-value-code], [phx-value-deck]"
     );
 
@@ -1096,58 +1160,46 @@
 
       const container = findSingleDeckContainer(el, code);
       const stats = parseStatsFromContainer(container);
-      let deckUrl = null;
-      let numericDeckId = extractNumericDeckId(href);
-      if (href && href.includes("/deck/")) {
-        try {
-          deckUrl = new URL(href, location.origin).toString();
-        } catch (_) {}
-      } else {
-        const deckLink = container.querySelector("a[href*='/deck/']");
-        if (deckLink) {
-          const dlHref = deckLink.getAttribute("href") || "";
-          if (!numericDeckId) numericDeckId = extractNumericDeckId(dlHref);
-          try {
-            deckUrl = new URL(dlHref, location.origin).toString();
-          } catch (_) {}
-        }
-      }
-      if (!numericDeckId) {
-        const statsLink = container.querySelector("a[href*='card-stats'], a[href*='deck_id='], a[href*='/deck/']");
-        if (statsLink) {
-          numericDeckId = extractNumericDeckId(statsLink.getAttribute("href") || "");
-        }
-      }
+      const meta = extractDeckMetaFromContainer(container, href);
 
       byCode.set(code, {
         c: code,
-        n: stats.rawName || "",
+        n: stats.rawName || meta.archetype || "",
+        a: meta.archetype || null,
         w: stats.winrate,
         g: stats.games,
         t: stats.turns,
         d: stats.dust,
-        u: deckUrl,
-        id: numericDeckId || null,
+        u: meta.deckUrl,
+        id: meta.numericDeckId || null,
       });
     });
 
     // Also handle single-deck detail page
-    const pageCode = extractDeckCodeFromString(location.href);
+    const pageCode = extractDeckCodeFromString(pageUrl || "");
     if (pageCode && !byCode.has(pageCode)) {
-      const stats = parseStatsFromContainer(document.body);
+      const stats = parseStatsFromContainer(doc.body);
+      const meta = extractDeckMetaFromContainer(doc.body, pageUrl || "");
       byCode.set(pageCode, {
         c: pageCode,
-        n: stats.rawName || "",
+        n: stats.rawName || meta.archetype || "",
+        a: meta.archetype || null,
         w: stats.winrate,
         g: stats.games,
         t: stats.turns,
         d: stats.dust,
-        u: location.href,
-        id: extractNumericDeckId(location.href),
+        u: pageUrl || null,
+        id: meta.numericDeckId || extractNumericDeckId(pageUrl || ""),
       });
     }
 
-    const items = Array.from(byCode.values());
+    return Array.from(byCode.values());
+  }
+
+  function extractAndEmitSnapshot(force) {
+    if (isCloudflareChallenge() || !document.body) return;
+
+    const items = extractDecksFromDoc(document, location.href);
     if (items.length === 0 && !force) return;
 
     // C6: Full business-field content digest so middle-row winrate/games changes are never skipped
@@ -1156,6 +1208,94 @@
     lastSnapshotKey = digest;
 
     emitChunkedPayload("snapshot", location.href, items, digest);
+  }
+
+  async function resolveDeckInSession(reqId, deckCode, format, heroClass) {
+    const emitErr = (cf, msg) => {
+      try {
+        window.location.href =
+          "hsbuddy-action://deck-resolve-error?reqId=" +
+          encodeURIComponent(reqId) +
+          "&cf=" +
+          (cf ? "1" : "0") +
+          "&msg=" +
+          encodeURIComponent(msg);
+      } catch (_) {}
+    };
+
+    try {
+      const parser = new DOMParser();
+
+      // Step 1: Try resolving the exact deck code directly via HSGuru `/deck/<code_or_id>`
+      if (deckCode) {
+        const directUrl =
+          location.origin +
+          "/deck/" +
+          encodeURIComponent(deckCode) +
+          "?format=" +
+          (format === 1 ? "1" : "2");
+        const resp = await fetch(directUrl, {
+          method: "GET",
+          credentials: "include",
+          redirect: "follow",
+          headers: { Accept: "text/html,application/xhtml+xml" },
+        });
+        const html = await resp.text();
+        const doc = parser.parseFromString(html, "text/html");
+        if (resp.status === 403 || resp.status === 503 || isCloudflareDocument(doc, html)) {
+          emitErr(true, "需要先在「环境卡组」页面完成 Cloudflare 验证");
+          return;
+        }
+        if (resp.ok) {
+          const meta = extractDeckMetaFromContainer(doc.body, resp.url || directUrl);
+          const did = meta.numericDeckId || extractNumericDeckId(resp.url || "");
+          const arch = meta.archetype || extractArchetypeFromHref(resp.url || "");
+          if (did || arch) {
+            const payload = utf8ToBase64Url(
+              JSON.stringify({ reqId, u: resp.url || directUrl, did: did || null, arch: arch || null, items: [] })
+            );
+            window.location.href = "hsbuddy-action://deck-resolved?d=" + payload;
+            return;
+          }
+        }
+      }
+
+      // Step 2: Fallback for tweaked decks — fetch the class's HSGuru `/decks` page for overlap matching
+      const listParams = new URLSearchParams();
+      listParams.set("format", format === 1 ? "1" : "2");
+      if (heroClass && heroClass !== "NEUTRAL") {
+        listParams.set("player_class", heroClass.toUpperCase());
+      }
+      const listUrl = location.origin + "/decks?" + listParams.toString();
+      const listResp = await fetch(listUrl, {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "text/html,application/xhtml+xml" },
+      });
+      const listHtml = await listResp.text();
+      const listDoc = parser.parseFromString(listHtml, "text/html");
+      if (
+        !listResp.ok ||
+        listResp.status === 403 ||
+        listResp.status === 503 ||
+        isCloudflareDocument(listDoc, listHtml)
+      ) {
+        const isCf =
+          listResp.status === 403 ||
+          listResp.status === 503 ||
+          isCloudflareDocument(listDoc, listHtml);
+        emitErr(isCf, isCf ? "需要先在「环境卡组」页面完成 Cloudflare 验证" : "HTTP " + listResp.status);
+        return;
+      }
+
+      const items = extractDecksFromDoc(listDoc, listResp.url || listUrl).slice(0, 25);
+      const payload = utf8ToBase64Url(
+        JSON.stringify({ reqId, u: listResp.url || listUrl, did: null, arch: null, items })
+      );
+      window.location.href = "hsbuddy-action://deck-resolved?d=" + payload;
+    } catch (err) {
+      emitErr(false, String(err || "deck resolve failed"));
+    }
   }
 
   let chunkEmitTimers = [];
@@ -1768,6 +1908,9 @@
       },
       fetchCardStats(reqId, targetUrl) {
         fetchCardStatsInSession(reqId, targetUrl);
+      },
+      resolveDeck(reqId, deckCode, format, heroClass) {
+        resolveDeckInSession(reqId, deckCode, format, heroClass);
       },
     };
 

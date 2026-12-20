@@ -131,3 +131,14 @@ pub(crate) async fn set_overlay_interactive(
     }
     Ok(())
 }
+
+#[tauri::command]
+pub(crate) async fn open_main_tab(tab: String, app: AppHandle) -> Result<(), String> {
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.show();
+        let _ = main_win.unminimize();
+        let _ = main_win.set_focus();
+    }
+    let _ = app.emit_to("main", "navigate-main-tab", &tab);
+    Ok(())
+}

@@ -17,6 +17,12 @@ export interface Deck {
   hsguruArchetype?: string | null;
 }
 
+export interface RuneCost {
+  blood: number;
+  frost: number;
+  unholy: number;
+}
+
 export interface CardInfo {
   dbfId: number;
   cardId: string;
@@ -28,6 +34,8 @@ export interface CardInfo {
   text: string;
   attack?: number | null;
   health?: number | null;
+  durability?: number | null;
+  armor?: number | null;
   set: string;
   mechanics: string[];
   collectible: boolean;
@@ -35,6 +43,79 @@ export interface CardInfo {
   races?: string[];
   classes?: string[];
   referencedTags?: string[];
+  flavor?: string | null;
+  artist?: string | null;
+  runeCost?: RuneCost | null;
+}
+
+export type CardBrowserFormat = "standard" | "wild";
+export type CardBrowserSortBy = "cost" | "attack" | "health" | "name" | "rarity";
+export type CardBrowserSortDir = "asc" | "desc";
+
+export interface CardBrowserItem extends CardInfo {
+  englishName?: string | null;
+  isStandard: boolean;
+  setNameZh: string;
+}
+
+export interface CardQueryFilter {
+  format?: CardBrowserFormat;
+  includeUncollectible?: boolean;
+  search?: string;
+  classes?: string[];
+  costs?: number[];
+  sets?: string[];
+  rarities?: string[];
+  cardTypes?: string[];
+  races?: string[];
+  spellSchools?: string[];
+  mechanics?: string[];
+  runes?: string[];
+  attackMin?: number | null;
+  attackMax?: number | null;
+  healthMin?: number | null;
+  healthMax?: number | null;
+  sortBy?: CardBrowserSortBy;
+  sortDir?: CardBrowserSortDir;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface CardPageResult {
+  items: CardBrowserItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface CardSetFacet {
+  code: string;
+  labelZh: string;
+  isStandard: boolean;
+  count: number;
+}
+
+export interface CardFacetBucket {
+  code: string;
+  labelZh: string;
+  count: number;
+}
+
+export interface CardFacetOptions {
+  totalInScope: number;
+  sets: CardSetFacet[];
+  races: CardFacetBucket[];
+  spellSchools: CardFacetBucket[];
+  mechanics: CardFacetBucket[];
+  rarities: CardFacetBucket[];
+  cardTypes: CardFacetBucket[];
+}
+
+export interface CardDetailResult {
+  card: CardBrowserItem;
+  relatedCards: CardBrowserItem[];
+  discoverPool?: DiscoverPoolPreview | null;
 }
 
 export interface ResolvedDeckCard {
@@ -203,6 +284,7 @@ export interface GameStateSnapshot {
   playerCounters?: MechanicCounter[];
   opponentCounters?: MechanicCounter[];
   activeDiscoverPool?: DiscoverPoolPreview | null;
+  localMulliganDone?: boolean;
 }
 
 export interface TurnMarker {
@@ -837,6 +919,10 @@ export function cardTileUrl(cardId: string): string {
   return `https://art.hearthstonejson.com/v1/tiles/${cardId}.jpg`;
 }
 
-export function cardRenderUrl(cardId: string, locale = "zhCN"): string {
-  return `https://art.hearthstonejson.com/v1/render/latest/${locale}/256x/${cardId}.png`;
+export function cardRenderUrl(
+  cardId: string,
+  locale = "zhCN",
+  size: "256x" | "512x" = "256x"
+): string {
+  return `https://art.hearthstonejson.com/v1/render/latest/${locale}/${size}/${cardId}.png`;
 }

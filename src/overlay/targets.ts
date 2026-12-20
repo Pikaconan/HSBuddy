@@ -8,6 +8,7 @@ export type HoverMeta =
       cost: number;
       text: string;
       isHandCard?: boolean;
+      discoverOwner?: "player" | "opponent";
     }
   | {
       kind: "oppHand";
