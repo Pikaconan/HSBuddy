@@ -554,6 +554,8 @@ impl CardDb {
 
     /// Query collectible secrets with optional hero-class and spell-school filters
     /// (e.g. Fyrakk the Blazing only casts FIRE spells, narrowing Standard secrets to Explosive Trap).
+    /// Excludes non-constructed sets (e.g. `VANILLA`, `CORE_HIDDEN`) and deduplicates reprints
+    /// across Core / Legacy / expansion sets so Wild secret lists never show duplicate entries.
     pub fn all_secrets_filtered(
         &self,
         hero_class: Option<&str>,
@@ -562,29 +564,45 @@ impl CardDb {
     ) -> Vec<CardInfo> {
         let cls_up = hero_class.map(|s| s.to_uppercase());
         let school_up = spell_school.map(|s| s.to_uppercase());
-        let mut results: Vec<CardInfo> = self
-            .by_id
-            .values()
-            .filter(|c| {
-                c.collectible
-                    && c.mechanics.iter().any(|m| m.eq_ignore_ascii_case("SECRET"))
-                    && (!standard_only || is_standard_set(&c.set))
-                    && cls_up
-                        .as_deref()
-                        .map(|cls| c.card_class.eq_ignore_ascii_case(cls))
-                        .unwrap_or(true)
-                    && school_up
-                        .as_deref()
-                        .map(|sch| {
-                            c.spell_school
-                                .as_deref()
-                                .map(|cs| cs.eq_ignore_ascii_case(sch))
-                                .unwrap_or(false)
-                        })
-                        .unwrap_or(true)
-            })
-            .cloned()
-            .collect();
+        let mut by_key: HashMap<(String, String), CardInfo> = HashMap::new();
+        for c in self.by_id.values() {
+            if !c.collectible
+                || !is_constructed_playable_set(&c.set)
+                || !c.mechanics.iter().any(|m| m.eq_ignore_ascii_case("SECRET"))
+            {
+                continue;
+            }
+            if standard_only && !is_standard_set(&c.set) {
+                continue;
+            }
+            if let Some(cls) = cls_up.as_deref() {
+                if !c.card_class.eq_ignore_ascii_case(cls) {
+                    continue;
+                }
+            }
+            if let Some(sch) = school_up.as_deref() {
+                let matches_school = c
+                    .spell_school
+                    .as_deref()
+                    .map(|cs| cs.eq_ignore_ascii_case(sch))
+                    .unwrap_or(false);
+                if !matches_school {
+                    continue;
+                }
+            }
+
+            let dedup_key = (
+                c.card_class.trim().to_uppercase(),
+                c.name.trim().to_string(),
+            );
+            match by_key.get(&dedup_key) {
+                Some(existing) if !secret_print_preferred(c, existing) => {}
+                _ => {
+                    by_key.insert(dedup_key, c.clone());
+                }
+            }
+        }
+        let mut results: Vec<CardInfo> = by_key.into_values().collect();
         results.sort_by(|a, b| a.cost.cmp(&b.cost).then_with(|| a.name.cmp(&b.name)));
         results
     }
@@ -808,6 +826,49 @@ const KNOWN_NON_STANDARD_SETS: &[&str] = &[
     "PLACEHOLDER_202204",
 ];
 
+const NON_CONSTRUCTED_SETS: &[&str] = &[
+    "HERO_SKINS",
+    "VANILLA",
+    "CORE_HIDDEN",
+    "BATTLEGROUNDS",
+    "LETTUCE",
+    "MERCENARIES_DEV",
+    "MISSIONS",
+    "TUTORIAL",
+    "TB",
+    "CREDITS",
+    "PLACEHOLDER_202204",
+    "TAVERNS_OF_TIME",
+    "CHEAT",
+    "DEBUG_SP",
+    "SLUSH",
+    "BLANK",
+    "INVALID",
+    "TEST_TEMPORARY",
+    "PROLOGUE",
+];
+
+pub fn is_constructed_playable_set(set: &str) -> bool {
+    let norm = set.trim().to_uppercase();
+    !norm.is_empty() && !NON_CONSTRUCTED_SETS.iter().any(|&s| s == norm)
+}
+
+fn secret_print_rank(c: &CardInfo) -> (u8, u8, &str) {
+    let std_rank = if is_standard_set(&c.set) { 0 } else { 1 };
+    let reprint_rank = if c.card_id.starts_with("CORE_") {
+        1
+    } else if c.card_id.starts_with("WON_") {
+        2
+    } else {
+        0
+    };
+    (std_rank, reprint_rank, c.card_id.as_str())
+}
+
+fn secret_print_preferred(candidate: &CardInfo, existing: &CardInfo) -> bool {
+    secret_print_rank(candidate) < secret_print_rank(existing)
+}
+
 pub fn is_standard_set(set: &str) -> bool {
     let norm = set.trim().to_uppercase();
     STANDARD_SETS.iter().any(|&s| s == norm)
@@ -899,5 +960,27 @@ mod tests {
         assert_eq!(loaded, 1);
         assert!(db.get_by_id("CORE_EX1_277").is_none());
         assert!(db.get_by_id("EX1_277").is_some());
+    }
+
+    #[test]
+    fn test_wild_secrets_exclude_vanilla_and_deduplicate_reprints() {
+        let mut db = CardDb::new(PathBuf::from("target/test_cache_wild_secrets"), "zhCN");
+        let raw = r#"[
+            {"dbfId": 113, "id": "EX1_287", "name": "法术反制", "cost": 3, "cardClass": "MAGE", "rarity": "RARE", "type": "SPELL", "set": "LEGACY", "mechanics": ["SECRET"], "collectible": true},
+            {"dbfId": 69607, "id": "CORE_EX1_287", "name": "法术反制", "cost": 3, "cardClass": "MAGE", "rarity": "RARE", "type": "SPELL", "set": "CORE", "mechanics": ["SECRET"], "collectible": true},
+            {"dbfId": 68452, "id": "VAN_EX1_287", "name": "法术反制", "cost": 3, "cardClass": "MAGE", "rarity": "RARE", "type": "SPELL", "set": "VANILLA", "mechanics": ["SECRET"], "collectible": true},
+            {"dbfId": 192, "id": "EX1_295", "name": "寒冰屏障", "cost": 3, "cardClass": "MAGE", "rarity": "EPIC", "type": "SPELL", "set": "LEGACY", "mechanics": ["SECRET"], "collectible": true},
+            {"dbfId": 68453, "id": "VAN_EX1_295", "name": "寒冰屏障", "cost": 3, "cardClass": "MAGE", "rarity": "EPIC", "type": "SPELL", "set": "VANILLA", "mechanics": ["SECRET"], "collectible": true},
+            {"dbfId": 78015, "id": "REV_513", "name": "异议！", "cost": 3, "cardClass": "MAGE", "rarity": "RARE", "type": "SPELL", "set": "REVENDRETH", "mechanics": ["SECRET"], "collectible": true},
+            {"dbfId": 99999, "id": "CORE_HIDDEN_SECRET", "name": "测试隐藏奥秘", "cost": 3, "cardClass": "MAGE", "rarity": "RARE", "type": "SPELL", "set": "CORE_HIDDEN", "mechanics": ["SECRET"], "collectible": true}
+        ]"#;
+        db.parse_and_load_json(raw).unwrap();
+
+        let wild = db.all_secrets_for_class("MAGE", false);
+        assert_eq!(wild.len(), 3, "Expected 3 unique Mage secrets in Wild, got: {:?}", wild.iter().map(|c| (&c.card_id, &c.name)).collect::<Vec<_>>());
+        assert!(wild.iter().any(|c| c.card_id == "CORE_EX1_287"));
+        assert!(wild.iter().any(|c| c.card_id == "EX1_295"));
+        assert!(wild.iter().any(|c| c.card_id == "REV_513"));
+        assert!(!wild.iter().any(|c| c.set == "VANILLA" || c.set == "CORE_HIDDEN"));
     }
 }

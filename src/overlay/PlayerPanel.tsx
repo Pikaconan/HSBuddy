@@ -110,10 +110,10 @@ export function PlayerPanel({
             text: card.text,
             discoverOwner: "player",
           })}
-          className={`relative flex items-center justify-between overflow-hidden rounded-lg border px-2 py-[3px] text-[11px] transition ${
+            className={`relative flex items-center justify-between overflow-hidden rounded-lg border px-2 py-[3px] text-[11px] transition hover:brightness-110 ${
             isTop
-              ? "border-amber-400/35 bg-amber-950/30"
-              : "border-indigo-400/35 bg-indigo-950/35"
+              ? "border-amber-400/35 bg-amber-950/30 hover:border-amber-300/60"
+              : "border-indigo-400/35 bg-indigo-950/35 hover:border-indigo-300/60"
           }`}
         >
           <div
@@ -318,8 +318,8 @@ export function PlayerPanel({
                         })}
                         className={`relative flex items-center justify-between overflow-hidden rounded-lg border px-2 py-[3px] text-[11px] transition ${
                           empty
-                            ? "border-white/5 bg-slate-950/40 opacity-40"
-                            : "border-white/10 bg-slate-900/70"
+                            ? "border-white/5 bg-slate-950/40 opacity-40 hover:opacity-70"
+                            : "border-white/10 bg-slate-900/70 hover:border-sky-300/45 hover:brightness-110"
                         }`}
                       >
                         <div
@@ -399,7 +399,7 @@ export function PlayerPanel({
                           isHandCard: true,
                           discoverOwner: "player",
                         })}
-                        className="relative flex items-center justify-between overflow-hidden rounded-lg border border-sky-400/20 bg-sky-950/40 px-2 py-[3px] text-[11px]"
+                        className="relative flex items-center justify-between overflow-hidden rounded-lg border border-sky-400/20 bg-sky-950/40 px-2 py-[3px] text-[11px] transition hover:border-sky-300/50 hover:brightness-110"
                       >
                         <div
                           className="pointer-events-none absolute inset-y-0 right-0 w-2/3 opacity-35 bg-cover bg-center"
@@ -440,7 +440,7 @@ export function PlayerPanel({
                         cost: card.cost,
                         text: card.text,
                       })}
-                      className="relative flex items-center justify-between overflow-hidden rounded-lg border border-white/10 bg-slate-900/70 px-2 py-[3px] text-[11px]"
+                      className="relative flex items-center justify-between overflow-hidden rounded-lg border border-white/10 bg-slate-900/70 px-2 py-[3px] text-[11px] transition hover:border-emerald-300/45 hover:brightness-110"
                     >
                       <div
                         className="pointer-events-none absolute inset-y-0 right-0 w-2/3 opacity-40 bg-cover bg-center"
@@ -470,18 +470,14 @@ export function PlayerPanel({
           )}
         </div>
 
-        {/* Footer: Counts & Draw Probabilities */}
-        <div className="border-t border-white/10 bg-black/30 px-3 py-2 text-[10px] text-slate-300 space-y-1">
+        {/* Footer: Counts */}
+        <div className="border-t border-white/10 bg-black/30 px-3 py-2 text-[10px] text-slate-300">
           <div className="flex items-center justify-between">
             <span>牌库 {state?.playerDeckCount ?? 0}</span>
             <span>手牌 {state?.playerHandCount ?? 0}</span>
             <span className={(state?.playerFatigue ?? 0) > 0 ? "text-rose-400 font-bold" : ""}>
               疲劳 {state?.playerFatigue ?? 0}
             </span>
-          </div>
-          <div className="flex items-center justify-between text-sky-300">
-            <span>抽1张: {(state?.drawProbOne ?? 0).toFixed(1)}%</span>
-            <span>抽2张: {(state?.drawProbTwo ?? 0).toFixed(1)}%</span>
           </div>
         </div>
       </div>

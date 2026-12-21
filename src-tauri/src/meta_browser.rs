@@ -2507,6 +2507,17 @@ pub async fn sync_meta_webview(
             if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
                 && is_hsguru_page_url(payload.url())
             {
+                // Skip resyncing while a Cloudflare challenge is active so we never
+                // evaluate extra scripts or re-trigger navigations mid-verification.
+                let cf_active = wv
+                    .state::<AppState>()
+                    .meta_decks
+                    .lock()
+                    .map(|s| s.cf_challenge)
+                    .unwrap_or(false);
+                if cf_active {
+                    return;
+                }
                 // The startup script is fixed at WebView creation. A different
                 // origin or disabled sessionStorage needs the current settings.
                 tauri::async_runtime::spawn(async move {
@@ -2523,6 +2534,14 @@ pub async fn sync_meta_webview(
                 return false;
             }
             if !is_allowed_meta_url(url) {
+                crate::app_log::warn(
+                    "meta_nav",
+                    format!(
+                        "Blocked navigation in meta WebView: scheme={} host={}",
+                        url.scheme(),
+                        url.host_str().unwrap_or("<none>")
+                    ),
+                );
                 return false;
             }
             if is_hsguru_page_url(url) {

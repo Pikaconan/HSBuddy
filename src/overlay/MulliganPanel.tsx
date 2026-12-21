@@ -108,6 +108,7 @@ export function MulliganPanel({
               {mulliganRankMenuOpen && (
                 <div
                   ref={registerInteractiveTarget("mulligan-rank-menu")}
+                  data-no-drag="true"
                   className="absolute right-0 top-full mt-1 z-40 w-28 rounded-xl border border-white/15 bg-slate-950/95 p-1 shadow-2xl backdrop-blur-xl"
                 >
                   {MULLIGAN_RANK_OPTIONS.map((opt) => {

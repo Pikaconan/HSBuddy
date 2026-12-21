@@ -30,8 +30,10 @@ pub fn build_initialization_script(cfg_json: &str, card_dict_json: &str) -> Stri
 
 pub fn build_set_config_eval(cfg_json: &str, card_dict_json: &str) -> String {
     let fallback_boot = build_initialization_script(cfg_json, card_dict_json);
+    // Keep Cloudflare verification interstitials untouched: never re-run fallback_boot
+    // (or trigger duplicate hsbuddy-action:// navigations) while a challenge page is active.
     format!(
-        "if (window.__HSBUDDY_META__) {{ window.__HSBUDDY_META__.setConfig({cfg_json}); }} else {{ {fallback_boot} }}"
+        "if (window.__HSBUDDY_META__) {{ window.__HSBUDDY_META__.setConfig({cfg_json}); }} else if (!(location.pathname || '').startsWith('/cdn-cgi/') && !document.querySelector('#challenge-running, #challenge-stage, #challenge-form, #cf-wrapper, #turnstile-wrapper') && typeof window._cf_chl_opt === 'undefined') {{ {fallback_boot} }}"
     )
 }
 
@@ -63,6 +65,8 @@ mod tests {
         let script = build_set_config_eval(&json, "{}");
         assert!(script.contains(&format!("setConfig({json});")));
         assert!(script.contains(&format!("const INITIAL_CFG = {json};")));
+        assert!(script.contains("#challenge-form"));
+        assert!(script.contains("_cf_chl_opt"));
         assert!(!script.contains("__HSBUDDY_INITIAL_CONFIG__"));
     }
 }

@@ -565,6 +565,7 @@ export interface AppSettings {
   overlayOpacity: number;
   overlayBlur: number;
   overlayLocked: boolean;
+  overlayPositionLocked?: boolean;
   clipboardWatch: boolean;
   autoFollowHearthstone: boolean;
   activeDeckId?: string | null;

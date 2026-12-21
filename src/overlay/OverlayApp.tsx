@@ -62,8 +62,24 @@ export const OverlayApp: React.FC = () => {
   const interactiveTargetsRef = useRef<Map<string, HTMLElement>>(new Map());
   const scrollContainersRef = useRef<Map<string, HTMLElement>>(new Map());
   const interactiveHotspotRef = useRef(false);
+  const activeDragRef = useRef(false);
+  const lastNativeWheelAtRef = useRef(0);
   const relatedCacheRef = useRef<Map<string, CardInfo[]>>(new Map());
   const discoverCacheRef = useRef<Map<string, DiscoverPoolPreview | null>>(new Map());
+
+  const handleDragStateChange = useCallback((dragging: boolean) => {
+    activeDragRef.current = dragging;
+    if (dragging) {
+      setHovered(null);
+      if (!interactiveHotspotRef.current) {
+        interactiveHotspotRef.current = true;
+        api.setOverlayInteractive(true).catch(() => {});
+      }
+    } else if (interactiveHotspotRef.current) {
+      interactiveHotspotRef.current = false;
+      api.setOverlayInteractive(false).catch(() => {});
+    }
+  }, []);
 
   const registerInteractiveTarget = useCallback(
     (key: string) => (el: HTMLElement | null) => {
@@ -253,7 +269,11 @@ export const OverlayApp: React.FC = () => {
     const prefs = subscribeGame(events.onSettingsUpdated, api.getSettings, setSettings);
     void prefs.refresh().catch(() => setSaveError(true));
     const onSaveError = () => setSaveError(true);
+    const onNativeWheel = () => {
+      lastNativeWheelAtRef.current = performance.now();
+    };
     window.addEventListener("hsbuddy-settings-error", onSaveError);
+    window.addEventListener("wheel", onNativeWheel, { passive: true, capture: true });
     api.getRecorderStatus().then(setRecorderStatus).catch(console.error);
     api.getFpsMetrics().then(setFpsMetrics).catch(console.error);
 
@@ -311,6 +331,10 @@ export const OverlayApp: React.FC = () => {
         }
       }),
       events.onCursorPos((cursor) => {
+        if (activeDragRef.current) {
+          setHovered(null);
+          return;
+        }
         if (!cursor.inside) {
           setHovered(null);
           if (interactiveHotspotRef.current) {
@@ -352,13 +376,34 @@ export const OverlayApp: React.FC = () => {
             cursor.y >= rect.top &&
             cursor.y <= rect.bottom
           ) {
-            found = { ...meta, rect };
-            break;
+            // Skip elements scrolled outside their visible scroll container viewport
+            let clipped = false;
+            for (const container of scrollContainersRef.current.values()) {
+              if (container.contains(el)) {
+                const cr = container.getBoundingClientRect();
+                if (
+                  cursor.x < cr.left ||
+                  cursor.x > cr.right ||
+                  cursor.y < cr.top ||
+                  cursor.y > cr.bottom
+                ) {
+                  clipped = true;
+                }
+                break;
+              }
+            }
+            if (!clipped) {
+              found = { ...meta, rect };
+              break;
+            }
           }
         }
         setHovered(found);
       }),
       events.onMouseWheel((ev) => {
+        // Avoid double-scrolling when click-through is temporarily off (live-drag surface)
+        // and WebView2 already delivered a native DOM wheel event.
+        if (performance.now() - lastNativeWheelAtRef.current < 80) return;
         // Scroll whichever registered scroll container the cursor is hovering over, keeping click-through intact
         for (const container of scrollContainersRef.current.values()) {
           const r = container.getBoundingClientRect();
@@ -381,6 +426,7 @@ export const OverlayApp: React.FC = () => {
       game.close();
       prefs.close();
       window.removeEventListener("hsbuddy-settings-error", onSaveError);
+      window.removeEventListener("wheel", onNativeWheel, true);
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
   }, []);
@@ -450,6 +496,7 @@ export const OverlayApp: React.FC = () => {
   };
 
   const locked = settings?.overlayLocked ?? true;
+  const positionLocked = settings?.overlayPositionLocked ?? false;
   const scale = settings?.overlayScale ?? 1.0;
   const opacity = settings?.overlayOpacity ?? 0.78;
   const blur = settings?.overlayBlur ?? 14;
@@ -672,7 +719,19 @@ export const OverlayApp: React.FC = () => {
 
   const showGameplayPanels =
     !locked || Boolean(state?.inGame) || state?.scene === "GAMEPLAY";
-  const controls = { layout, locked, scale, onMove: handlePanelMove };
+  const handleLiveDragEnd = useCallback(() => {
+    void flushLayout().catch(() => {});
+  }, [flushLayout]);
+  const controls = {
+    layout,
+    locked,
+    positionLocked,
+    scale,
+    onMove: handlePanelMove,
+    onDragEnd: handleLiveDragEnd,
+    onDragStateChange: handleDragStateChange,
+    registerInteractiveTarget,
+  };
   const targets = { registerTarget, registerInteractiveTarget, registerScrollContainer };
   const trackingPanels = { controls, state, settings, visible: showGameplayPanels, ...targets };
 
@@ -738,7 +797,12 @@ export const OverlayApp: React.FC = () => {
       <PlayerPanel {...trackingPanels} />
       <OpponentPanel {...trackingPanels} />
       {showGameplayPanels && (
-        <BoardPanels controls={controls} state={state} registerTarget={registerTarget} />
+        <BoardPanels
+          controls={controls}
+          state={state}
+          registerTarget={registerTarget}
+          registerScrollContainer={registerScrollContainer}
+        />
       )}
       {showGameplayPanels && showMulliganGuide && (
         <MulliganPanel

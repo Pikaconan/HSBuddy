@@ -178,11 +178,26 @@ impl SecretEngine {
     }
 
     fn exclude_cards(&mut self, card_ids: &[&str], reason: &str) {
+        let canonical = |id: &str| {
+            let up = id.to_ascii_uppercase();
+            up.strip_prefix("CORE_")
+                .or_else(|| up.strip_prefix("WON_"))
+                .unwrap_or(&up)
+                .to_string()
+        };
+        let target_bases: Vec<String> = card_ids.iter().map(|id| canonical(id)).collect();
         for group in &mut self.active {
             for cand in &mut group.candidates {
-                if !cand.excluded && card_ids.iter().any(|id| cand.card_id.eq_ignore_ascii_case(id)) {
-                    cand.excluded = true;
-                    cand.exclude_reason = Some(reason.to_string());
+                if !cand.excluded {
+                    let cand_base = canonical(&cand.card_id);
+                    if card_ids
+                        .iter()
+                        .any(|id| cand.card_id.eq_ignore_ascii_case(id))
+                        || target_bases.iter().any(|b| b == &cand_base)
+                    {
+                        cand.excluded = true;
+                        cand.exclude_reason = Some(reason.to_string());
+                    }
                 }
             }
         }

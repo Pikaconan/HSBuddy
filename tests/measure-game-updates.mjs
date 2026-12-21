@@ -59,7 +59,7 @@ export async function replay(trace, verifyOverlay, verifyMain) {
         window.mulliganQueries = [];
         window.gameListeners = [];
         const results = {
-          get_settings: { revision: 0, recordingPrompted: true, themeMode: "light", overlayLocked: true },
+          get_settings: { revision: 0, recordingPrompted: true, themeMode: "light", overlayLocked: true, overlayPositionLocked: true },
           list_decks: decks, get_game_state: initial, get_game_summary: summary,
           list_matches: [], resolve_deck_cards: initial.playerDeck, list_deck_mulligan_guides: [],
           list_recordings_with_match: [],

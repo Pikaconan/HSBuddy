@@ -182,7 +182,7 @@ export function OpponentPanel({
                     cost: c.cost,
                     text: c.text,
                   })}
-                  className="relative flex items-center justify-between overflow-hidden rounded-lg border border-sky-400/25 bg-slate-900/75 px-2 py-[3px] text-[11px]"
+                  className="relative flex items-center justify-between overflow-hidden rounded-lg border border-sky-400/25 bg-slate-900/75 px-2 py-[3px] text-[11px] transition hover:border-sky-300/55 hover:brightness-110"
                 >
                   <div
                     className="pointer-events-none absolute inset-y-0 right-0 w-2/3 opacity-35 bg-cover bg-center"
@@ -287,7 +287,7 @@ export function OpponentPanel({
                     cost: card.cost,
                     text: card.text,
                   })}
-                  className="relative flex items-center justify-between overflow-hidden rounded-xl border border-white/10 bg-slate-900/70 px-2 py-1 text-xs"
+                  className="relative flex items-center justify-between overflow-hidden rounded-xl border border-white/10 bg-slate-900/70 px-2 py-1 text-xs transition hover:border-rose-300/45 hover:brightness-110"
                 >
                   <div
                     className="pointer-events-none absolute inset-y-0 right-0 w-2/3 opacity-40 bg-cover bg-center"

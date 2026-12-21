@@ -871,6 +871,16 @@ export const SettingsPage: React.FC<Props> = ({
           {/* Behavior & FPS Monitor Rows */}
           <div className="apple-subtle divide-y divide-[var(--border)] rounded-xl px-4">
             <SettingRow
+              title="锁定浮窗位置"
+              description="开启后固定各浮窗位置并恢复完全鼠标穿透，防止对局中误拖；关闭时可直接按住任意浮窗实时移动"
+              right={
+                <ToggleSwitch
+                  checked={settings.overlayPositionLocked ?? false}
+                  onChange={(v) => updateSettings({ overlayPositionLocked: v })}
+                />
+              }
+            />
+            <SettingRow
               title="自动跟随炉石传说窗口"
               description="自动对齐炉石客户端坐标与尺寸，切出游戏或非对局场景时自动隐藏浮窗"
               right={

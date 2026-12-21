@@ -128,6 +128,14 @@ pub(crate) async fn set_overlay_interactive(
     }
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_ignore_cursor_events(!interactive);
+        if !interactive {
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = overlay.hwnd() {
+                if overlay_win32::is_window_foreground(hwnd.0 as isize) {
+                    let _ = overlay_win32::focus_hearthstone_window();
+                }
+            }
+        }
     }
     Ok(())
 }

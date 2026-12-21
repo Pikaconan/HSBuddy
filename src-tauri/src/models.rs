@@ -851,6 +851,8 @@ pub struct AppSettings {
     pub overlay_opacity: f64,
     pub overlay_blur: f64,
     pub overlay_locked: bool,
+    #[serde(default)]
+    pub overlay_position_locked: bool,
     pub clipboard_watch: bool,
     pub auto_follow_hearthstone: bool,
     #[serde(default)]
@@ -924,6 +926,7 @@ impl Default for AppSettings {
             overlay_opacity: 0.78,
             overlay_blur: 14.0,
             overlay_locked: true,
+            overlay_position_locked: false,
             clipboard_watch: true,
             auto_follow_hearthstone: true,
             active_deck_id: None,
