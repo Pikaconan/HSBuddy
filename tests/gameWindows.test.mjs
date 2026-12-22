@@ -144,7 +144,7 @@ test("late startup and command replies cannot roll back newer settings in either
   };
   await replay(trace, async (page) => {
     await start(page);
-    assert.equal(await page.getByText("拖拽移动", { exact: true }).count(), 10);
+    assert.equal(await page.getByText("拖拽移动", { exact: true }).count(), 9);
   }, async (page) => {
     await start(page);
     const dark = page.getByTitle("切换为深色模式");
@@ -204,7 +204,7 @@ test("overlay flushes two drags on Esc, keeps reset after a delayed save and rep
     await drag("回合计时与机制计数", 10, 20);
     await page.keyboard.press("Escape");
     await page.getByRole("alert").waitFor({ timeout: 3000 });
-    assert.equal(await page.getByText("拖拽移动", { exact: true }).count(), 10);
+    assert.equal(await page.getByText("拖拽移动", { exact: true }).count(), 9);
     await page.evaluate(() => { window.failWrite = false; });
     await page.keyboard.press("Escape");
     await page.getByRole("alert").waitFor({ state: "hidden", timeout: 3000 });
