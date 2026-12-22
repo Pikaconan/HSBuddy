@@ -72,7 +72,14 @@ pub(crate) async fn patch_settings(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<AppSettings, String> {
-    let (merged, theme_changed, lock_changed, meta_sync_needed, news_sync_needed) = {
+    let (
+        merged,
+        theme_changed,
+        lock_changed,
+        meta_sync_needed,
+        news_sync_needed,
+        hp_disabled,
+    ) = {
         let mut guard = state.settings.lock().unwrap();
         let next = apply_settings_patch(&guard, &patch)?;
         let theme_changed = next.theme_mode != guard.theme_mode;
@@ -86,6 +93,7 @@ pub(crate) async fn patch_settings(
                 .as_object()
                 .map(|o| o.contains_key("newsDarkWeb") || o.contains_key("themeMode"))
                 .unwrap_or(false);
+        let hp_disabled = guard.hearthpilot_enabled && !next.hearthpilot_enabled;
         let next = state
             .storage
             .lock()
@@ -97,8 +105,13 @@ pub(crate) async fn patch_settings(
             lock_changed,
             meta_sync_needed,
             news_sync_needed,
+            hp_disabled,
         )
     };
+
+    if hp_disabled {
+        state.hearthpilot.lock().unwrap().stop(Some(&app));
+    }
 
     if theme_changed {
         apply_main_window_theme(&app, &merged.theme_mode);

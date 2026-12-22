@@ -21,6 +21,8 @@ import type {
   FpsMetrics,
   GameStateSnapshot,
   GameSummary,
+  HearthPilotEnvCheck,
+  HearthPilotState,
   LogConfigStatus,
   MatchPageResult,
   MatchQueryFilter,
@@ -301,6 +303,28 @@ export const api = {
     invoke<RecordingInfo>("compress_recording", { recordingId }),
   detectFfmpegPath: (customPath?: string) =>
     invoke<FfmpegDetectResult>("detect_ffmpeg_path", { customPath: customPath ?? null }),
+
+  getHearthPilotState: () => invoke<HearthPilotState>("get_hearthpilot_state"),
+  checkHearthPilotEnv: (
+    rootDir: string,
+    pythonPath?: string | null,
+    device?: string | null
+  ) =>
+    invoke<HearthPilotEnvCheck>("check_hearthpilot_env", {
+      rootDir,
+      pythonPath: pythonPath ?? null,
+      device: device ?? null,
+    }),
+  hearthPilotAction: (
+    action: "advise" | "winrate" | "select_profile" | "restart" | "test_connection" | "replay_file",
+    value?: string | null
+  ) => invoke<HearthPilotState>("hearthpilot_action", { action, value: value ?? null }),
+  pickLocalPath: (mode: "folder" | "python" | "log_file", initialDir?: string | null) =>
+    invoke<string | null>("pick_local_path_cmd", {
+      mode,
+      initialDir: initialDir ?? null,
+    }),
+  openPluginUrl: (url: string) => invoke<void>("open_plugin_url_cmd", { url }),
 };
 
 export function installFrontendErrorLogging(windowTag: string): void {
@@ -382,6 +406,8 @@ export const events = {
     listen<NewsBrowserStatus>("news-status-updated", (e) => cb(e.payload)),
   onNavigateMainTab: (cb: (tab: string) => void): Promise<UnlistenFn> =>
     listen<string>("navigate-main-tab", (e) => cb(e.payload), { target: "main" }),
+  onHearthPilotState: (cb: (state: HearthPilotState) => void): Promise<UnlistenFn> =>
+    listen<HearthPilotState>("hearthpilot-state-updated", (e) => cb(e.payload)),
 };
 
 export function recordingStreamUrl(recordingId: string): string {

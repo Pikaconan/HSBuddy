@@ -755,6 +755,10 @@ fn default_mulligan_guide_pos() -> PanelPosition {
     PanelPosition { x: 340.0, y: 120.0 }
 }
 
+fn default_hearthpilot_panel_pos() -> PanelPosition {
+    PanelPosition { x: 268.0, y: 180.0 }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayLayout {
@@ -778,6 +782,8 @@ pub struct OverlayLayout {
     pub discover_pool: PanelPosition,
     #[serde(default = "default_mulligan_guide_pos")]
     pub mulligan_guide: PanelPosition,
+    #[serde(default = "default_hearthpilot_panel_pos")]
+    pub hearthpilot_panel: PanelPosition,
 }
 
 impl Default for OverlayLayout {
@@ -795,6 +801,7 @@ impl Default for OverlayLayout {
             opponent_counters: default_opponent_counters_pos(),
             discover_pool: default_discover_pool_pos(),
             mulligan_guide: default_mulligan_guide_pos(),
+            hearthpilot_panel: default_hearthpilot_panel_pos(),
         }
     }
 }
@@ -829,6 +836,10 @@ fn default_theme_mode() -> String {
 
 fn default_overlay_theme() -> String {
     "dark".to_string()
+}
+
+fn default_hearthpilot_device() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -909,6 +920,14 @@ pub struct AppSettings {
     pub bnet_sync_region: bool,
     #[serde(default = "default_true")]
     pub bnet_mask_email: bool,
+    #[serde(default)]
+    pub hearthpilot_enabled: bool,
+    #[serde(default)]
+    pub hearthpilot_root: String,
+    #[serde(default)]
+    pub hearthpilot_python_path: String,
+    #[serde(default = "default_hearthpilot_device")]
+    pub hearthpilot_device: String, // "auto" | "cuda" | "cpu"
     pub layout: OverlayLayout,
 }
 
@@ -956,6 +975,10 @@ impl Default for AppSettings {
             bnet_exe_path: String::new(),
             bnet_sync_region: true,
             bnet_mask_email: true,
+            hearthpilot_enabled: false,
+            hearthpilot_root: String::new(),
+            hearthpilot_python_path: String::new(),
+            hearthpilot_device: default_hearthpilot_device(),
             layout: OverlayLayout::default(),
         }
     }

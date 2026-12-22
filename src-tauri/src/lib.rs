@@ -10,6 +10,7 @@ mod deck_support;
 pub mod discover_pool;
 pub mod game_state;
 pub mod game_updates;
+pub mod hearthpilot;
 pub mod log_config;
 pub mod log_watcher;
 pub mod meta_browser;
@@ -33,6 +34,7 @@ use crate::card_db::CardDb;
 use crate::commands::settings::apply_main_window_theme;
 use crate::game_state::GameState;
 use crate::game_updates::GameSummary;
+use crate::hearthpilot::HearthPilotManager;
 use crate::models::{AppSettings, Deck, MetaDecksSnapshot, MetaTierSnapshot};
 use crate::pending::{flush_pending_matches, PendingQueue};
 use crate::recorder::{FpsMonitorManager, RecorderManager};
@@ -57,6 +59,7 @@ pub struct AppState {
     pub last_meta_copied_code: Arc<Mutex<Option<(String, Instant)>>>,
     pub meta_decks: Arc<Mutex<MetaDecksSnapshot>>,
     pub meta_tiers: Arc<Mutex<MetaTierSnapshot>>,
+    pub hearthpilot: Arc<Mutex<HearthPilotManager>>,
 }
 
 impl AppState {
@@ -280,6 +283,7 @@ pub fn run() {
         last_meta_copied_code: Arc::new(Mutex::new(None)),
         meta_decks: Arc::new(Mutex::new(MetaDecksSnapshot::default())),
         meta_tiers: Arc::new(Mutex::new(MetaTierSnapshot::default())),
+        hearthpilot: Arc::new(Mutex::new(HearthPilotManager::default())),
     };
     // Immediately flush any persisted pending writes from a previous crashed/locked exit
     flush_pending_matches(&state, None);
@@ -296,6 +300,9 @@ pub fn run() {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { .. } = event {
                     let app = window.app_handle();
+                    if let Ok(mut hp) = app.state::<AppState>().hearthpilot.lock() {
+                        hp.stop(None);
+                    }
                     if let Some(wv) = app.get_webview(meta_browser::META_WEBVIEW_LABEL) {
                         let _ = wv.close();
                     }
@@ -400,6 +407,11 @@ pub fn run() {
             commands::diagnostics::open_logs_folder,
             commands::recordings::compress_recording,
             commands::recordings::detect_ffmpeg_path,
+            commands::plugins::get_hearthpilot_state,
+            commands::plugins::check_hearthpilot_env,
+            commands::plugins::hearthpilot_action,
+            commands::plugins::pick_local_path_cmd,
+            commands::plugins::open_plugin_url_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HSBuddy Tauri application");
@@ -408,6 +420,9 @@ pub fn run() {
         if let RunEvent::Exit = event {
             app_log::info("shutdown", "HSBuddy exiting cleanly");
             let state = app_handle.state::<AppState>();
+            if let Ok(mut hp) = state.hearthpilot.lock() {
+                hp.stop(None);
+            }
             if let Ok(mut mon) = state.fps_monitor.lock() {
                 mon.stop();
             }

@@ -7,5 +7,6 @@ pub(crate) mod matches;
 pub(crate) mod meta;
 pub(crate) mod news;
 pub(crate) mod overlay;
+pub(crate) mod plugins;
 pub(crate) mod recordings;
 pub(crate) mod settings;

@@ -538,6 +538,7 @@ export interface OverlayLayout {
   opponentCounters?: PanelPosition;
   discoverPool?: PanelPosition;
   mulliganGuide?: PanelPosition;
+  hearthpilotPanel?: PanelPosition;
 }
 
 export type RecordingQuality = "ultra60" | "native60" | "1080p60";
@@ -594,6 +595,10 @@ export interface AppSettings {
   bnetSyncRegion?: boolean;
   bnetMaskEmail?: boolean;
   newsDarkWeb?: boolean;
+  hearthpilotEnabled?: boolean;
+  hearthpilotRoot?: string;
+  hearthpilotPythonPath?: string;
+  hearthpilotDevice?: "auto" | "cuda" | "cpu" | string;
   layout: OverlayLayout;
 }
 
@@ -926,4 +931,106 @@ export function cardRenderUrl(
   size: "256x" | "512x" = "256x"
 ): string {
   return `https://art.hearthstonejson.com/v1/render/latest/${locale}/${size}/${cardId}.png`;
+}
+
+export interface HearthPilotEnvCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+  hintCommand?: string | null;
+}
+
+export interface HearthPilotEnvCheck {
+  ready: boolean;
+  resolvedRoot?: string | null;
+  resolvedPython?: string | null;
+  resolvedDotnet?: string | null;
+  resolvedCheckpoint?: string | null;
+  cudaAvailable: boolean;
+  items: HearthPilotEnvCheckItem[];
+}
+
+export interface HearthPilotProfileEntry {
+  id: string;
+  label: string;
+  deckName: string;
+  hasModel: boolean;
+  isAuto: boolean;
+}
+
+export interface HearthPilotWinrate {
+  text: string;
+  winProb?: number | null;
+  neuralWinProb?: number | null;
+  tone: "muted" | "good" | "mid" | "bad" | string;
+}
+
+export interface HearthPilotCardChoice {
+  cardId: string;
+  name: string;
+  cost: number;
+}
+
+export interface HearthPilotMulliganView {
+  keep: HearthPilotCardChoice[];
+  replace: HearthPilotCardChoice[];
+}
+
+export interface HearthPilotChooseOption {
+  index: number;
+  cardId: string;
+  name: string;
+  cost: number;
+  scoreText: string;
+  lethal: boolean;
+  isBest: boolean;
+}
+
+export interface HearthPilotChooseView {
+  sourceName: string;
+  options: HearthPilotChooseOption[];
+}
+
+export interface HearthPilotFollowUp {
+  index: number;
+  text: string;
+}
+
+export interface HearthPilotCandidate {
+  text: string;
+  scoreText: string;
+  isBest: boolean;
+}
+
+export interface HearthPilotAdviseView {
+  metaLine?: string | null;
+  rerankerChanged: boolean;
+  nextStep?: string | null;
+  followUps: HearthPilotFollowUp[];
+  candidates: HearthPilotCandidate[];
+  warnings: string[];
+}
+
+export interface HearthPilotState {
+  running: boolean;
+  modelReady: boolean;
+  phase: "stopped" | "booting" | "ready" | "evaluating" | "error" | string;
+  dotColor: "amber" | "emerald" | "rose" | string;
+  title: string;
+  activeProfile: string;
+  activeProfileLabel: string;
+  profiles: HearthPilotProfileEntry[];
+  inGame: boolean;
+  pausedReason?: string | null;
+  posteriorText: string;
+  winrate: HearthPilotWinrate;
+  lethalBanner?: string | null;
+  responseKind: "none" | "mulligan" | "choose" | "advise" | string;
+  mulligan?: HearthPilotMulliganView | null;
+  choose?: HearthPilotChooseView | null;
+  advise?: HearthPilotAdviseView | null;
+  footer: string;
+  lastError?: string | null;
+  updatedAt: number;
 }

@@ -17,6 +17,7 @@ import {
   type DiscoverPoolPreview,
   type FpsMetrics,
   type GameStateSnapshot,
+  type HearthPilotState,
   type MulliganLookupResult,
   type OverlayLayout,
   type PanelPosition,
@@ -29,6 +30,7 @@ import { StatusPanels } from "./StatusPanels";
 import { PlayerPanel } from "./PlayerPanel";
 import { OpponentPanel } from "./OpponentPanel";
 import { BoardPanels } from "./BoardPanels";
+import { HearthPilotPanel } from "./HearthPilotPanel";
 import { HoverPreview } from "./HoverPreview";
 
 export const OverlayApp: React.FC = () => {
@@ -36,6 +38,7 @@ export const OverlayApp: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [recorderStatus, setRecorderStatus] = useState<RecorderStatus | null>(null);
   const [fpsMetrics, setFpsMetrics] = useState<FpsMetrics | null>(null);
+  const [hpState, setHpState] = useState<HearthPilotState | null>(null);
   const [hovered, setHovered] = useState<HoverItem | null>(null);
   const [cachedRenderSrc, setCachedRenderSrc] = useState<Record<string, string>>({});
   const [relatedCards, setRelatedCards] = useState<CardInfo[]>([]);
@@ -276,10 +279,12 @@ export const OverlayApp: React.FC = () => {
     window.addEventListener("wheel", onNativeWheel, { passive: true, capture: true });
     api.getRecorderStatus().then(setRecorderStatus).catch(console.error);
     api.getFpsMetrics().then(setFpsMetrics).catch(console.error);
+    api.getHearthPilotState().then(setHpState).catch(() => {});
 
     const unlisteners = [
       events.onRecorderStatus(setRecorderStatus),
       events.onFpsMetrics(setFpsMetrics),
+      events.onHearthPilotState(setHpState),
       events.onCardDbUpdated(() => {
         setCardDbVersion((v) => v + 1);
       }),
@@ -624,6 +629,10 @@ export const OverlayApp: React.FC = () => {
     x: Math.max(16, Math.round(window.innerWidth / 2 - 210)),
     y: Math.max(96, Math.round(window.innerHeight * 0.16)),
   };
+  const defaultHearthPilotPos: PanelPosition = {
+    x: 268,
+    y: Math.max(120, Math.round(window.innerHeight * 0.22)),
+  };
 
   const baseLayout: Required<OverlayLayout> = settings?.layout
     ? {
@@ -636,6 +645,7 @@ export const OverlayApp: React.FC = () => {
         opponentCounters: settings.layout.opponentCounters ?? defaultOpponentCountersPos,
         discoverPool: settings.layout.discoverPool ?? defaultDiscoverPoolPos,
         mulliganGuide: settings.layout.mulliganGuide ?? defaultMulliganGuidePos,
+        hearthpilotPanel: settings.layout.hearthpilotPanel ?? defaultHearthPilotPos,
       }
     : {
         playerDeck: { x: Math.max(16, window.innerWidth - 260), y: 40 },
@@ -650,6 +660,7 @@ export const OverlayApp: React.FC = () => {
         opponentCounters: defaultOpponentCountersPos,
         discoverPool: defaultDiscoverPoolPos,
         mulliganGuide: defaultMulliganGuidePos,
+        hearthpilotPanel: defaultHearthPilotPos,
       };
 
   const layout = { ...baseLayout, ...draft };
@@ -699,6 +710,10 @@ export const OverlayApp: React.FC = () => {
       mulliganGuide: {
         x: Math.max(16, Math.round(window.innerWidth / 2 - 210)),
         y: Math.max(96, Math.round(window.innerHeight * 0.16)),
+      },
+      hearthpilotPanel: {
+        x: 268,
+        y: Math.max(120, Math.round(window.innerHeight * 0.22)),
       },
     };
     pending.current = defaultLayout;
@@ -804,6 +819,15 @@ export const OverlayApp: React.FC = () => {
           registerScrollContainer={registerScrollContainer}
         />
       )}
+      <HearthPilotPanel
+        controls={controls}
+        state={state}
+        settings={settings}
+        hpState={hpState}
+        visible={showGameplayPanels}
+        registerInteractiveTarget={registerInteractiveTarget}
+        registerScrollContainer={registerScrollContainer}
+      />
       {showGameplayPanels && showMulliganGuide && (
         <MulliganPanel
           controls={controls}

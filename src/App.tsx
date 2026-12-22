@@ -15,6 +15,7 @@ import {
   Monitor,
   Moon,
   Newspaper,
+  Plug,
   RefreshCw,
   Settings,
   Sparkles,
@@ -49,10 +50,11 @@ import { DeckLibrary } from "./components/DeckLibrary";
 import { MatchStats } from "./components/MatchStats";
 import { MetaBrowser } from "./components/MetaBrowser";
 import { NewsBrowser, resetPersistedNewsReader } from "./components/NewsBrowser";
+import { PluginsPage } from "./components/PluginsPage";
 import { SettingsPage } from "./components/SettingsPage";
 import { formatTime } from "./components/ReplayVideoModal";
 
-type TabId = "decks" | "cards" | "meta" | "news" | "stats" | "accounts" | "settings";
+type TabId = "decks" | "cards" | "meta" | "news" | "stats" | "accounts" | "plugins" | "settings";
 
 class TabErrorBoundary extends React.Component<
   { children: React.ReactNode; resetKey: string },
@@ -246,6 +248,7 @@ export const App: React.FC = () => {
           nextTab === "news" ||
           nextTab === "stats" ||
           nextTab === "accounts" ||
+          nextTab === "plugins" ||
           nextTab === "settings"
         ) {
           setStatsDeck(null);
@@ -320,6 +323,7 @@ export const App: React.FC = () => {
     { id: "news", label: "最新资讯", icon: <Newspaper className="h-4 w-4" /> },
     { id: "stats", label: "战绩统计", icon: <BarChart3 className="h-4 w-4" /> },
     { id: "accounts", label: "战网账号", icon: <Users className="h-4 w-4" /> },
+    { id: "plugins", label: "扩展插件", icon: <Plug className="h-4 w-4" /> },
     { id: "settings", label: "系统设置", icon: <Settings className="h-4 w-4" /> },
   ];
 
@@ -586,6 +590,13 @@ export const App: React.FC = () => {
               settings={settings}
               hearthstoneRunning={hearthstoneRunning}
               inGame={Boolean(gameState?.inGame)}
+              onSettingsChanged={setSettings}
+            />
+          )}
+          {tab === "plugins" && (
+            <PluginsPage
+              settings={settings}
+              hearthstoneRunning={hearthstoneRunning}
               onSettingsChanged={setSettings}
             />
           )}

@@ -15,7 +15,7 @@ description: >-
    `git log <prev_tag>..HEAD --oneline`
 2. 确认工作区没有未意料到的临时文件（`git status --short`），且不改动或删除用户的 `docs/` 目录。
 
-## 2. 同步版本号与更新日志
+## 2. 同步版本号、更新日志与对外文档
 将版本号 `X.Y.Z` 同步更新到以下全部 5 个文件（缺一不可，否则 CI `cargo test --locked` 会失败）：
 1. `package.json`（`"version": "X.Y.Z"`）
 2. `package-lock.json`（顶层与 `packages[""]` 两处 `"version": "X.Y.Z"`）
@@ -31,17 +31,23 @@ description: >-
 - ...
 ```
 
+若本版本包含用户可见的新增功能、交互变更或目录/数据路径变化，**必须同步更新以下两份对外展示文档**（同时严守 `AGENTS.md` 红线）：
+1. `README.md`：更新核心功能说明、目录结构、数据目录与致谢；保持联系邮箱为纯文本 `pikaconan@qq.com`（不添加 `mailto:` 前缀）。
+2. `hsbuddy.html`：同步更新落地页 Hero 简介、核心亮点/生态卡片与交互描述（推送后由 `pages.yml` 自动部署）；不添加「发送邮件」按钮，页脚不展示 QQ 群与邮箱。
+
 ## 3. 发版前本地校验
-1. 前端类型检查与构建：`npm.cmd run build`
-2. 干跑验证 `CHANGELOG.md` 截取结果非空且内容准确（使用与 `.github/workflows/release.yml` 一致的 PowerShell 正则）。
-3. Rust 锁定依赖单元测试：`cargo test --offline --locked --manifest-path src-tauri/Cargo.toml`（确认全部通过且 0 warning）。
+1. 注入脚本语法校验：`npm.cmd run check:inject`
+2. 前端类型检查、构建与纯 Node 单测：`npm.cmd run build` 及 `tests/*.test.mjs`
+3. 干跑验证 `CHANGELOG.md` 截取结果非空且内容准确（使用与 `.github/workflows/release.yml` 一致的 PowerShell 正则）。
+4. Rust 锁定依赖单元测试：`cargo test --offline --locked --manifest-path src-tauri/Cargo.toml`（确认全部通过且 0 warning）。
 
 ## 4. 提交、打标签并触发自动发布
 仅在用户明确要求发版/推送时执行，分步运行：
-1. `git add CHANGELOG.md package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json`
-2. `git commit -m "chore: release vX.Y.Z"`
-3. `git tag -a vX.Y.Z -m "Release vX.Y.Z"`
-4. `git push origin main`
-5. `git push origin vX.Y.Z`
+1. 若有未提交的功能/文档改动，先按语义提交（包含更新后的 `README.md`、`hsbuddy.html` 等）；
+2. `git add CHANGELOG.md package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json`（如文档随发版提交则一并加入）
+3. `git commit -m "chore: release vX.Y.Z"`
+4. `git tag -a vX.Y.Z -m "Release vX.Y.Z"`
+5. `git push origin main`
+6. `git push origin vX.Y.Z`
 
-完成后告知用户提交哈希、标签名以及 GitHub Actions / Releases 页面链接。
+完成后告知用户提交哈希、标签名以及 GitHub Actions / Releases 页面链接；若用户同时要求更新交接文档，再同步更新本地 `docs/HANDOFF.md`（已 gitignore，不提交）。
