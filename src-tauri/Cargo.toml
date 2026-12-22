@@ -1,6 +1,6 @@
 [package]
 name = "hsbuddy"
-version = "0.5.1"
+version = "0.6.0"
 description = "Hearthstone Deck Tracker built with Tauri v2, Rust, and React"
 authors = ["HSBuddy"]
 edition = "2021"
