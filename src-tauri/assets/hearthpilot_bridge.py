@@ -146,10 +146,13 @@ class HeadlessHearthPilotBridge:
         self.model_ready = False
         self.boot_error = None
         self.req_seq = 0
+        self.replay_seq = 0
+        self.replay_pending_path = None
+        self.replay_active = False
+        self.history_catchup = False
         self.last_scheduled_sig = None
         self.turn_eval_count = 0
         self.last_eval_turn = -1
-        self.pending_replay_path = None
 
         self.state = {
             "running": True,
@@ -347,7 +350,6 @@ class HeadlessHearthPilotBridge:
         self.state["advise"] = None
         self.turn_eval_count = 0
         self.last_eval_turn = -1
-        self.pending_replay_path = None
 
     def _invalidate_advice(self):
         self.req_seq += 1
@@ -416,11 +418,20 @@ class HeadlessHearthPilotBridge:
                 self.state["dotColor"] = dot
                 self.state["lastError"] = error
                 self.state["footer"] = error or message
-                if self.model_ready and self.pending_replay_path:
-                    pending_replay = self.pending_replay_path
-                    self.pending_replay_path = None
+                if self.model_ready and self.replay_pending_path:
+                    if self.history_catchup:
+                        # Always defer to history catch-up completion first: an
+                        # instantaneous historical game_start/COMPLETE state must
+                        # not cancel the queued replay before EOF.
+                        self.state["footer"] = "历史日志追平中，完成后自动开始离线回放…"
+                    elif self._live_game_active_locked():
+                        self.replay_pending_path = None
+                        self.state["footer"] = "实战对局进行中，已取消排队的离线回放"
+                    else:
+                        pending_replay = self.replay_pending_path
+                        self.replay_pending_path = None
                 elif not self.model_ready:
-                    self.pending_replay_path = None
+                    self.replay_pending_path = None
                 self._emit_state()
         if pending_replay:
             self._replay_file(pending_replay)
@@ -543,11 +554,22 @@ class HeadlessHearthPilotBridge:
                     self.state["footer"] = "局面评估失败"
                     self._emit_state()
 
-    def _apply_response(self, resp: dict):
+    def _apply_response(self, resp: dict, offline_replay: bool = False):
         if not resp.get("ok"):
             self.state["phase"] = "error"
             self.state["dotColor"] = "rose"
-            self.state["footer"] = "评估失败"
+            if offline_replay:
+                reason = resp.get("error") or resp.get("errorMessage") or resp.get("message")
+                reason_text = str(reason).strip() if reason is not None else ""
+                footer = (
+                    f"离线回放评估失败：{reason_text[:160]}"
+                    if reason_text
+                    else "离线回放评估失败"
+                )
+                self.state["footer"] = footer
+                self.state["lastError"] = footer
+            else:
+                self.state["footer"] = "评估失败"
             return
 
         self.state["phase"] = "ready"
@@ -681,6 +703,10 @@ class HeadlessHearthPilotBridge:
 
     def _manual_advise(self):
         with self.tracker_lock:
+            if self.paused:
+                self.state["footer"] = self.paused_reason or "当前模式不支持 HearthPilot，已暂停"
+                self._emit_state()
+                return
             if not self.tracker.in_game:
                 self.state["footer"] = "当前未检测到进行中的对局"
                 self._emit_state()
@@ -694,6 +720,10 @@ class HeadlessHearthPilotBridge:
 
     def _manual_winrate(self):
         with self.tracker_lock:
+            if self.paused:
+                self.state["footer"] = self.paused_reason or "当前模式不支持 HearthPilot，已暂停"
+                self._emit_state()
+                return
             if not self.tracker.in_game:
                 self.state["footer"] = "当前未检测到进行中的对局"
                 self._emit_state()
@@ -743,6 +773,16 @@ class HeadlessHearthPilotBridge:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _live_game_active_locked(self) -> bool:
+        return bool(self.tracker.in_game or self.state.get("inGame"))
+
+    def _cancel_replay_locked(self) -> bool:
+        had_replay = self.replay_active or self.replay_pending_path is not None
+        self.replay_pending_path = None
+        self.replay_active = False
+        self.replay_seq += 1
+        return had_replay
+
     def _replay_file(self, path_str: str):
         path = Path(path_str)
         if not path.is_file():
@@ -751,16 +791,29 @@ class HeadlessHearthPilotBridge:
                 self._emit_state()
             return
         with self.tracker_lock:
+            if self.history_catchup:
+                # Cold-start history catch-up: keep the replay queued until EOF
+                # so historical game_start events cannot swallow it.
+                self.replay_pending_path = path_str
+                self.state["footer"] = "正在追平历史日志，完成后自动开始离线回放…"
+                self._emit_state()
+                return
+            if self._live_game_active_locked():
+                self.replay_pending_path = None
+                self.state["footer"] = "实战对局进行中，暂不执行离线回放"
+                self._emit_state()
+                return
             if not self.model_ready or self.daemon is None:
                 if self.boot_error is None:
-                    self.pending_replay_path = path_str
+                    self.replay_pending_path = path_str
                     self.state["footer"] = "引擎预热中，就绪后自动开始离线回放…"
                 else:
                     self.state["footer"] = self.boot_error
                 self._emit_state()
                 return
-            self.req_seq += 1
-            seq = self.req_seq
+            self.replay_seq += 1
+            seq = self.replay_seq
+            self.replay_active = True
             daemon = self.daemon
             profile = dict(self.effective_profile)
             self.state["phase"] = "evaluating"
@@ -775,30 +828,108 @@ class HeadlessHearthPilotBridge:
             try:
                 with path.open(encoding="utf-8", errors="replace") as stream:
                     for line in stream:
+                        with self.tracker_lock:
+                            if seq != self.replay_seq or self._live_game_active_locked():
+                                return
                         tracker.feed_line(line)
                         if tracker.block_depth == 0 and tracker.is_our_main_turn():
                             signature = tracker.state_signature()
                             if signature is not None and signature != last_signature:
                                 last_signature = signature
                                 request = tracker.build_advise_request()
+                with self.tracker_lock:
+                    if seq != self.replay_seq:
+                        return
+                    if self._live_game_active_locked():
+                        self.replay_active = False
+                        self.state["footer"] = "实战对局开始，已作废离线回放"
+                        self._emit_state()
+                        return
                 if request:
-                    self._run_request(request, seq, daemon)
+                    self._run_replay_request(request, seq, daemon)
                 else:
                     with self.tracker_lock:
-                        if seq == self.req_seq:
+                        if seq == self.replay_seq and not self._live_game_active_locked():
+                            self.replay_active = False
                             self.state["phase"] = "ready"
                             self.state["dotColor"] = "amber"
                             self.state["footer"] = "日志中未解析到我方回合"
                             self._emit_state()
             except Exception:
                 with self.tracker_lock:
-                    if seq == self.req_seq:
+                    if seq == self.replay_seq and not self._live_game_active_locked():
+                        self.replay_active = False
                         self.state["phase"] = "error"
                         self.state["dotColor"] = "rose"
                         self.state["footer"] = "无法回放日志"
                         self._emit_state()
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _run_replay_request(self, request: dict, seq: int, daemon):
+        """Run an offline replay request on its own sequence/result lane so it can
+        never overwrite a live match's advice or `inGame` state."""
+        try:
+            with self.request_lock:
+                with self.tracker_lock:
+                    if (
+                        seq != self.replay_seq
+                        or not self.running
+                        or daemon is None
+                        or self._live_game_active_locked()
+                    ):
+                        return
+                    self.replay_active = True
+                response = dict(daemon.request(request))
+                response["_req_seq"] = seq
+                response["_meta"] = self._advise_meta(request)
+                if request.get("type") == "mulligan":
+                    response["_mulligan_meta"] = {
+                        "opponentClass": request.get("opponentClass", ""),
+                        "hasCoin": bool(request.get("hasCoin")),
+                    }
+                with self.tracker_lock:
+                    if (
+                        seq == self.replay_seq
+                        and self.running
+                        and not self._live_game_active_locked()
+                    ):
+                        self.replay_active = False
+                        self._apply_response(response, offline_replay=True)
+                        self._emit_state()
+                    elif seq == self.replay_seq:
+                        self.replay_active = False
+        except Exception:
+            with self.tracker_lock:
+                if seq == self.replay_seq and not self._live_game_active_locked():
+                    self.replay_active = False
+                    self.state["phase"] = "error"
+                    self.state["dotColor"] = "rose"
+                    self.state["footer"] = "离线回放评估失败"
+                    self._emit_state()
+
+    def _finish_history_catchup(self):
+        """Called when the initial catch-up read of Power.log reaches EOF."""
+        pending_to_start = None
+        with self.tracker_lock:
+            if not self.history_catchup:
+                return
+            self.history_catchup = False
+            if self.replay_pending_path:
+                if self._live_game_active_locked():
+                    self.replay_pending_path = None
+                    self.state["footer"] = "历史日志追平后检测到进行中的实战对局，已取消排队的离线回放"
+                    self._emit_state()
+                elif self.model_ready and self.daemon is not None:
+                    pending_to_start = self.replay_pending_path
+                    self.replay_pending_path = None
+                    self.state["footer"] = "历史日志已追平，正在开始离线回放…"
+                    self._emit_state()
+                else:
+                    self.state["footer"] = "历史日志已追平，离线回放已排队，模型就绪后自动开始"
+                    self._emit_state()
+        if pending_to_start:
+            self._replay_file(pending_to_start)
 
     def _feed_live_line(self, line: str):
         with self.tracker_lock:
@@ -809,12 +940,20 @@ class HeadlessHearthPilotBridge:
             if event and event[0] in ("game_start", "game_over"):
                 self._invalidate_advice()
                 if event[0] == "game_start":
+                    had_replay = False
+                    if not self.history_catchup:
+                        had_replay = self._cancel_replay_locked()
                     self.menu_tracker.mark_gameplay()
                     self.state["inGame"] = True
                     self._clear_advice("对局开始，等待局面…")
+                    if had_replay:
+                        self.state["footer"] = "实战对局已开始，已作废未完成的离线回放"
                 else:
+                    self.tracker.in_game = False
                     self.state["inGame"] = False
                     self._clear_advice("本局结束，等待下一局…")
+                    if self.replay_pending_path:
+                        self.state["footer"] = "本局结束 · 离线回放仍在排队，模型就绪后自动开始"
                 self._emit_state()
 
     def _poll_menu(self, session: Path):
@@ -913,10 +1052,16 @@ class HeadlessHearthPilotBridge:
                         if stream is None and latest is not None and latest.is_file():
                             stream = latest.open("rb")
                             with self.tracker_lock:
+                                self.history_catchup = True
                                 if self.model_ready:
-                                    self.state["footer"] = (
-                                        f"模型已就绪 · 正在监听 Power.log"
-                                    )
+                                    if self.replay_pending_path:
+                                        self.state["footer"] = (
+                                            "模型已就绪 · 正在追平历史日志，完成后自动开始离线回放…"
+                                        )
+                                    else:
+                                        self.state["footer"] = (
+                                            "模型已就绪 · 正在追平历史 Power.log…"
+                                        )
                                     self._emit_state()
                     except OSError:
                         if stream is not None:
@@ -942,8 +1087,15 @@ class HeadlessHearthPilotBridge:
                         self._feed_live_line(line.decode("utf-8", errors="replace"))
                         continue
                     if line:
+                        # Partial (non-newline-terminated) trailing line: rewind
+                        # to wait for the rest, but if this was the only content
+                        # left during history catch-up, EOF is reached for the
+                        # current historical snapshot.
                         stream.seek(offset)
+                        if self.history_catchup:
+                            self._finish_history_catchup()
                     else:
+                        self._finish_history_catchup()
                         self._request_current_advice()
                 except OSError:
                     stream.close()

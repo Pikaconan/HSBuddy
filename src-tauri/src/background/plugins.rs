@@ -21,7 +21,7 @@ pub(super) fn spawn(app: AppHandle) {
                 let gs = state.game_state.lock().unwrap();
                 (
                     gs.in_game,
-                    gs.game_format.eq_ignore_ascii_case("STANDARD"),
+                    gs.is_standard_constructed(),
                     gs.active_deck.clone(),
                 )
             };

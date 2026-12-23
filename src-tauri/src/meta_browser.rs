@@ -2691,18 +2691,7 @@ pub async fn open_meta_external(app: &AppHandle) -> Result<(), String> {
             }
         });
 
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &current])
-            .spawn()
-            .map_err(|e| format!("无法打开系统浏览器: {}", e))?;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = current;
-    }
-    Ok(())
+    crate::external_url::open_external_url(&current)
 }
 
 pub async fn get_status(app: &AppHandle) -> Result<MetaBrowserStatus, String> {

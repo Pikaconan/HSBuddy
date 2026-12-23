@@ -47,8 +47,28 @@ impl GameState {
                 }
                 if matches!(
                     ent.card_type.as_str(),
-                    "HERO" | "HERO_POWER" | "ENCHANTMENT" | "GAME" | "PLAYER"
+                    "HERO_POWER" | "ENCHANTMENT" | "GAME" | "PLAYER"
                 ) {
+                    continue;
+                }
+                // Only the true opening hero is excluded. Any entity confirmed
+                // to originate from the original DECK/HAND (initial_in_deck or
+                // pre-reconnect/drawn history) is never treated as the opening
+                // hero, even after a hero-card transform updates HERO_ENTITY to
+                // point at that played entity.
+                let known_deck_origin = ent.initial_in_deck
+                    || self.drawn_from_base_entities.contains(&eid)
+                    || self.pre_reconnect_origins.contains_key(&eid);
+                let is_opening_hero = ent.card_type == "HERO"
+                    && !known_deck_origin
+                    && !ent.has_any_creator()
+                    && (self
+                        .opening_hero_entity_ids
+                        .values()
+                        .any(|&hid| hid == eid)
+                        || (ent.zone == "PLAY"
+                            && self.hero_entity_ids.values().any(|&hid| hid == eid)));
+                if is_opening_hero {
                     continue;
                 }
                 let transformed_away = ent.transformed

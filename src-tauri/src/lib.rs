@@ -8,6 +8,7 @@ pub mod counters;
 pub mod deck_code;
 mod deck_support;
 pub mod discover_pool;
+pub mod external_url;
 pub mod game_state;
 pub mod game_updates;
 pub mod hearthpilot;

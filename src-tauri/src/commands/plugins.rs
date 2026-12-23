@@ -38,7 +38,7 @@ pub(crate) async fn hearthpilot_action(
         let gs = state.game_state.lock().unwrap();
         (
             gs.in_game,
-            gs.game_format.eq_ignore_ascii_case("STANDARD"),
+            gs.is_standard_constructed(),
             gs.active_deck.clone(),
         )
     };
@@ -57,6 +57,7 @@ pub(crate) async fn hearthpilot_action(
             }
             let mut test_settings = settings.clone();
             test_settings.hearthpilot_enabled = true;
+            mgr.reset_retry_state();
             mgr.touch_manual_keepalive(Duration::from_secs(300));
             mgr.sync_lifecycle(
                 &app,
@@ -70,6 +71,8 @@ pub(crate) async fn hearthpilot_action(
         }
         "restart" => {
             mgr.stop(Some(&app));
+            // Explicit manual retry clears the circuit breaker/backoff.
+            mgr.reset_retry_state();
             if settings.hearthpilot_enabled {
                 if !hs_running {
                     mgr.touch_manual_keepalive(Duration::from_secs(300));
@@ -90,6 +93,9 @@ pub(crate) async fn hearthpilot_action(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "请先选择需要回放的 Power.log 文件".to_string())?;
+            if in_game {
+                return Err("实战对局进行中，暂不执行离线回放，请在对局结束后再试".to_string());
+            }
             if !mgr.is_running() {
                 if settings.hearthpilot_root.trim().is_empty() {
                     return Err("请先填写 HearthPilot 根目录".to_string());
@@ -108,11 +114,19 @@ pub(crate) async fn hearthpilot_action(
             }
             mgr.send_json(&serde_json::json!({ "cmd": "replay_file", "path": path }))?;
         }
-        "advise" => {
-            mgr.send_json(&serde_json::json!({ "cmd": "manual_advise" }))?;
-        }
-        "winrate" => {
-            mgr.send_json(&serde_json::json!({ "cmd": "manual_winrate" }))?;
+        "advise" | "winrate" => {
+            if in_game && !is_standard {
+                return Err("仅支持标准模式，当前非标准对局已暂停".to_string());
+            }
+            if let Some(reason) = mgr.paused_reason() {
+                return Err(reason);
+            }
+            let cmd_name = if action == "advise" {
+                "manual_advise"
+            } else {
+                "manual_winrate"
+            };
+            mgr.send_json(&serde_json::json!({ "cmd": cmd_name }))?;
         }
         "select_profile" => {
             let profile = value.unwrap_or_else(|| "__hsbuddy_active__".to_string());

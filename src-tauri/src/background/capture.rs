@@ -36,7 +36,7 @@ impl CaptureSchedule {
             finalize_active_recording(app, mid).await;
         }
 
-        let (in_game, phase, turn, is_player_turn) = {
+        let (mut in_game, phase, turn, is_player_turn) = {
             let gs = state.game_state.lock().unwrap();
             (
                 gs.in_game,
@@ -61,14 +61,68 @@ impl CaptureSchedule {
             (r.is_recording(), r.is_busy())
         };
         let has_pending_stop = state.pending_stop_match.lock().unwrap().is_some();
+        let hs_window = overlay_win32::find_hearthstone_hwnd_and_pid();
+        let window_present = hs_window.is_some();
 
-        if in_game
-            && rec_enabled
-            && !is_rec_busy
-            && !has_pending_stop
-            && self.last_rec_start_attempt.elapsed() >= Duration::from_secs(3)
-        {
-            if let Some((hwnd, pid)) = overlay_win32::find_hearthstone_hwnd_and_pid() {
+        // Window-vanished detection is independent of the recording-start path:
+        // even when recording start is due/retried, a vanished Hearthstone window
+        // must still finalize the recording and clear stale in_game state.
+        let window_relevant = !window_present && (in_game || is_recording);
+        let mut window_timeout_expired = false;
+        if window_relevant {
+            let started_missing = *self.hs_missing_since.get_or_insert_with(Instant::now);
+            if started_missing.elapsed() >= HEARTHSTONE_WINDOW_MISSING_GRACE {
+                self.hs_missing_since = None;
+                window_timeout_expired = true;
+            }
+        } else {
+            self.hs_missing_since = None;
+        }
+
+        let mut left_gameplay_timeout = false;
+        if is_recording && !in_game && !has_pending_stop {
+            let left_at = *self.non_gameplay_rec_since.get_or_insert_with(Instant::now);
+            if left_at.elapsed() >= NON_GAMEPLAY_REC_GRACE {
+                self.non_gameplay_rec_since = None;
+                left_gameplay_timeout = true;
+            }
+        } else {
+            self.non_gameplay_rec_since = None;
+        }
+
+        let rec_start_due = self.last_rec_start_attempt.elapsed() >= REC_START_INTERVAL;
+        let plan = plan_capture_tick(
+            in_game,
+            rec_enabled,
+            is_recording,
+            is_rec_busy,
+            has_pending_stop,
+            rec_start_due,
+            window_present,
+            window_timeout_expired,
+            left_gameplay_timeout,
+        );
+
+        if plan.finalize_recording {
+            self.non_gameplay_rec_since = None;
+            self.hs_missing_since = None;
+            let pending = state.pending_stop_match.lock().unwrap().take();
+            finalize_active_recording(app, pending.and_then(|(m, _)| m)).await;
+        }
+
+        if plan.reset_to_hub {
+            let db = state.card_db.read().await;
+            state
+                .game_state
+                .lock()
+                .unwrap()
+                .set_scene("HUB".to_string());
+            state.publish_game(app, &db);
+            in_game = false;
+        }
+
+        if plan.start_recording {
+            if let Some((hwnd, pid)) = hs_window {
                 self.last_rec_start_attempt = Instant::now();
                 // Stop standalone count-only FPS WGC session before starting recording WGC session
                 {
@@ -117,58 +171,13 @@ impl CaptureSchedule {
                     let _ = app.emit("recorder-status-updated", &status);
                 }
             }
-        } else if is_recording {
-            // If user disabled recording mid-game, or left gameplay continuously for > 10s without STATE=COMPLETE
-            // (10s grace prevents brief disconnect/reconnect screens from splitting the MP4),
-            // or Hearthstone window vanished for > 2s, finalize safely.
-            if !rec_enabled {
-                self.non_gameplay_rec_since = None;
-                let pending = state.pending_stop_match.lock().unwrap().take();
-                finalize_active_recording(app, pending.and_then(|(m, _)| m)).await;
-            } else if !in_game && !has_pending_stop {
-                let left_at = *self.non_gameplay_rec_since.get_or_insert_with(Instant::now);
-                if left_at.elapsed() >= Duration::from_secs(10) {
-                    self.non_gameplay_rec_since = None;
-                    let pending = state.pending_stop_match.lock().unwrap().take();
-                    finalize_active_recording(app, pending.and_then(|(m, _)| m)).await;
-                }
-            } else if overlay_win32::find_hearthstone_hwnd_and_pid().is_none() {
-                self.non_gameplay_rec_since = None;
-                let started_missing = *self.hs_missing_since.get_or_insert_with(Instant::now);
-                if started_missing.elapsed() >= Duration::from_secs(2) {
-                    self.hs_missing_since = None;
-                    let pending = state.pending_stop_match.lock().unwrap().take();
-                    finalize_active_recording(app, pending.and_then(|(m, _)| m)).await;
-                }
-            } else {
-                self.non_gameplay_rec_since = None;
-                self.hs_missing_since = None;
-            }
-        } else {
-            self.non_gameplay_rec_since = None;
-            // If Hearthstone closed while in_game was still true (e.g. Alt+F4 mid-match), clear stale in_game
-            if in_game && overlay_win32::find_hearthstone_hwnd_and_pid().is_none() {
-                let started_missing = *self.hs_missing_since.get_or_insert_with(Instant::now);
-                if started_missing.elapsed() >= Duration::from_secs(2) {
-                    self.hs_missing_since = None;
-                    let db = state.card_db.read().await;
-                    state
-                        .game_state
-                        .lock()
-                        .unwrap()
-                        .set_scene("HUB".to_string());
-                    state.publish_game(app, &db);
-                }
-            } else {
-                self.hs_missing_since = None;
-            }
         }
 
         // Manage lightweight count-only FPS monitor when NOT recording (allows A/B comparison)
         let is_recording_now = state.recorder.lock().unwrap().is_recording();
         if !is_recording_now {
             if fps_mon_enabled && (in_game || fps_mon_always) {
-                if let Some((hwnd, _)) = overlay_win32::find_hearthstone_hwnd_and_pid() {
+                if let Some((hwnd, _)) = hs_window {
                     let need_start = {
                         let mon = state.fps_monitor.lock().unwrap();
                         !mon.is_running() || mon.target_hwnd() != Some(hwnd)
@@ -216,6 +225,72 @@ impl CaptureSchedule {
     }
 }
 
+const REC_START_INTERVAL: Duration = Duration::from_secs(3);
+const HEARTHSTONE_WINDOW_MISSING_GRACE: Duration = Duration::from_secs(2);
+const NON_GAMEPLAY_REC_GRACE: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CaptureTickPlan {
+    finalize_recording: bool,
+    reset_to_hub: bool,
+    start_recording: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_capture_tick(
+    in_game: bool,
+    rec_enabled: bool,
+    is_recording: bool,
+    is_rec_busy: bool,
+    has_pending_stop: bool,
+    rec_start_due: bool,
+    window_present: bool,
+    window_missing_expired: bool,
+    left_gameplay_timeout: bool,
+) -> CaptureTickPlan {
+    let window_relevant = !window_present && (in_game || is_recording);
+    if window_relevant && window_missing_expired {
+        return CaptureTickPlan {
+            finalize_recording: is_recording || has_pending_stop,
+            reset_to_hub: in_game,
+            start_recording: false,
+        };
+    }
+    if is_recording {
+        if !rec_enabled {
+            return CaptureTickPlan {
+                finalize_recording: true,
+                ..Default::default()
+            };
+        }
+        if !window_present {
+            // Still inside the 2s window-missing grace: never start a new
+            // recording and keep waiting for the window-vanished timeout.
+            return CaptureTickPlan::default();
+        }
+        if !in_game && !has_pending_stop && left_gameplay_timeout {
+            return CaptureTickPlan {
+                finalize_recording: true,
+                ..Default::default()
+            };
+        }
+        return CaptureTickPlan::default();
+    }
+    if in_game
+        && window_present
+        && rec_enabled
+        && !is_rec_busy
+        && !has_pending_stop
+        && rec_start_due
+    {
+        return CaptureTickPlan {
+            start_recording: true,
+            ..Default::default()
+        };
+    }
+    CaptureTickPlan::default()
+}
+
 // A recording can be due even if the match has no database ID.
 fn take_due_stop(
     pending: &mut Option<(Option<String>, Instant)>,
@@ -234,6 +309,57 @@ fn take_due_stop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vanished_window_after_recording_start_finalizes_and_resets_in_game() {
+        // Regression: recording started (>3s ago => rec_start_due=true), then
+        // Hearthstone is killed mid-match. The tick must still finalize the
+        // recording and reset in_game to HUB even though start conditions match.
+        let plan = plan_capture_tick(
+            true,  // in_game
+            true,  // rec_enabled
+            true,  // is_recording
+            false, // is_rec_busy
+            false, // has_pending_stop
+            true,  // rec_start_due (recording started >3s ago)
+            false, // window_present
+            true,  // window_missing_expired (>2s missing)
+            false, // left_gameplay_timeout
+        );
+        assert!(plan.finalize_recording, "recording must be finalized");
+        assert!(plan.reset_to_hub, "stale in_game must be cleared via HUB");
+        assert!(!plan.start_recording, "must not attempt to start while window is gone");
+
+        // Before the 2s grace expires the plan neither starts nor clears yet.
+        let grace_plan = plan_capture_tick(
+            true, true, true, false, false, true, false, false, false,
+        );
+        assert_eq!(grace_plan, CaptureTickPlan::default());
+    }
+
+    #[test]
+    fn window_missing_without_active_recording_resets_in_game() {
+        let plan = plan_capture_tick(
+            true, true, false, false, false, true, false, true, false,
+        );
+        assert!(plan.reset_to_hub);
+        assert!(!plan.finalize_recording);
+        assert!(!plan.start_recording);
+    }
+
+    #[test]
+    fn recording_starts_normally_only_when_window_present_and_due() {
+        let plan = plan_capture_tick(
+            true, true, false, false, false, true, true, false, false,
+        );
+        assert!(plan.start_recording);
+        assert!(!plan.finalize_recording && !plan.reset_to_hub);
+
+        let not_due = plan_capture_tick(
+            true, true, false, false, false, false, true, false, false,
+        );
+        assert!(!not_due.start_recording);
+    }
 
     #[test]
     fn tail_recording_is_claimed_once_at_deadline_with_or_without_match_id() {

@@ -146,7 +146,10 @@ pub struct GameState {
     pub local_player_detected: bool,
     pub game_entity_id: i32,
     pub player_entity_ids: HashMap<i32, i32>, // player_id -> entity_id
-    pub hero_entity_ids: HashMap<i32, i32>,   // player_id -> hero_entity_id
+    pub hero_entity_ids: HashMap<i32, i32>,   // player_id -> current hero_entity_id
+    /// Initial opening hero entity per player. Recorded only from the first
+    /// HERO_ENTITY assignment and never overwritten by hero-card transforms.
+    pub opening_hero_entity_ids: HashMap<i32, i32>,
     pub player_names: HashMap<i32, String>,
     pub player_classes: HashMap<i32, String>,
     player_class_locked: HashMap<i32, bool>,
@@ -213,6 +216,7 @@ impl Default for GameState {
             game_entity_id: 1,
             player_entity_ids: HashMap::new(),
             hero_entity_ids: HashMap::new(),
+            opening_hero_entity_ids: HashMap::new(),
             player_names: HashMap::new(),
             player_classes: HashMap::new(),
             player_class_locked: HashMap::new(),
@@ -397,11 +401,28 @@ impl GameState {
                     self.game_format = "PRACTICE".to_string();
                     return;
                 }
+                "GT_BATTLEGROUNDS" => {
+                    self.game_format = "BATTLEGROUNDS".to_string();
+                    return;
+                }
+                "GT_TUTORIAL" => {
+                    self.game_format = "TUTORIAL".to_string();
+                    return;
+                }
+                "GT_UNKNOWN" => {
+                    self.game_format = "UNKNOWN".to_string();
+                    return;
+                }
                 s if s.contains("BRAWL") => {
                     self.game_format = "BRAWL".to_string();
                     return;
                 }
-                _ => {}
+                "GT_RANKED" | "GT_UNRANKED" => {}
+                _ => {
+                    // Unknown/unsupported game types must never masquerade as Standard.
+                    self.game_format = "UNKNOWN".to_string();
+                    return;
+                }
             }
         }
         if let Some(ref ft) = self.raw_format_type {
@@ -422,7 +443,14 @@ impl GameState {
                     self.game_format = "CLASSIC".to_string();
                     return;
                 }
-                _ => {}
+                "FT_UNKNOWN" => {
+                    self.game_format = "UNKNOWN".to_string();
+                    return;
+                }
+                _ => {
+                    self.game_format = "UNKNOWN".to_string();
+                    return;
+                }
             }
         }
         if let Some(ref deck) = self.active_deck {
@@ -435,16 +463,34 @@ impl GameState {
         }
     }
 
+    /// Independent applicability check for HearthPilot (and any Standard-only
+    /// analysis). Non-constructed modes (Battlegrounds/Arena/Brawl/Vs-AI) and
+    /// `FT_UNKNOWN` must never be treated as Standard.
+    pub fn is_standard_constructed(&self) -> bool {
+        if let Some(ref gt) = self.raw_game_type {
+            match gt.as_str() {
+                "GT_RANKED" | "GT_UNRANKED" => {}
+                _ => return false,
+            }
+        }
+        if let Some(ref ft) = self.raw_format_type {
+            return ft == "FT_STANDARD";
+        }
+        self.game_format.eq_ignore_ascii_case("STANDARD")
+    }
+
     /// Authoritative card-pool format check: Casual mode sets `game_format = "CASUAL"`,
     /// so we MUST inspect `raw_format_type` first (FT_STANDARD vs FT_WILD/FT_TWIST),
     /// then fall back to `active_deck.format == 2`, then `game_format == "STANDARD"`.
     pub fn is_standard_card_pool(&self) -> bool {
-        if let Some(ref ft) = self.raw_format_type {
-            match ft.as_str() {
-                "FT_STANDARD" => return true,
-                "FT_WILD" | "FT_TWIST" | "FT_CLASSIC" => return false,
-                _ => {}
+        if let Some(ref gt) = self.raw_game_type {
+            match gt.as_str() {
+                "GT_RANKED" | "GT_UNRANKED" | "GT_CASUAL" | "GT_VS_FRIEND" => {}
+                _ => return false,
             }
+        }
+        if let Some(ref ft) = self.raw_format_type {
+            return ft == "FT_STANDARD";
         }
         if let Some(ref deck) = self.active_deck {
             return deck.format == 2;
@@ -485,6 +531,11 @@ impl GameState {
         };
         let prev_class_locked = if is_reconnect {
             self.player_class_locked.clone()
+        } else {
+            HashMap::new()
+        };
+        let prev_opening_heroes = if is_reconnect {
+            self.opening_hero_entity_ids.clone()
         } else {
             HashMap::new()
         };
@@ -554,6 +605,7 @@ impl GameState {
         self.game_entity_id = 1;
         self.player_entity_ids.clear();
         self.hero_entity_ids.clear();
+        self.opening_hero_entity_ids = prev_opening_heroes;
         self.player_names = prev_names;
         self.player_classes = prev_classes;
         self.player_class_locked = prev_class_locked;
@@ -721,12 +773,31 @@ impl GameState {
                         ent.sog_revealed_card_id = Some(card_id.clone());
                         ent.hide_from_opponent_hand = true;
                     }
-                    if let Some(cls) = hero_card_id_to_class(&card_id) {
-                        let ctrl = ent.controller;
-                        let is_hero_power = card_id.to_ascii_lowercase().ends_with("hp")
-                            || card_id.to_ascii_lowercase().ends_with("bp");
-                        if ctrl > 0 && !is_hero_power {
-                            self.lock_player_class_from_hero(ctrl, cls.to_string());
+                    // Only a HERO entity already mapped as an opening hero via
+                    // HERO_ENTITY may establish the player's class here. Deck/hand
+                    // hero cards must not lock (or overwrite) the opening class.
+                    let mapped_owner = self
+                        .hero_entity_ids
+                        .iter()
+                        .find_map(|(&pid, &hid)| if hid == entity_id { Some(pid) } else { None });
+                    if let Some(pid) = mapped_owner {
+                        let deck_origin = self.drawn_from_base_entities.contains(&entity_id)
+                            || self.pre_reconnect_origins.contains_key(&entity_id)
+                            || self
+                                .entities
+                                .get(&entity_id)
+                                .map(|e| e.initial_in_deck || e.has_any_creator())
+                                .unwrap_or(false);
+                        if !deck_origin {
+                            let cls = resolve_hero_class(&card_id, card_db).or_else(|| {
+                                self.entities
+                                    .get(&entity_id)
+                                    .and_then(|e| e.tags.get("CLASS"))
+                                    .and_then(|v| parse_class_tag_value(v))
+                            });
+                            if let Some(cls) = cls {
+                                self.lock_player_class_from_hero(pid, cls);
+                            }
                         }
                     }
                 }
@@ -1565,6 +1636,10 @@ impl GameState {
                 "HERO_ENTITY" => {
                     if let Ok(hid) = value.parse::<i32>() {
                         self.hero_entity_ids.insert(pid, hid);
+                        // Only the first assignment is the opening hero; later
+                        // transform hero cards update the current hero pointer
+                        // but must not overwrite the opening hero identity.
+                        self.opening_hero_entity_ids.entry(pid).or_insert(hid);
                         let hero_cls = self.entities.get(&hid).and_then(|hero_ent| {
                             resolve_hero_class(&hero_ent.card_id, card_db).or_else(|| {
                                 hero_ent
@@ -1573,8 +1648,17 @@ impl GameState {
                                     .and_then(|v| parse_class_tag_value(v))
                             })
                         });
+                        let deck_origin = self.drawn_from_base_entities.contains(&hid)
+                            || self.pre_reconnect_origins.contains_key(&hid)
+                            || self
+                                .entities
+                                .get(&hid)
+                                .map(|e| e.initial_in_deck || e.has_any_creator())
+                                .unwrap_or(false);
                         if let Some(cls) = hero_cls {
-                            self.lock_player_class_from_hero(pid, cls);
+                            if !deck_origin {
+                                self.lock_player_class_from_hero(pid, cls);
+                            }
                         }
                     }
                 }
@@ -1813,7 +1897,9 @@ impl GameState {
             )
         };
 
-        // Detect hero class from HERO card_id, HERO_ENTITY mapping, or CardDB
+        // Detect hero class only from the HERO_ENTITY mapping or an opening hero
+        // already on the board (PLAY). A hero card sitting in DECK/HAND (or played
+        // from hand later) must not lock or overwrite the starting class.
         let owner_from_hero_map = self
             .hero_entity_ids
             .iter()
@@ -1825,17 +1911,31 @@ impl GameState {
         };
 
         if effective_controller > 0 {
-            let is_hero = card_type == "HERO" || owner_from_hero_map.is_some();
+            let hero_class_hint = resolve_hero_class(&card_id, card_db);
+            let is_hero = card_type == "HERO"
+                || owner_from_hero_map.is_some()
+                || hero_class_hint.is_some();
             if is_hero {
-                if let Some(cls) = resolve_hero_class(&card_id, card_db) {
-                    self.lock_player_class_from_hero(effective_controller, cls);
-                } else if let Some(cls_tag) = self
-                    .entities
-                    .get(&entity_id)
-                    .and_then(|e| e.tags.get("CLASS"))
-                    .and_then(|v| parse_class_tag_value(v))
-                {
-                    self.lock_player_class_from_hero(effective_controller, cls_tag);
+                let opening_hero_on_board = new_zone == "PLAY"
+                    && prev_zone != "HAND"
+                    && prev_zone != "DECK"
+                    && !has_creator;
+                if owner_from_hero_map.is_some() || opening_hero_on_board {
+                    if opening_hero_on_board && !has_creator {
+                        self.opening_hero_entity_ids
+                            .entry(effective_controller)
+                            .or_insert(entity_id);
+                    }
+                    if let Some(cls) = hero_class_hint {
+                        self.lock_player_class_from_hero(effective_controller, cls);
+                    } else if let Some(cls_tag) = self
+                        .entities
+                        .get(&entity_id)
+                        .and_then(|e| e.tags.get("CLASS"))
+                        .and_then(|v| parse_class_tag_value(v))
+                    {
+                        self.lock_player_class_from_hero(effective_controller, cls_tag);
+                    }
                 }
             } else if !card_id.is_empty()
                 && !has_creator
@@ -2013,7 +2113,6 @@ impl GameState {
                 && matches!(new_zone.as_str(), "PLAY" | "GRAVEYARD" | "SECRET")
                 && !is_hand_discard
                 && !card_id.is_empty()
-                && card_type != "HERO"
                 && card_type != "HERO_POWER"
             {
                 self.player_played_entities.insert(entity_id);
@@ -2059,7 +2158,6 @@ impl GameState {
                 && matches!(new_zone.as_str(), "PLAY" | "GRAVEYARD" | "SECRET")
                 && !is_hand_discard
                 && !card_id.is_empty()
-                && card_type != "HERO"
                 && card_type != "HERO_POWER"
             {
                 self.opponent_played_entities.insert(entity_id);
@@ -3119,9 +3217,11 @@ mod tests {
             "D 20:00:00.005 GameState.DebugPrintGame() - PlayerID=2, PlayerName=RexxarBot",
             "D 20:00:00.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=4 CardID=HERO_08",
             "D 20:00:00.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 20:00:00.0115 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
             "D 20:00:00.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
             "D 20:00:00.013 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=5 CardID=HERO_05",
             "D 20:00:00.014 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 20:00:00.0145 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
             "D 20:00:00.015 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
             "D 20:00:00.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=",
             "D 20:00:00.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
@@ -5155,9 +5255,11 @@ mod tests {
             "D 23:50:00.004 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
             "D 23:50:00.005 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=69 CardID=HERO_06bj",
             "D 23:50:00.006 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 23:50:00.0065 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
             "D 23:50:00.007 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
             "D 23:50:00.008 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=71 CardID=HERO_08",
             "D 23:50:00.009 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 23:50:00.0095 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
             "D 23:50:00.010 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
             "D 23:50:00.011 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Local#1",
             "D 23:50:00.012 GameState.DebugPrintGame() - PlayerID=2, PlayerName=UNKNOWN HUMAN PLAYER",
@@ -5312,4 +5414,221 @@ mod tests {
         assert_eq!(bounced.turn_acquired, 8);
         assert_eq!(bounced.revealed_card_id.as_deref(), Some("CATA_565t"));
     }
+
+    #[test]
+    fn test_deck_hero_card_deducts_and_counts_as_played() {
+        let mut db = CardDb::new(PathBuf::from("target/test_cache_deck_hero"), "zhCN");
+        db.insert_card_for_test(crate::models::CardInfo {
+            card_id: "TEST_DECK_HERO".to_string(),
+            dbf_id: 90110,
+            name: "牌库英雄".to_string(),
+            cost: 8,
+            card_class: "WARLOCK".to_string(),
+            card_type: "HERO".to_string(),
+            rarity: "LEGENDARY".to_string(),
+            text: String::new(),
+            attack: None,
+            health: Some(30),
+            mechanics: vec![],
+            races: vec![],
+            spell_school: None,
+            set: "TEST".to_string(),
+            collectible: true,
+            classes: vec![],
+            referenced_tags: vec![],
+            ..Default::default()
+        });
+        let mut gs = GameState::default();
+        gs.set_active_deck(Some(crate::models::Deck {
+            id: "hero-deck".to_string(),
+            name: "英雄牌组".to_string(),
+            hero_class: "MAGE".to_string(),
+            format: 2,
+            deck_code: "AAECtest".to_string(),
+            cards: vec![DeckCardEntry {
+                dbf_id: 90110,
+                count: 1,
+                sideboard_owner: None,
+            }],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+
+        for line in [
+            "D 20:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 20:00:00.001 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 20:00:00.002 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 20:00:00.003 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 20:00:00.004 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Local#1",
+            "D 20:00:00.005 GameState.DebugPrintGame() - PlayerID=2, PlayerName=Opp#2",
+            "D 20:00:00.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=4 CardID=HERO_08",
+            "D 20:00:00.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 20:00:00.012 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 20:00:00.013 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 20:00:00.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=50 CardID=TEST_DECK_HERO",
+            "D 20:00:00.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 20:00:00.022 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 20:00:00.023 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        let deck_before = gs.snapshot(&db);
+        let hero_before = deck_before
+            .player_deck
+            .iter()
+            .find(|c| c.card_id == "TEST_DECK_HERO")
+            .expect("hero card in deck");
+        assert_eq!(hero_before.remaining, 1);
+
+        // Draw from deck into hand: the deck copy must be deducted.
+        gs.apply_event(
+            parse_power_line(
+                "D 20:00:01.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=50 tag=ZONE value=HAND",
+            )
+            .unwrap(),
+            &db,
+            &[],
+        );
+        let after_draw = gs.snapshot(&db);
+        let hero_after_draw = after_draw
+            .player_deck
+            .iter()
+            .find(|c| c.card_id == "TEST_DECK_HERO")
+            .expect("hero card entry remains with zero remaining");
+        assert_eq!(hero_after_draw.remaining, 0);
+        assert_eq!(after_draw.player_deck_count, 0);
+
+        // Play the hero card: it must be counted as played and, after the
+        // resulting transform updates HERO_ENTITY to this played entity, the
+        // deck remaining count must stay 0 (never bounce back to 1).
+        for line in [
+            "D 20:00:02.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=50 tag=ZONE value=PLAY",
+            "D 20:00:02.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=HERO_ENTITY value=50",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        let after_play = gs.snapshot(&db);
+        let played = after_play
+            .player_played
+            .iter()
+            .find(|c| c.card_id == "TEST_DECK_HERO")
+            .expect("played hero card must appear in player_played");
+        assert_eq!(played.count, 1);
+        assert_eq!(
+            after_play
+                .player_deck
+                .iter()
+                .find(|c| c.card_id == "TEST_DECK_HERO")
+                .map(|c| c.remaining),
+            Some(0)
+        );
+        assert_eq!(
+            after_play.player_deck_count, 0,
+            "deck total must stay 0 after the played hero transforms"
+        );
+        assert_eq!(
+            gs.hero_entity_ids.get(&1).copied(),
+            Some(50),
+            "current hero entity should follow HERO_ENTITY transform"
+        );
+        assert_eq!(
+            gs.opening_hero_entity_ids.get(&1).copied(),
+            Some(4),
+            "opening hero entity must not be overwritten by transform"
+        );
+        assert_eq!(
+            gs.player_classes.get(&1).map(String::as_str),
+            Some("MAGE"),
+            "opening class must remain locked after hero transform"
+        );
+    }
+
+    #[test]
+    fn test_deck_hero_before_opening_hero_does_not_lock_wrong_class() {
+        let db = CardDb::new(PathBuf::from("target/test_cache_deck_hero_class"), "zhCN");
+        let mut gs = GameState::default();
+        for line in [
+            "D 20:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 20:00:00.001 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 20:00:00.002 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 20:00:00.003 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 20:00:00.004 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Local#1",
+            "D 20:00:00.005 GameState.DebugPrintGame() - PlayerID=2, PlayerName=Opp#2",
+            // A Warlock hero card sitting in the deck arrives before the real opening Mage hero.
+            "D 20:00:00.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=50 CardID=HERO_07",
+            "D 20:00:00.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 20:00:00.012 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 20:00:00.013 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 20:00:00.014 GameState.DebugPrintPower() -     tag=CLASS value=WARLOCK",
+            "D 20:00:00.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=4 CardID=HERO_08",
+            "D 20:00:00.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 20:00:00.022 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 20:00:00.023 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(
+            gs.player_classes.get(&1).map(String::as_str),
+            Some("MAGE"),
+            "deck hero card must not lock the opening class"
+        );
+        assert_eq!(
+            gs.player_class_locked.get(&1).copied().unwrap_or(false),
+            true
+        );
+
+        // Even if the deck hero later enters hand/play it must not overwrite the locked class.
+        for line in [
+            "D 20:00:05.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=50 tag=ZONE value=HAND",
+            "D 20:00:06.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=50 tag=ZONE value=PLAY",
+            "D 20:00:07.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=4 tag=ZONE value=GRAVEYARD",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs.player_classes.get(&1).map(String::as_str), Some("MAGE"));
+    }
+
+    #[test]
+    fn test_battlegrounds_and_ft_unknown_are_not_standard() {
+        let db = CardDb::new(PathBuf::from("."), "zhCN");
+        let mut gs = GameState::default();
+        for line in [
+            "D 20:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 20:00:00.001 GameState.DebugPrintGame() - GameType=GT_BATTLEGROUNDS",
+            "D 20:00:00.002 GameState.DebugPrintGame() - FormatType=FT_UNKNOWN",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert!(gs.in_game);
+        assert_ne!(gs.game_format, "STANDARD");
+        assert_eq!(gs.game_format, "BATTLEGROUNDS");
+        assert!(!gs.is_standard_constructed());
+        assert!(!gs.is_standard_card_pool());
+
+        let mut gs_unknown = GameState::default();
+        for line in [
+            "D 20:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 20:00:00.001 GameState.DebugPrintGame() - GameType=GT_RANKED",
+            "D 20:00:00.002 GameState.DebugPrintGame() - FormatType=FT_UNKNOWN",
+        ] {
+            gs_unknown.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs_unknown.game_format, "UNKNOWN");
+        assert!(!gs_unknown.is_standard_constructed());
+        assert!(!gs_unknown.is_standard_card_pool());
+
+        let mut gs_standard = GameState::default();
+        for line in [
+            "D 20:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 20:00:00.001 GameState.DebugPrintGame() - GameType=GT_RANKED",
+            "D 20:00:00.002 GameState.DebugPrintGame() - FormatType=FT_STANDARD",
+        ] {
+            gs_standard.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+        assert_eq!(gs_standard.game_format, "STANDARD");
+        assert!(gs_standard.is_standard_constructed());
+    }
+
 }

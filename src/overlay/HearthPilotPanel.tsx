@@ -7,6 +7,10 @@ import {
   TrendingUp,
   Zap,
 } from "lucide-react";
+import {
+  isHearthPilotManualActionEnabled,
+  isHearthPilotMatchSupported,
+} from "../lib/hearthpilot";
 import { api } from "../lib/tauri";
 import type {
   AppSettings,
@@ -62,12 +66,18 @@ export const HearthPilotPanel: React.FC<HearthPilotPanelProps> = ({
   }, [profileMenuOpen]);
 
   const enabled = Boolean(settings?.hearthpilotEnabled);
-  const isStandard =
-    !state?.gameFormat || state.gameFormat.toUpperCase() === "STANDARD";
+  const isStandard = isHearthPilotMatchSupported(state?.gameFormat);
+  const manualActionsEnabled = isHearthPilotManualActionEnabled({
+    locked,
+    gameFormat: state?.gameFormat,
+    pausedReason: hpState?.pausedReason,
+    busy: busyCmd !== null,
+  });
 
   // In locked mode: only show during Standard matches when plugin is enabled.
-  // Non-Standard modes (Wild / Brawl / etc.) stay silently hidden.
-  // In unlocked layout-edit mode: show whenever plugin is enabled so user can position it.
+  // Non-Standard modes (Wild / Brawl / Battlegrounds / FT_UNKNOWN etc.) stay
+  // silently hidden. In unlocked layout-edit mode: show whenever plugin is
+  // enabled so the user can position it, but manual actions stay disabled.
   if (!enabled) return null;
   if (locked && (!visible || !isStandard)) return null;
 
@@ -205,9 +215,13 @@ export const HearthPilotPanel: React.FC<HearthPilotPanelProps> = ({
               <button
                 ref={registerInteractiveTarget("hp-advise-btn")}
                 type="button"
-                disabled={busyCmd !== null}
+                disabled={!manualActionsEnabled}
                 onClick={() => void runAction("advise")}
-                title="手动重新分析当前局面"
+                title={
+                  locked
+                    ? "手动重新分析当前局面"
+                    : "布局预览模式下不可操作"
+                }
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 px-2 py-1 text-[11px] font-medium text-slate-100 transition cursor-pointer disabled:opacity-50"
               >
                 <Sparkles className="h-3 w-3 text-sky-300" />
@@ -217,9 +231,11 @@ export const HearthPilotPanel: React.FC<HearthPilotPanelProps> = ({
               <button
                 ref={registerInteractiveTarget("hp-winrate-btn")}
                 type="button"
-                disabled={busyCmd !== null}
+                disabled={!manualActionsEnabled}
                 onClick={() => void runAction("winrate")}
-                title="评估当前局面胜率"
+                title={
+                  locked ? "评估当前局面胜率" : "布局预览模式下不可操作"
+                }
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/10 hover:bg-white/15 px-2 py-1 text-[11px] font-medium text-slate-100 transition cursor-pointer disabled:opacity-50"
               >
                 <TrendingUp className="h-3 w-3 text-emerald-300" />

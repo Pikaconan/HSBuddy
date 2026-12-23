@@ -85,24 +85,7 @@ pub fn is_allowed_news_url(url: &Url) -> bool {
 }
 
 fn open_url_in_system_browser(raw_url: &str) -> Result<(), String> {
-    let parsed = Url::parse(raw_url.trim()).map_err(|e| format!("无效链接: {}", e))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err("仅支持打开 http/https 链接".to_string());
-    }
-    let target = parsed.to_string();
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &target])
-            .spawn()
-            .map_err(|e| format!("无法打开系统浏览器: {}", e))?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = target;
-        Err("当前系统暂不支持外部打开".to_string())
-    }
+    crate::external_url::open_external_url(raw_url)
 }
 
 #[derive(Default)]

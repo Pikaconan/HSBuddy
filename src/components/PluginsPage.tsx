@@ -20,6 +20,10 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
+import {
+  isHearthPilotReplayCompleted,
+  resolveHearthPilotReplayFailure,
+} from "../lib/hearthpilot";
 import { api, events } from "../lib/tauri";
 import type {
   AppSettings,
@@ -29,6 +33,8 @@ import type {
 
 const HP_REPO_URL = "https://github.com/AmazingAmbudance/HearthPilot";
 const HP_RELEASES_URL = "https://github.com/AmazingAmbudance/HearthPilot/releases";
+const REPLAY_SUBMITTED_NOTICE =
+  "已提交离线 Power.log 回放，模型就绪后将在下方展示推演结果。";
 
 const SETUP_STEPS = [
   {
@@ -90,6 +96,39 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({
     settings?.hearthpilotPythonPath,
     settings?.hearthpilotDevice,
   ]);
+
+  // Reconcile the replay submission notice with the backend state so a
+  // cancelled/rejected/failed replay never keeps showing "will appear after warmup".
+  useEffect(() => {
+    if (
+      !notice ||
+      notice.kind !== "info" ||
+      notice.text !== REPLAY_SUBMITTED_NOTICE
+    ) {
+      return;
+    }
+    const footer = hpState?.footer ?? "";
+    const failure = resolveHearthPilotReplayFailure({
+      phase: hpState?.phase,
+      footer,
+      lastError: hpState?.lastError,
+    });
+    if (failure) {
+      setNotice({ kind: "err", text: failure });
+    } else if (
+      hpState &&
+      isHearthPilotReplayCompleted({
+        responseKind: hpState.responseKind,
+        footer,
+        inGame: hpState.inGame,
+      })
+    ) {
+      setNotice({
+        kind: "ok",
+        text: "离线 Power.log 回放推演已完成，结果见下方预览。",
+      });
+    }
+  }, [hpState, notice]);
 
   useEffect(() => {
     let active = true;
@@ -275,7 +314,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({
       setHpState(st);
       setNotice({
         kind: "info",
-        text: "已提交离线 Power.log 回放，模型就绪后将在下方展示推演结果。",
+        text: REPLAY_SUBMITTED_NOTICE,
       });
     } catch (err) {
       setNotice({ kind: "err", text: String(err) });
@@ -725,7 +764,9 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({
                 <FileSearch className="h-3.5 w-3.5" />
                 {busyAction === "replay" ? "正在回放…" : "离线回放 Power.log 测试"}
               </button>
-              {hpState?.running && (
+              {(hpState?.running ||
+                hpState?.phase === "error" ||
+                Boolean(hpState?.lastError)) && (
                 <button
                   type="button"
                   disabled={busyAction !== null}
@@ -733,7 +774,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({
                   className="apple-btn-secondary inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  重启引擎
+                  {hpState?.running ? "重启引擎" : "手动重试启动"}
                 </button>
               )}
             </div>

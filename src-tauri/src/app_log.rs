@@ -187,6 +187,26 @@ mod tests {
     }
 
     #[test]
+    fn bridge_stderr_summary_never_persists_sensitive_raw_text() {
+        let mut summary = crate::hearthpilot::BridgeStderrSummary::default();
+        summary.observe("bridge stderr: PlayerName=SampleNick");
+        summary.observe("ModuleNotFoundError: No module named 'decision_client'");
+        summary.observe("value=secret@example.invalid");
+        let summary_line = summary.format_summary();
+
+        let path = std::env::temp_dir().join(format!("hsbuddy-stderr-{}.log", uuid::Uuid::new_v4()));
+        let logger = RotatingFileLogger::new(path.clone(), 4096);
+        logger.write_entry("WARN", "hearthpilot", &summary_line);
+        let entry = fs::read_to_string(&path).unwrap();
+        assert!(!entry.contains("SampleNick"), "entry: {entry}");
+        assert!(!entry.contains("secret@example.invalid"), "entry: {entry}");
+        assert!(!entry.contains("decision_client"), "entry: {entry}");
+        assert!(entry.contains("bridge stderr summary"));
+        assert!(entry.contains("lines=3"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn test_rotating_logger_writes_and_rotates() {
         let dir = std::env::temp_dir().join(format!("hsbuddy-applog-{}", uuid::Uuid::new_v4()));
         let path = dir.join("hsbuddy.log");
