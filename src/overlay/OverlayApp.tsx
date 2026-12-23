@@ -800,6 +800,7 @@ export const OverlayApp: React.FC = () => {
           state={state}
           showCounters={settings?.showCounters ?? true}
           registerTarget={registerTarget}
+          registerScrollContainer={registerScrollContainer}
         />
       )}
       <StatusPanels

@@ -339,7 +339,39 @@ impl GameState {
         let player_fatigue = *self.player_fatigue.get(&local_pid).unwrap_or(&0);
         let opponent_fatigue = *self.player_fatigue.get(&opp_pid).unwrap_or(&0);
 
-        // Standard Mechanic Counters (C'Thun, Herald, Deathwing, Imbue, Kindred, Y'Shaarj, Fatigue)
+        let player_class_for_counters = self
+            .player_classes
+            .get(&local_pid)
+            .cloned()
+            .or_else(|| self.active_deck.as_ref().map(|d| d.hero_class.clone()))
+            .unwrap_or_else(|| "NEUTRAL".to_string());
+        let opponent_class_for_counters = self
+            .player_classes
+            .get(&opp_pid)
+            .cloned()
+            .unwrap_or_else(|| "NEUTRAL".to_string());
+        let player_live_cards: Vec<&crate::models::CardInfo> = self
+            .entities
+            .values()
+            .filter(|e| {
+                e.controller == local_pid
+                    && matches!(e.zone.as_str(), "DECK" | "HAND" | "PLAY")
+                    && !e.card_id.is_empty()
+            })
+            .filter_map(|e| card_db.get_by_id(&e.card_id))
+            .collect();
+        let opponent_live_cards: Vec<&crate::models::CardInfo> = self
+            .entities
+            .values()
+            .filter(|e| {
+                e.controller == opp_pid
+                    && matches!(e.zone.as_str(), "DECK" | "HAND" | "PLAY")
+                    && !e.card_id.is_empty()
+            })
+            .filter_map(|e| card_db.get_by_id(&e.card_id))
+            .collect();
+
+        // Standard Mechanic Counters (legacy + N'Zoth / Death Knight / generic / fabled)
         let player_counter_ctx = CounterContext {
             is_local_player: true,
             in_game: self.in_game,
@@ -348,6 +380,8 @@ impl GameState {
             fatigue: player_fatigue,
             active_deck: self.active_deck.as_ref(),
             has_yshaarj_in_live_deck,
+            player_class: &player_class_for_counters,
+            live_cards: &player_live_cards,
         };
         let opponent_counter_ctx = CounterContext {
             is_local_player: false,
@@ -357,6 +391,8 @@ impl GameState {
             fatigue: opponent_fatigue,
             active_deck: None,
             has_yshaarj_in_live_deck: false,
+            player_class: &opponent_class_for_counters,
+            live_cards: &opponent_live_cards,
         };
         let player_counters = build_mechanic_counters(
             self.mechanic_states

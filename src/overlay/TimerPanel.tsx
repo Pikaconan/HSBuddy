@@ -25,9 +25,16 @@ interface TimerPanelProps {
   state: GameStateSnapshot | null;
   showCounters: boolean;
   registerTarget: OverlayTargets["registerTarget"];
+  registerScrollContainer: OverlayTargets["registerScrollContainer"];
 }
 
-export function TimerPanel({ controls, state, showCounters, registerTarget }: TimerPanelProps) {
+export function TimerPanel({
+  controls,
+  state,
+  showCounters,
+  registerTarget,
+  registerScrollContainer,
+}: TimerPanelProps) {
   const { locked } = controls;
   const timerPct = state
     ? Math.max(0, Math.min(100, (state.turnSecondsRemaining / state.turnDuration) * 100))
@@ -139,10 +146,15 @@ export function TimerPanel({ controls, state, showCounters, registerTarget }: Ti
             {!hasCounters ? (
               <div className="flex items-center gap-1 text-[10px] text-slate-400">
                 <Flame className="h-3 w-3 text-sky-400 shrink-0" />
-                <span className="truncate">克苏恩 · 兆示 · 死亡之翼 · 灌注 · 延系 · 亚煞极 · 疲劳</span>
+                <span className="truncate">按需显示：古神 · 死骑 · 通用计数 · 奇闻光环</span>
               </div>
             ) : (
-              <div className={`grid gap-1.5 ${hasBothSides ? "grid-cols-2" : "grid-cols-1"}`}>
+              <div
+                ref={registerScrollContainer("timer-counters")}
+                className={`grid gap-1.5 max-h-[240px] overflow-y-auto overscroll-contain pr-0.5 ${
+                  hasBothSides ? "grid-cols-2" : "grid-cols-1"
+                }`}
+              >
                 {hasPlayer && renderCounterCol("player", visiblePlayerCounters)}
                 {hasOpponent && renderCounterCol("opponent", visibleOpponentCounters)}
               </div>

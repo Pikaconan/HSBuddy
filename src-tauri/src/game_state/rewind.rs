@@ -1,7 +1,8 @@
 //! RESET_GAME is a replacement entity dump within the same turn. It contains
 //! neither the previous played-card history nor the original hand acquisition time.
 use super::{
-    DeckOrderState, Entity, GameState, PlayerGraveyardLog, PlayerMechanicState, SecretEngine,
+    DeckOrderState, Entity, GameState, NzothEntryRecord, PendingDiscardPlay, PlayerGraveyardLog,
+    PlayerMechanicState, SecretEngine,
 };
 use crate::parser::PowerEvent;
 use std::collections::{HashMap, HashSet};
@@ -20,6 +21,15 @@ pub(super) struct BeforePlay {
     mechanics: HashMap<i32, PlayerMechanicState>,
     secrets: SecretEngine,
     fatigue: HashMap<i32, i32>,
+    nzoth_entries: HashMap<i32, NzothEntryRecord>,
+    pending_discard_plays: HashMap<i32, PendingDiscardPlay>,
+    hero_damage_counted_heroes: HashSet<i32>,
+    pending_damage_signal: bool,
+    pending_damage_target: Option<i32>,
+    last_counter_turn: i32,
+    last_counter_player: i32,
+    turn_changed_awaiting_player: bool,
+    player_changed_awaiting_turn: bool,
 }
 
 #[derive(Default)]
@@ -46,6 +56,15 @@ impl GameState {
                     mechanics: self.mechanic_states.clone(),
                     secrets: self.secret_engine.clone(),
                     fatigue: self.player_fatigue.clone(),
+                    nzoth_entries: self.nzoth_entries.clone(),
+                    pending_discard_plays: self.pending_discard_plays.clone(),
+                    hero_damage_counted_heroes: self.hero_damage_counted_heroes.clone(),
+                    pending_damage_signal: self.pending_damage_signal,
+                    pending_damage_target: self.pending_damage_target,
+                    last_counter_turn: self.last_counter_turn,
+                    last_counter_player: self.last_counter_player,
+                    turn_changed_awaiting_player: self.turn_changed_awaiting_player,
+                    player_changed_awaiting_turn: self.player_changed_awaiting_turn,
                 })
             });
     }
@@ -162,6 +181,7 @@ impl GameState {
                 ent.sog_revealed_card_id
                     .clone_from(&old.sog_revealed_card_id);
                 ent.hide_from_opponent_hand = old.hide_from_opponent_hand;
+                ent.godfrey_returned = old.godfrey_returned;
                 if ent.card_id.is_empty() && old.zone == ent.zone {
                     ent.remembered_card_id.clone_from(&old.remembered_card_id);
                 }
@@ -187,6 +207,15 @@ impl GameState {
         self.mechanic_states = before.mechanics;
         self.secret_engine = before.secrets;
         self.player_fatigue = before.fatigue;
+        self.nzoth_entries = before.nzoth_entries;
+        self.pending_discard_plays = before.pending_discard_plays;
+        self.hero_damage_counted_heroes = before.hero_damage_counted_heroes;
+        self.pending_damage_signal = before.pending_damage_signal;
+        self.pending_damage_target = before.pending_damage_target;
+        self.last_counter_turn = before.last_counter_turn;
+        self.last_counter_player = before.last_counter_player;
+        self.turn_changed_awaiting_player = before.turn_changed_awaiting_player;
+        self.player_changed_awaiting_turn = before.player_changed_awaiting_turn;
         self.pending_choice = None;
         self.resolving_choice = None;
         self.recent_chosen_cthun = None;

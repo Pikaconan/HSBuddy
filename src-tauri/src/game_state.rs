@@ -1,7 +1,10 @@
 use crate::card_db::CardDb;
 use crate::counters::{
-    detect_cthun_ability_bit, is_deathwing_card, is_imbue_hero_power_card,
-    is_yshaarj_card, PlayerMechanicState,
+    detect_cthun_ability_bit, is_aqir_card, is_bashana_treant_card, is_deathwing_card,
+    is_devious_coyote_card, is_dive_quest_card, is_godfrey_card, is_godfrey_enchant_card,
+    is_imbue_hero_power_card, is_jade_card, is_leyline_upgrade_card, is_nzoth_base_card,
+    is_silver_hand_aura_card, is_spellweaver_card, is_treant_card, is_yshaarj_card,
+    is_ysondre_card, NewPlaySnapshot, PlayerMechanicState,
 };
 use crate::models::{hero_card_id_to_class, Deck, MatchRecord};
 use crate::parser::PowerEvent;
@@ -44,6 +47,7 @@ struct Entity {
     origin_kind: String,
     sog_revealed_card_id: Option<String>,
     hide_from_opponent_hand: bool,
+    godfrey_returned: bool,
     tags: HashMap<String, String>,
 }
 
@@ -133,6 +137,32 @@ struct BlockFrame {
     cthun_triggered_mask: u8,
 }
 
+#[derive(Debug, Clone, Default)]
+struct NzothEntryRecord {
+    controller: i32,
+    is_minion: bool,
+    counted: bool,
+    resolved: bool,
+    card_id_known: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PendingDiscardPlay {
+    controller: i32,
+    counted_card: bool,
+    counted_spell: bool,
+    inserted_school: Option<String>,
+    counted_not_in_deck: bool,
+    therazane_consumed: Option<String>,
+    therazane_was_active: bool,
+    minion_mana_delta: i32,
+    kindred_inserted: Vec<String>,
+    imbue_delta: i32,
+    herald_delta: i32,
+    deathwing_discount_delta: i32,
+    new_snapshot: Option<NewPlaySnapshot>,
+}
+
 pub struct GameState {
     pub in_game: bool,
     pub scene: String,
@@ -196,6 +226,15 @@ pub struct GameState {
     player_mulligan_states: HashMap<i32, String>,
     mulligan_choice_ids: HashMap<i32, i32>,
     known_local_player_name: Option<String>,
+    nzoth_entries: HashMap<i32, NzothEntryRecord>,
+    pending_discard_plays: HashMap<i32, PendingDiscardPlay>,
+    hero_damage_counted_heroes: HashSet<i32>,
+    pending_damage_signal: bool,
+    pending_damage_target: Option<i32>,
+    last_counter_turn: i32,
+    last_counter_player: i32,
+    turn_changed_awaiting_player: bool,
+    player_changed_awaiting_turn: bool,
     pub match_recorded: bool,
     pub secret_engine: SecretEngine,
 }
@@ -262,6 +301,15 @@ impl Default for GameState {
             player_mulligan_states: HashMap::new(),
             mulligan_choice_ids: HashMap::new(),
             known_local_player_name: None,
+            nzoth_entries: HashMap::new(),
+            pending_discard_plays: HashMap::new(),
+            hero_damage_counted_heroes: HashSet::new(),
+            pending_damage_signal: false,
+            pending_damage_target: None,
+            last_counter_turn: -1,
+            last_counter_player: -1,
+            turn_changed_awaiting_player: false,
+            player_changed_awaiting_turn: false,
             match_recorded: false,
             secret_engine: SecretEngine::default(),
         }
@@ -642,6 +690,15 @@ impl GameState {
         self.recent_chosen_cthun = None;
         self.graveyards.clear();
         self.mechanic_states.clear();
+        self.nzoth_entries.clear();
+        self.pending_discard_plays.clear();
+        self.hero_damage_counted_heroes.clear();
+        self.pending_damage_signal = false;
+        self.pending_damage_target = None;
+        self.last_counter_turn = -1;
+        self.last_counter_player = -1;
+        self.turn_changed_awaiting_player = false;
+        self.player_changed_awaiting_turn = false;
         self.sog_triggers.clear();
         self.match_recorded = false;
         self.secret_engine.reset();
@@ -661,6 +718,9 @@ impl GameState {
     ) -> Option<MatchRecord> {
         if self.read_reset(&event) {
             return None;
+        }
+        if !matches!(&event, PowerEvent::EntityTag { .. }) {
+            self.resolve_nzoth_pending_entries();
         }
         match event {
             PowerEvent::ResetGame => self.begin_reset(),
@@ -852,6 +912,96 @@ impl GameState {
                         }
                     }
                 }
+                // Reveal may complete a minion that already entered PLAY with an empty CardID.
+                // Only the entering controller's unresolved entry record may be resolved;
+                // control-changed or already-known entities never count from SHOW_ENTITY.
+                if !card_id.is_empty() && controller > 0 {
+                    let (zone, etype, deathrattle_tag) = self
+                        .entities
+                        .get(&entity_id)
+                        .map(|e| {
+                            (
+                                e.zone.clone(),
+                                e.card_type.clone(),
+                                e.tags
+                                    .get("DEATHRATTLE")
+                                    .map(|v| v == "1")
+                                    .unwrap_or(false),
+                            )
+                        })
+                        .unwrap_or_default();
+                    if let Some(ci) = card_db.get_by_id(&card_id) {
+                        if zone == "PLAY" {
+                            if let Some(rec) = self.nzoth_entries.get(&entity_id).cloned() {
+                                if !rec.counted
+                                    && rec.controller == controller
+                                    && !rec.card_id_known
+                                {
+                                    let is_minion = etype == "MINION"
+                                        || rec.is_minion
+                                        || ci.card_type.eq_ignore_ascii_case("MINION");
+                                    let is_deathrattle = deathrattle_tag
+                                        || ci.mechanics
+                                            .iter()
+                                            .any(|m| m.eq_ignore_ascii_case("DEATHRATTLE"));
+                                    if let Some(r) = self.nzoth_entries.get_mut(&entity_id) {
+                                        r.card_id_known = true;
+                                        r.is_minion = r.is_minion || is_minion;
+                                        r.resolved = true;
+                                    }
+                                    if is_minion && is_deathrattle {
+                                        self.nzoth_try_count_record(entity_id);
+                                    }
+                                } else if !rec.card_id_known && rec.controller != controller {
+                                    // Control changed before the reveal: finalize without counting.
+                                    if let Some(r) = self.nzoth_entries.get_mut(&entity_id) {
+                                        r.card_id_known = true;
+                                        r.resolved = true;
+                                    }
+                                }
+                            }
+                        }
+                        if matches!(zone.as_str(), "HAND" | "DECK") {
+                            let live_cost = self
+                                .entities
+                                .get(&entity_id)
+                                .and_then(|e| e.tags.get("COST"))
+                                .and_then(|v| v.parse::<i32>().ok());
+                            if let Some(c) = live_cost {
+                                let st = self.mechanic_states.entry(controller).or_default();
+                                if is_nzoth_base_card(ci) {
+                                    st.on_nzoth_cost_observed_entity(entity_id, ci.cost, c);
+                                }
+                                if is_spellweaver_card(ci) {
+                                    st.on_spellweaver_cost_observed_entity(entity_id, ci.cost, c);
+                                }
+                                if is_aqir_card(ci) {
+                                    st.on_aqir_cost_observed_entity(entity_id, ci.cost, c);
+                                }
+                                if is_jade_card(ci) {
+                                    st.on_jade_cost_observed_entity(entity_id, ci.cost, c);
+                                }
+                                if is_devious_coyote_card(ci) {
+                                    st.on_coyote_cost_observed_entity(entity_id, ci.cost, c);
+                                }
+                            }
+                        }
+                        if is_godfrey_enchant_card(ci) && zone == "PLAY" {
+                            self.mechanic_states
+                                .entry(controller)
+                                .or_default()
+                                .on_godfrey_enchantment_entity(entity_id);
+                        }
+                        if is_leyline_upgrade_card(ci) && zone == "PLAY" {
+                            self.mechanic_states
+                                .entry(controller)
+                                .or_default()
+                                .on_leyline_upgrade_zone_entered(entity_id, ci);
+                        }
+                    }
+                    self.record_godfrey_stored_card_if_needed(entity_id);
+                }
+
                 // Do NOT mark as drawn on SHOW_ENTITY alone: Start-of-Game cards (e.g. Mug'thol/Renathal)
                 // and Joust/Dredge reveals emit SHOW_ENTITY while staying in ZONE=DECK.
                 // Actual deck deduction is driven by ZONE transitions away from DECK.
@@ -883,6 +1033,9 @@ impl GameState {
                 value,
             } => {
                 let mut left_deck = false;
+                let mut left_play = false;
+                let mut left_hand_or_deck = false;
+                let mut left_graveyard = false;
                 let turn = self.turn;
                 if let Some(ent) = self.entities.get_mut(&entity_id) {
                     if tag == "ZONE" {
@@ -890,6 +1043,17 @@ impl GameState {
                         ent.zone = value.clone();
                         if prev == "DECK" && value != "DECK" {
                             left_deck = true;
+                        }
+                        if prev == "PLAY" && value != "PLAY" {
+                            left_play = true;
+                        }
+                        if matches!(prev.as_str(), "HAND" | "DECK")
+                            && !matches!(value.as_str(), "HAND" | "DECK")
+                        {
+                            left_hand_or_deck = true;
+                        }
+                        if prev == "GRAVEYARD" && value != "GRAVEYARD" {
+                            left_graveyard = true;
                         }
                         if prev == "PLAY" && value == "HAND" {
                             // Hearthstone emits HIDE_ENTITY(ZONE=HAND) right before TAG_CHANGE(ZONE=HAND)
@@ -920,6 +1084,15 @@ impl GameState {
                 }
                 if left_deck {
                     self.remove_from_deck_orders(entity_id);
+                }
+                if left_play {
+                    self.clear_entity_play_records(entity_id);
+                }
+                if left_hand_or_deck {
+                    self.clear_nzoth_cost_entity_all(entity_id);
+                }
+                if left_graveyard {
+                    self.pending_discard_plays.remove(&entity_id);
                 }
             }
             PowerEvent::ShuffleDeck { player_id } => {
@@ -993,6 +1166,11 @@ impl GameState {
                 }
                 if self.turn > 1 {
                     ent.hide_from_opponent_hand = false;
+                }
+                self.clear_nzoth_cost_entity_all(entity_id);
+                if let Some(rec) = self.nzoth_entries.get_mut(&entity_id) {
+                    rec.resolved = true;
+                    rec.card_id_known = true;
                 }
             }
             PowerEvent::EntityChoicesStart {
@@ -1202,6 +1380,14 @@ impl GameState {
                                 true,
                                 card_db,
                             );
+                            if let Some(info) = card_db.get_by_id(&effective_cid) {
+                                if is_leyline_upgrade_card(info) {
+                                    self.mechanic_states
+                                        .entry(owner_pid)
+                                        .or_default()
+                                        .on_leyline_upgrade_chosen(entity_id, info);
+                                }
+                            }
                         }
                     }
                 }
@@ -1227,7 +1413,7 @@ impl GameState {
             }
             PowerEvent::EntityTag { tag, value } => {
                 if let Some(eid) = self.current_entity_id {
-                    let match_rec = self.apply_tag(eid, &tag, &value, card_db);
+                    let match_rec = self.apply_tag(eid, &tag, &value, card_db, true);
                     if match_rec.is_some() {
                         return match_rec;
                     }
@@ -1263,7 +1449,7 @@ impl GameState {
                 }
                 let resolved_id = entity_id.or_else(|| self.resolve_entity_by_name(&entity_raw));
                 if let Some(eid) = resolved_id {
-                    let match_rec = self.apply_tag(eid, &tag, &value, card_db);
+                    let match_rec = self.apply_tag(eid, &tag, &value, card_db, false);
                     if match_rec.is_some() {
                         return match_rec;
                     }
@@ -1278,9 +1464,75 @@ impl GameState {
                 if self.reconnected_match {
                     self.reconnect_snapshot_complete = true;
                 }
+                self.hero_damage_counted_heroes.clear();
+                self.pending_damage_signal = false;
+                self.pending_damage_target = None;
                 if block_type == "PLAY" {
+                    if let Some(eid) = entity_id {
+                        let (is_hp, ctrl) = self
+                            .entities
+                            .get(&eid)
+                            .map(|e| {
+                                let info = if e.card_id.is_empty() {
+                                    None
+                                } else {
+                                    card_db.get_by_id(&e.card_id)
+                                };
+                                let is_hp = e.card_type.eq_ignore_ascii_case("HERO_POWER")
+                                    || info
+                                        .map(|ci| ci.card_type.eq_ignore_ascii_case("HERO_POWER"))
+                                        .unwrap_or(false);
+                                let ctrl = if e.controller > 0 {
+                                    e.controller
+                                } else {
+                                    self.hero_entity_ids
+                                        .iter()
+                                        .find_map(|(&pid, &hid)| {
+                                            if hid == eid { Some(pid) } else { None }
+                                        })
+                                        .unwrap_or(0)
+                                };
+                                (is_hp, ctrl)
+                            })
+                            .unwrap_or((false, 0));
+                        if is_hp && ctrl > 0 {
+                            self.mechanic_states
+                                .entry(ctrl)
+                                .or_default()
+                                .on_hero_power_used_fallback();
+                        }
+                    }
                     self.remember_play(entity_id);
                     self.recent_chosen_cthun = None;
+                }
+                // Count only real attack resolutions (BLOCK_START BlockType=ATTACK).
+                // Cancelled PROPOSED_ATTACKER never emits this block, so it can never inflate counts.
+                if block_type == "ATTACK" {
+                    if let Some(eid) = entity_id {
+                        if let Some((ctrl_raw, ctype, cid)) = self
+                            .entities
+                            .get(&eid)
+                            .map(|e| (e.controller, e.card_type.clone(), e.card_id.clone()))
+                        {
+                            let controller = if ctrl_raw > 0 {
+                                ctrl_raw
+                            } else {
+                                self.hero_entity_ids
+                                    .iter()
+                                    .find_map(|(&pid, &hid)| if hid == eid { Some(pid) } else { None })
+                                    .unwrap_or(0)
+                            };
+                            let is_hero = ctype == "HERO"
+                                || self.hero_entity_ids.get(&controller) == Some(&eid)
+                                || resolve_hero_class(&cid, card_db).is_some();
+                            if controller > 0 {
+                                self.mechanic_states
+                                    .entry(controller)
+                                    .or_default()
+                                    .on_attack(is_hero);
+                            }
+                        }
+                    }
                 }
                 // Detect repeated Battlecry POWER executions (Double/Triple Battlecry: Brann, Shudderblock, etc.)
                 // Must check BEFORE pushing the new frame so nested sub-blocks of the same entity don't double-count.
@@ -1302,8 +1554,12 @@ impl GameState {
                                     None
                                 };
                                 let is_minion = ctype == "MINION"
+                                    || ctype == "WEAPON"
                                     || info
-                                        .map(|ci| ci.card_type.eq_ignore_ascii_case("MINION"))
+                                        .map(|ci| {
+                                            ci.card_type.eq_ignore_ascii_case("MINION")
+                                                || ci.card_type.eq_ignore_ascii_case("WEAPON")
+                                        })
                                         .unwrap_or(false);
                                 if owner_pid > 0 && is_minion && info.is_some() {
                                     let exec_count = *self
@@ -1375,6 +1631,16 @@ impl GameState {
                         {
                             self.sog_triggers.push((owner_pid, entity_id, cid.clone()));
                         }
+                        if owner_pid > 0 {
+                            if let Some(ci) = card_db.get_by_id(&cid) {
+                                if is_godfrey_card(ci) {
+                                    self.mechanic_states
+                                        .entry(owner_pid)
+                                        .or_default()
+                                        .on_godfrey_start_of_game();
+                                }
+                            }
+                        }
                         if let Some(eid) = entity_id {
                             if let Some(ent) = self.entities.get_mut(&eid) {
                                 if matches!(ent.zone.as_str(), "" | "DECK" | "HAND" | "SETASIDE") {
@@ -1437,12 +1703,18 @@ impl GameState {
                 }
             }
             PowerEvent::BlockEnd => {
+                self.hero_damage_counted_heroes.clear();
+                self.pending_damage_signal = false;
+                self.pending_damage_target = None;
                 if let Some(frame) = self.block_stack.pop() {
                     self.handle_block_end(frame, card_db);
                 }
             }
             PowerEvent::MetaData { meta, data } => {
                 if meta == "DAMAGE" && data > 0 {
+                    self.hero_damage_counted_heroes.clear();
+                    self.pending_damage_signal = true;
+                    self.pending_damage_target = None;
                     // Track non-lethal hero damage for Evasion exclusion when relevant
                     if let Some(frame) = self.block_stack.last() {
                         if !frame.secret_triggered && frame.block_type == "PLAY" {
@@ -1507,6 +1779,394 @@ impl GameState {
         }
     }
 
+    fn reset_all_turn_counters(&mut self) {
+        for st in self.mechanic_states.values_mut() {
+            st.reset_turn_counters();
+        }
+    }
+
+    fn on_turn_tag_boundary(&mut self, turn: i32) {
+        if turn == self.last_counter_turn {
+            return;
+        }
+        self.last_counter_turn = turn;
+        if self.player_changed_awaiting_turn {
+            self.player_changed_awaiting_turn = false;
+        } else {
+            self.reset_all_turn_counters();
+            self.turn_changed_awaiting_player = true;
+        }
+    }
+
+    /// Returns true when this is a fresh own-turn start boundary for `pid`
+    /// (used for lunar-cycle style per-player turn countdowns).
+    fn on_current_player_boundary(&mut self, pid: i32) -> bool {
+        if pid == self.last_counter_player {
+            if self.turn_changed_awaiting_player {
+                self.turn_changed_awaiting_player = false;
+                return true;
+            }
+            return false;
+        }
+        self.last_counter_player = pid;
+        if self.turn_changed_awaiting_player {
+            self.turn_changed_awaiting_player = false;
+        } else {
+            self.reset_all_turn_counters();
+            self.player_changed_awaiting_turn = true;
+        }
+        true
+    }
+
+    fn clear_nzoth_in_play_all(&mut self, entity_id: i32) {
+        for st in self.mechanic_states.values_mut() {
+            st.on_entity_left_play(entity_id);
+        }
+    }
+
+    fn clear_uldir_instance_all(&mut self, entity_id: i32) {
+        for st in self.mechanic_states.values_mut() {
+            st.on_uldir_entity_left(entity_id);
+        }
+    }
+
+    fn clear_nzoth_cost_entity_all(&mut self, entity_id: i32) {
+        for st in self.mechanic_states.values_mut() {
+            st.on_nzoth_cost_entity_left(entity_id);
+            st.on_turn_card_cost_entity_left(entity_id);
+        }
+    }
+
+    fn current_spell_damage_controller(&self, card_db: &CardDb) -> Option<i32> {
+        // Only the innermost active block may attribute damage to a spell. Nested
+        // POWER/TRIGGER/DEATHS/ATTACK blocks with unknown or non-spell sources must
+        // never blindly inherit an outer spell frame.
+        let frame = self.block_stack.last()?;
+        if !frame.effect_card_id.is_empty() {
+            if let Some(info) = card_db.get_by_id(&frame.effect_card_id) {
+                if info.card_type.eq_ignore_ascii_case("SPELL") {
+                    let ctrl = frame
+                        .entity_id
+                        .and_then(|eid| self.entities.get(&eid))
+                        .map(|e| {
+                            if e.controller > 0 {
+                                e.controller
+                            } else {
+                                e.initial_controller
+                            }
+                        })
+                        .filter(|&c| c > 0)
+                        .unwrap_or(self.current_player_id);
+                    if ctrl > 0 {
+                        return Some(ctrl);
+                    }
+                }
+            }
+        }
+        let eid = frame.entity_id?;
+        let ent = self.entities.get(&eid)?;
+        let info = if !ent.card_id.is_empty() {
+            card_db.get_by_id(&ent.card_id)
+        } else {
+            None
+        };
+        let is_spell = ent.card_type.eq_ignore_ascii_case("SPELL")
+            || info
+                .map(|ci| ci.card_type.eq_ignore_ascii_case("SPELL"))
+                .unwrap_or(false);
+        if !is_spell {
+            return None;
+        }
+        let ctrl = if ent.controller > 0 {
+            ent.controller
+        } else {
+            ent.initial_controller
+        };
+        if ctrl > 0 {
+            Some(ctrl)
+        } else {
+            None
+        }
+    }
+
+    fn record_godfrey_stored_card_if_needed(&mut self, entity_id: i32) {
+        let (creator, card_id, zone, copied_from, returned) = match self.entities.get(&entity_id) {
+            Some(e) => (
+                e.creator_id,
+                e.card_id.clone(),
+                e.zone.clone(),
+                e.tags
+                    .get("COPIED_FROM_ENTITY_ID")
+                    .and_then(|v| v.parse::<i32>().ok()),
+                e.godfrey_returned,
+            ),
+            None => return,
+        };
+        if returned || card_id.is_empty() || zone != "SETASIDE" {
+            return;
+        }
+        let Some(creator) = creator else {
+            return;
+        };
+        let pid = self.mechanic_states.iter().find_map(|(&pid, st)| {
+            if st.godfrey_enchantment_entity == Some(creator) {
+                Some(pid)
+            } else {
+                None
+            }
+        });
+        let Some(pid) = pid else {
+            return;
+        };
+        let source_id = copied_from.filter(|&id| id > 0).unwrap_or(entity_id);
+        if let Some(st) = self.mechanic_states.get_mut(&pid) {
+            if source_id != entity_id {
+                st.godfrey_stored_cards.remove(&entity_id);
+            }
+            st.on_godfrey_stored_card(source_id, &card_id);
+        }
+    }
+
+    fn resolve_bashana_treant_cost(
+        &self,
+        entity_id: i32,
+        card_db: &CardDb,
+    ) -> Option<i32> {
+        let spell_eid = self
+            .entities
+            .get(&entity_id)
+            .and_then(|e| e.tags.get("TAG_SCRIPT_DATA_NUM_1"))
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|&sid| sid > 0)?;
+        let spell = self.entities.get(&spell_eid)?;
+        if spell.card_id.is_empty() {
+            return None;
+        }
+        let info = card_db.get_by_id(&spell.card_id)?;
+        if !info.card_type.eq_ignore_ascii_case("SPELL") {
+            return None;
+        }
+        let is_nature = info
+            .spell_school
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("NATURE"))
+            .unwrap_or(false);
+        if is_nature {
+            Some(info.cost.max(0))
+        } else {
+            None
+        }
+    }
+
+    fn clear_entity_play_records(&mut self, entity_id: i32) {
+        self.nzoth_entries.remove(&entity_id);
+        self.clear_nzoth_in_play_all(entity_id);
+        self.clear_uldir_instance_all(entity_id);
+    }
+
+    fn resolve_nzoth_pending_entries(&mut self) {
+        for rec in self.nzoth_entries.values_mut() {
+            rec.resolved = true;
+        }
+    }
+
+    fn nzoth_on_enter_play(
+        &mut self,
+        entity_id: i32,
+        controller: i32,
+        is_minion: bool,
+        is_deathrattle: bool,
+        card_id_known: bool,
+        from_init: bool,
+    ) {
+        if self.reconnected_match && !self.reconnect_snapshot_complete {
+            return;
+        }
+        if controller <= 0 {
+            return;
+        }
+        let mut counted = false;
+        if is_minion && is_deathrattle {
+            counted = self
+                .mechanic_states
+                .entry(controller)
+                .or_default()
+                .on_minion_entered_play(entity_id, true, true);
+        }
+        self.nzoth_entries.insert(
+            entity_id,
+            NzothEntryRecord {
+                controller,
+                is_minion,
+                counted,
+                resolved: !from_init,
+                card_id_known,
+            },
+        );
+    }
+
+    fn nzoth_try_count_record(&mut self, entity_id: i32) {
+        let Some(rec) = self.nzoth_entries.get(&entity_id).cloned() else {
+            return;
+        };
+        if rec.counted || !rec.is_minion || rec.controller <= 0 {
+            return;
+        }
+        let counted = self
+            .mechanic_states
+            .entry(rec.controller)
+            .or_default()
+            .on_minion_entered_play(entity_id, true, true);
+        if let Some(r) = self.nzoth_entries.get_mut(&entity_id) {
+            r.counted = counted;
+            r.resolved = true;
+        }
+    }
+
+    fn record_card_played_tracked(
+        &mut self,
+        controller: i32,
+        entity_id: i32,
+        card_id: &str,
+        info: Option<&crate::models::CardInfo>,
+        card_type: &str,
+        actual_cost: Option<i32>,
+        paid_alt: bool,
+        started_in_deck: bool,
+        potential_delayed_discard: bool,
+        bashana_treant_cost: Option<i32>,
+    ) {
+        let before = {
+            let st = self.mechanic_states.entry(controller).or_default();
+            (
+                st.cards_played_turn,
+                st.spells_played_turn,
+                st.spell_schools_played_turn.clone(),
+                st.cards_not_in_deck,
+                st.therazane_active,
+                st.therazane_remaining.clone(),
+                st.minion_mana_spent,
+                st.curr_turn_kindred_tags.clone(),
+                st.imbue_count,
+                st.herald_count,
+                st.deathwing_discount,
+            )
+        };
+        let new_snapshot = if potential_delayed_discard {
+            Some(
+                self.mechanic_states
+                    .entry(controller)
+                    .or_default()
+                    .snapshot_new_play_fields(),
+            )
+        } else {
+            None
+        };
+        self.mechanic_states
+            .entry(controller)
+            .or_default()
+            .on_card_played(
+                entity_id,
+                card_id,
+                info,
+                card_type,
+                actual_cost,
+                paid_alt,
+                started_in_deck,
+            );
+        if let Some(ci) = info {
+            if is_bashana_treant_card(ci) {
+                self.mechanic_states
+                    .entry(controller)
+                    .or_default()
+                    .on_bashana_treant_played(bashana_treant_cost);
+            }
+        }
+        if potential_delayed_discard {
+            let st = self.mechanic_states.entry(controller).or_default();
+            let inserted_school = st
+                .spell_schools_played_turn
+                .iter()
+                .find(|s| !before.2.contains(*s))
+                .cloned();
+            let therazane_consumed = before
+                .5
+                .iter()
+                .find(|s| !st.therazane_remaining.contains(*s))
+                .cloned();
+            let kindred_inserted: Vec<String> = st
+                .curr_turn_kindred_tags
+                .iter()
+                .filter(|s| !before.7.contains(*s))
+                .cloned()
+                .collect();
+            let rec = PendingDiscardPlay {
+                controller,
+                counted_card: st.cards_played_turn > before.0,
+                counted_spell: st.spells_played_turn > before.1,
+                inserted_school,
+                counted_not_in_deck: st.cards_not_in_deck > before.3,
+                therazane_consumed,
+                therazane_was_active: before.4,
+                minion_mana_delta: (st.minion_mana_spent - before.6).max(0),
+                kindred_inserted,
+                imbue_delta: (st.imbue_count - before.8).max(0),
+                herald_delta: (st.herald_count - before.9).max(0),
+                deathwing_discount_delta: (st.deathwing_discount - before.10).max(0),
+                new_snapshot,
+            };
+            self.pending_discard_plays.insert(entity_id, rec);
+        }
+    }
+
+    fn rollback_pending_discard_play(&mut self, entity_id: i32) {
+        let Some(rec) = self.pending_discard_plays.remove(&entity_id) else {
+            return;
+        };
+        let st = self.mechanic_states.entry(rec.controller).or_default();
+        if rec.counted_card {
+            st.cards_played_turn = (st.cards_played_turn - 1).max(0);
+        }
+        if rec.counted_spell {
+            st.spells_played_turn = (st.spells_played_turn - 1).max(0);
+        }
+        if let Some(school) = rec.inserted_school {
+            st.spell_schools_played_turn.remove(&school);
+        }
+        if rec.counted_not_in_deck {
+            st.cards_not_in_deck = (st.cards_not_in_deck - 1).max(0);
+        }
+        if let Some(school) = rec.therazane_consumed {
+            st.therazane_remaining.insert(school);
+            if rec.therazane_was_active {
+                st.therazane_active = true;
+            }
+        }
+        st.minion_mana_spent = (st.minion_mana_spent - rec.minion_mana_delta).max(0);
+        for tag in rec.kindred_inserted {
+            st.curr_turn_kindred_tags.remove(&tag);
+        }
+        st.imbue_count = (st.imbue_count - rec.imbue_delta).max(0);
+        st.herald_count = (st.herald_count - rec.herald_delta).max(0);
+        st.deathwing_discount = (st.deathwing_discount - rec.deathwing_discount_delta).max(0);
+        if let Some(snap) = rec.new_snapshot {
+            st.restore_new_play_fields(&snap);
+        }
+    }
+
+    fn record_minion_death_counters(&mut self, controller: i32) {
+        let mut pids: HashSet<i32> = self.player_entity_ids.keys().copied().collect();
+        pids.insert(1);
+        pids.insert(2);
+        for pid in pids {
+            let st = self.mechanic_states.entry(pid).or_default();
+            st.on_any_minion_died();
+            if pid == controller {
+                st.on_friendly_minion_died();
+            }
+        }
+    }
+
     fn resolve_entity_by_name(&self, raw: &str) -> Option<i32> {
         if raw == "GameEntity" {
             return Some(self.game_entity_id);
@@ -1530,6 +2190,7 @@ impl GameState {
         tag: &str,
         value: &str,
         card_db: &CardDb,
+        from_init: bool,
     ) -> Option<MatchRecord> {
         let prev_zone = self
             .entities
@@ -1586,6 +2247,7 @@ impl GameState {
                             self.before_play = None;
                         }
                         self.turn = t;
+                        self.on_turn_tag_boundary(t);
                         if self.phase == "PLAYING" {
                             self.turn_started_at = Some(Instant::now());
                             self.turn_started_log_secs = self.log_clock_secs;
@@ -1673,6 +2335,12 @@ impl GameState {
                     self.current_player_id = pid;
                     self.pending_choice = None;
                     self.mechanic_states.entry(pid).or_default().on_new_turn();
+                    if self.on_current_player_boundary(pid) {
+                        self.mechanic_states
+                            .entry(pid)
+                            .or_default()
+                            .on_own_turn_started();
+                    }
                     if self.phase == "PLAYING" {
                         self.turn_started_at = Some(Instant::now());
                         self.turn_started_log_secs = self.log_clock_secs;
@@ -1740,6 +2408,17 @@ impl GameState {
             .and_then(|e| e.tags.get("DAMAGE"))
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0);
+        let prev_armor: i32 = self
+            .entities
+            .get(&entity_id)
+            .and_then(|e| e.tags.get("ARMOR"))
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        let prev_divine_shield = self
+            .entities
+            .get(&entity_id)
+            .and_then(|e| e.tags.get("DIVINE_SHIELD"))
+            .cloned();
 
         let (
             controller,
@@ -1750,6 +2429,8 @@ impl GameState {
             initial_in_deck,
             has_creator,
             transformed_different,
+            started_in_deck,
+            deathrattle_tag,
         ) = {
             let ent = self.entities.entry(entity_id).or_insert_with(|| Entity {
                 id: entity_id,
@@ -1885,6 +2566,19 @@ impl GameState {
                 && !ent.original_card_id.is_empty()
                 && !ent.card_id.is_empty()
                 && ent.card_id != ent.original_card_id;
+            let started_in_deck = ent.godfrey_returned
+                || (ent.initial_in_deck
+                    && !ent.transformed
+                    && !ent.has_any_creator()
+                    && ent.origin_kind != "COIN"
+                    && !is_coin_card(&ent.card_id, card_db)
+                    && ent.controller > 0
+                    && ent.effective_initial_controller() == ent.controller);
+            let deathrattle_tag = ent
+                .tags
+                .get("DEATHRATTLE")
+                .map(|v| v == "1")
+                .unwrap_or(false);
             (
                 ent.controller,
                 ent.effective_initial_controller(),
@@ -1894,8 +2588,189 @@ impl GameState {
                 ent.initial_in_deck,
                 ent.has_any_creator(),
                 transformed_different,
+                started_in_deck,
+                deathrattle_tag,
             )
         };
+
+        // --- Second-batch event hooks (entity tag stream) ---
+        // MEND_801: after this loses Divine Shield while in PLAY (not silenced/transformed).
+        if tag == "DIVINE_SHIELD"
+            && value == "0"
+            && prev_divine_shield.as_deref() == Some("1")
+            && controller > 0
+            && new_zone == "PLAY"
+            && !transformed_different
+            && !card_id.is_empty()
+        {
+            let silenced = self
+                .entities
+                .get(&entity_id)
+                .and_then(|e| e.tags.get("SILENCED"))
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            if !silenced {
+                if let Some(ci) = card_db.get_by_id(&card_id) {
+                    if is_silver_hand_aura_card(ci)
+                        && ci.card_id.eq_ignore_ascii_case("MEND_801")
+                    {
+                        self.mechanic_states
+                            .entry(controller)
+                            .or_default()
+                            .on_silver_hand_divine_shield_lost();
+                    }
+                }
+            }
+        }
+
+        // PREDAMAGE is a real damage signal (never emitted for pure armor spending).
+        if tag == "PREDAMAGE" && !from_init {
+            if let Ok(v) = value.parse::<i32>() {
+                if v > 0 {
+                    self.pending_damage_signal = true;
+                    self.pending_damage_target = Some(entity_id);
+                }
+            }
+        }
+
+        // Spell damage dealt this turn + enemy hero damage instance counting.
+        if (tag == "DAMAGE" || tag == "ARMOR")
+            && !from_init
+            && controller > 0
+            && !card_id.is_empty()
+        {
+            let fatigue_block = self
+                .block_stack
+                .iter()
+                .any(|f| f.block_type.eq_ignore_ascii_case("FATIGUE"));
+            let target_meta = self
+                .entities
+                .get(&entity_id)
+                .map(|e| (e.zone.clone(), e.card_type.clone(), e.card_id.clone()));
+            if let Some((zone, etype, ecid)) = target_meta {
+                let target_cid = if !ecid.is_empty() { ecid } else { card_id.clone() };
+                let info = card_db.get_by_id(&target_cid);
+                let is_hero = etype.eq_ignore_ascii_case("HERO")
+                    || self.hero_entity_ids.values().any(|&hid| hid == entity_id)
+                    || resolve_hero_class(&target_cid, card_db).is_some();
+                let is_character = zone == "PLAY"
+                    && (etype.eq_ignore_ascii_case("MINION")
+                        || is_hero
+                        || info
+                            .map(|ci| {
+                                ci.card_type.eq_ignore_ascii_case("MINION")
+                                    || ci.card_type.eq_ignore_ascii_case("HERO")
+                            })
+                            .unwrap_or(false));
+                if !fatigue_block && is_character {
+                    let delta = if tag == "DAMAGE" {
+                        value
+                            .parse::<i32>()
+                            .ok()
+                            .map(|n| (n - prev_damage).max(0))
+                            .unwrap_or(0)
+                    } else {
+                        let armor_delta = value
+                            .parse::<i32>()
+                            .ok()
+                            .map(|n| (prev_armor - n).max(0))
+                            .unwrap_or(0);
+                        if armor_delta > 0 {
+                            let signal_ok = self.pending_damage_signal
+                                && self
+                                    .pending_damage_target
+                                    .map_or(true, |t| t == entity_id);
+                            if signal_ok {
+                                self.pending_damage_signal = false;
+                                self.pending_damage_target = None;
+                                armor_delta
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    };
+                    if delta > 0 {
+                        if let Some(spell_ctrl) = self.current_spell_damage_controller(card_db) {
+                            self.mechanic_states
+                                .entry(spell_ctrl)
+                                .or_default()
+                                .on_spell_damage_dealt(delta);
+                        }
+                        if is_hero {
+                            let owner_pid = if controller > 0 {
+                                controller
+                            } else {
+                                self.hero_entity_ids
+                                    .iter()
+                                    .find_map(|(&pid, &hid)| {
+                                        if hid == entity_id { Some(pid) } else { None }
+                                    })
+                                    .unwrap_or(0)
+                            };
+                            if owner_pid > 0 {
+                                let opp_pid = if owner_pid == 1 {
+                                    2
+                                } else if owner_pid == 2 {
+                                    1
+                                } else {
+                                    0
+                                };
+                                if opp_pid > 0
+                                    && !self.hero_damage_counted_heroes.contains(&entity_id)
+                                {
+                                    self.hero_damage_counted_heroes.insert(entity_id);
+                                    self.mechanic_states
+                                        .entry(opp_pid)
+                                        .or_default()
+                                        .on_enemy_hero_damaged_instance();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Repeatable quest progress calibration (Dive the Golakka Depths):
+        // only accept in real quest zones while the quest is already active.
+        if tag == "QUEST_PROGRESS"
+            && controller > 0
+            && !card_id.is_empty()
+            && matches!(new_zone.as_str(), "SECRET" | "PLAY")
+        {
+            if let (Ok(v), Some(ci)) = (value.parse::<i32>(), card_db.get_by_id(&card_id)) {
+                if is_dive_quest_card(ci) {
+                    let active = self
+                        .mechanic_states
+                        .get(&controller)
+                        .map(|st| st.dive_quest_active)
+                        .unwrap_or(false);
+                    if active {
+                        self.mechanic_states
+                            .entry(controller)
+                            .or_default()
+                            .on_dive_quest_progress(v);
+                    }
+                }
+            }
+        }
+
+        // Godfrey stored-overdraw authoritative counter and known card names.
+        if tag == "TAG_SCRIPT_DATA_NUM_2" && controller > 0 && !card_id.is_empty() {
+            if let (Ok(v), Some(ci)) = (value.parse::<i32>(), card_db.get_by_id(&card_id)) {
+                if is_godfrey_enchant_card(ci) {
+                    self.mechanic_states
+                        .entry(controller)
+                        .or_default()
+                        .on_godfrey_stored_count(v);
+                }
+            }
+        }
+        if matches!(tag, "CREATOR" | "COPIED_FROM_ENTITY_ID") && controller > 0 {
+            self.record_godfrey_stored_card_if_needed(entity_id);
+        }
 
         // Detect hero class only from the HERO_ENTITY mapping or an opening hero
         // already on the board (PLAY). A hero card sitting in DECK/HAND (or played
@@ -1988,10 +2863,23 @@ impl GameState {
             }
         }
 
-        // Track live Deathwing COST tag changes (handles any arrival order of COST / CONTROLLER / ZONE)
+        // Track live COST tag changes for exact base cards in HAND/DECK
         if matches!(tag, "COST" | "CONTROLLER" | "ZONE") && controller > 0 && !card_id.is_empty() {
             if let Some(info) = card_db.get_by_id(&card_id) {
-                if is_deathwing_card(info) {
+                let in_hand_or_deck = matches!(new_zone.as_str(), "HAND" | "DECK");
+                let is_dw = is_deathwing_card(info);
+                let is_nzoth_base = is_nzoth_base_card(info) && in_hand_or_deck;
+                let is_spellweaver = is_spellweaver_card(info) && in_hand_or_deck;
+                let is_aqir = is_aqir_card(info) && in_hand_or_deck;
+                let is_jade = is_jade_card(info) && in_hand_or_deck;
+                let is_coyote = is_devious_coyote_card(info) && in_hand_or_deck;
+                if is_dw
+                    || is_nzoth_base
+                    || is_spellweaver
+                    || is_aqir
+                    || is_jade
+                    || is_coyote
+                {
                     let live_cost = if tag == "COST" {
                         value.parse::<i32>().ok()
                     } else {
@@ -2001,10 +2889,25 @@ impl GameState {
                             .and_then(|v| v.parse::<i32>().ok())
                     };
                     if let Some(new_cost) = live_cost {
-                        self.mechanic_states
-                            .entry(controller)
-                            .or_default()
-                            .on_deathwing_cost_observed(info.cost, new_cost);
+                        let st = self.mechanic_states.entry(controller).or_default();
+                        if is_dw {
+                            st.on_deathwing_cost_observed(info.cost, new_cost);
+                        }
+                        if is_nzoth_base {
+                            st.on_nzoth_cost_observed_entity(entity_id, info.cost, new_cost);
+                        }
+                        if is_spellweaver {
+                            st.on_spellweaver_cost_observed_entity(entity_id, info.cost, new_cost);
+                        }
+                        if is_aqir {
+                            st.on_aqir_cost_observed_entity(entity_id, info.cost, new_cost);
+                        }
+                        if is_jade {
+                            st.on_jade_cost_observed_entity(entity_id, info.cost, new_cost);
+                        }
+                        if is_coyote {
+                            st.on_coyote_cost_observed_entity(entity_id, info.cost, new_cost);
+                        }
                     }
                 }
             }
@@ -2077,17 +2980,119 @@ impl GameState {
                             .map(|f| matches!(f.block_type.as_str(), "POWER" | "TRIGGER" | "DEATHS"))
                             .unwrap_or(false)));
 
-            // Passively observe C'Thun / Deathwing / Imbue presence ONLY in real visible zones
-            // (never count SETASIDE choice options as triggered, and never trigger opponent presence on Turn 0 hidden entities).
+            // N'Zoth, Dream's End: count deathrattle minions actually summoned into PLAY
+            // (non-PLAY -> PLAY only; control changes stay in PLAY and never count).
+            if new_zone == "PLAY" && prev_zone != "PLAY" && controller > 0 {
+                let info = card_db.get_by_id(&card_id);
+                let is_minion = card_type == "MINION"
+                    || info
+                        .map(|ci| ci.card_type.eq_ignore_ascii_case("MINION"))
+                        .unwrap_or(false);
+                let is_deathrattle = deathrattle_tag
+                    || info
+                        .map(|ci| {
+                            ci.mechanics
+                                .iter()
+                                .any(|m| m.eq_ignore_ascii_case("DEATHRATTLE"))
+                        })
+                        .unwrap_or(false);
+                if is_minion
+                    && info
+                        .map(|ci| {
+                            ci.races.iter().any(|r| {
+                                r.eq_ignore_ascii_case("MURLOC")
+                                    || r.eq_ignore_ascii_case("ALL")
+                            })
+                        })
+                        .unwrap_or(false)
+                {
+                    self.mechanic_states
+                        .entry(controller)
+                        .or_default()
+                        .on_friendly_murloc_summoned();
+                }
+                if let Some(ci) = info {
+                    if is_godfrey_enchant_card(ci) {
+                        self.mechanic_states
+                            .entry(controller)
+                            .or_default()
+                            .on_godfrey_enchantment_entity(entity_id);
+                    }
+                }
+                self.nzoth_on_enter_play(
+                    entity_id,
+                    controller,
+                    is_minion,
+                    is_deathrattle,
+                    !card_id.is_empty(),
+                    from_init,
+                );
+            }
+            if prev_zone == "PLAY" && new_zone != "PLAY" {
+                self.clear_entity_play_records(entity_id);
+            }
+            if matches!(prev_zone.as_str(), "HAND" | "DECK")
+                && !matches!(new_zone.as_str(), "HAND" | "DECK")
+            {
+                self.clear_nzoth_cost_entity_all(entity_id);
+            }
+            if prev_zone == "SETASIDE" && new_zone != "SETASIDE" {
+                let was_godfrey_overdraw = self
+                    .mechanic_states
+                    .values()
+                    .any(|st| st.godfrey_stored_cards.contains_key(&entity_id));
+                if was_godfrey_overdraw && new_zone == "HAND" {
+                    // Consume the stored mapping once and permanently mark this entity as
+                    // a deck-originating card, unaffected by later CREATOR/COPIED tags.
+                    if let Some(ent) = self.entities.get_mut(&entity_id) {
+                        ent.godfrey_returned = true;
+                        ent.initial_in_deck = true;
+                        if controller > 0 {
+                            ent.initial_controller = controller;
+                        }
+                        ent.origin_kind = "DRAW".to_string();
+                    }
+                }
+                for st in self.mechanic_states.values_mut() {
+                    st.on_godfrey_stored_entity_left(entity_id);
+                }
+            }
+            if prev_zone == "GRAVEYARD" && new_zone != "GRAVEYARD" {
+                self.pending_discard_plays.remove(&entity_id);
+            }
+            // Leyline upgrade tokens may be auto-cast without a HAND -> PLAY transition.
+            // Only count entities confirmed chosen; never unselected SETASIDE options.
+            if controller > 0
+                && !card_id.is_empty()
+                && prev_zone != "HAND"
+                && matches!(new_zone.as_str(), "PLAY" | "GRAVEYARD")
+                && !is_hand_discard
+            {
+                if let Some(ci) = card_db.get_by_id(&card_id) {
+                    if is_leyline_upgrade_card(ci) {
+                        self.mechanic_states
+                            .entry(controller)
+                            .or_default()
+                            .on_leyline_upgrade_zone_entered(entity_id, ci);
+                    }
+                }
+            }
+
+            // Passively observe cards ONLY in real visible zones. SETASIDE choice options
+            // keep legacy C'Thun ability text collection but never light new counters.
             if controller > 0
                 && !card_id.is_empty()
                 && (controller == local_pid || matches!(new_zone.as_str(), "PLAY" | "GRAVEYARD"))
             {
                 let info = card_db.get_by_id(&card_id);
-                self.mechanic_states
-                    .entry(controller)
-                    .or_default()
-                    .on_card_observed(&card_id, info);
+                let visible_zone_for_counters =
+                    matches!(new_zone.as_str(), "DECK" | "HAND" | "PLAY" | "GRAVEYARD" | "SECRET");
+                let st = self.mechanic_states.entry(controller).or_default();
+                if visible_zone_for_counters {
+                    st.on_card_observed(&card_id, info);
+                } else {
+                    st.on_card_observed_hidden(&card_id, info);
+                }
             }
 
             // Catch any C'Thun ability entity that actually enters PLAY or GRAVEYARD (random triggers,
@@ -2118,8 +3123,12 @@ impl GameState {
                 self.player_played_entities.insert(entity_id);
                 let info = card_db.get_by_id(&card_id);
                 if card_type == "MINION"
+                    || card_type == "WEAPON"
                     || info
-                        .map(|ci| ci.card_type.eq_ignore_ascii_case("MINION"))
+                        .map(|ci| {
+                            ci.card_type.eq_ignore_ascii_case("MINION")
+                                || ci.card_type.eq_ignore_ascii_case("WEAPON")
+                        })
                         .unwrap_or(false)
                 {
                     self.battlecry_played_entities.insert(entity_id);
@@ -2145,10 +3154,26 @@ impl GameState {
                         (c, alt)
                     })
                     .unwrap_or((info.map(|ci| ci.cost), false));
-                self.mechanic_states
-                    .entry(controller)
-                    .or_default()
-                    .on_card_played(entity_id, &card_id, info, &card_type, actual_cost, paid_alt);
+                self.battlecry_power_counts.remove(&entity_id);
+                let potential_delayed_discard =
+                    new_zone == "GRAVEYARD" && prev_zone == "HAND" && !is_hand_discard;
+                let bashana_treant_cost = if card_id.eq_ignore_ascii_case("MEND_046t") {
+                    self.resolve_bashana_treant_cost(entity_id, card_db)
+                } else {
+                    None
+                };
+                self.record_card_played_tracked(
+                    controller,
+                    entity_id,
+                    &card_id,
+                    info,
+                    &card_type,
+                    actual_cost,
+                    paid_alt,
+                    started_in_deck,
+                    potential_delayed_discard,
+                    bashana_treant_cost,
+                );
             }
 
             // Opponent played a card
@@ -2163,8 +3188,12 @@ impl GameState {
                 self.opponent_played_entities.insert(entity_id);
                 let info = card_db.get_by_id(&card_id);
                 if card_type == "MINION"
+                    || card_type == "WEAPON"
                     || info
-                        .map(|ci| ci.card_type.eq_ignore_ascii_case("MINION"))
+                        .map(|ci| {
+                            ci.card_type.eq_ignore_ascii_case("MINION")
+                                || ci.card_type.eq_ignore_ascii_case("WEAPON")
+                        })
                         .unwrap_or(false)
                 {
                     self.battlecry_played_entities.insert(entity_id);
@@ -2190,16 +3219,35 @@ impl GameState {
                         (c, alt)
                     })
                     .unwrap_or((info.map(|ci| ci.cost), false));
-                self.mechanic_states
-                    .entry(controller)
-                    .or_default()
-                    .on_card_played(entity_id, &card_id, info, &card_type, actual_cost, paid_alt);
+                self.battlecry_power_counts.remove(&entity_id);
+                let potential_delayed_discard =
+                    new_zone == "GRAVEYARD" && prev_zone == "HAND" && !is_hand_discard;
+                let bashana_treant_cost = if card_id.eq_ignore_ascii_case("MEND_046t") {
+                    self.resolve_bashana_treant_cost(entity_id, card_db)
+                } else {
+                    None
+                };
+                self.record_card_played_tracked(
+                    controller,
+                    entity_id,
+                    &card_id,
+                    info,
+                    &card_type,
+                    actual_cost,
+                    paid_alt,
+                    started_in_deck,
+                    potential_delayed_discard,
+                    bashana_treant_cost,
+                );
                 if let Some(info) = info {
                     self.last_event = format!("对手打出：{}", info.name);
                 }
             }
 
             // Graveyard four-way classification (dead minions / cast spells / discarded / burned)
+            let mut recorded_discard = false;
+            let mut recorded_minion_death = false;
+            let mut deathrattle_info = None;
             if controller > 0 && new_zone == "GRAVEYARD" && !card_id.is_empty() {
                 let info = card_db.get_by_id(&card_id);
                 let eff_type = if !card_type.is_empty() {
@@ -2218,13 +3266,15 @@ impl GameState {
                         if prev_zone == "DECK" {
                             gy.burned_cards.push((entity_id, card_id.clone()));
                         } else if is_hand_discard {
-                            gy.discarded_cards.push((entity_id, card_id.clone()));
+                            let already = gy.discarded_cards.iter().any(|(eid, _)| *eid == entity_id);
+                            if !already {
+                                gy.discarded_cards.push((entity_id, card_id.clone()));
+                            }
+                            recorded_discard = !already;
                         } else if prev_zone == "PLAY" && eff_type == "MINION" {
                             gy.dead_minions.push((entity_id, card_id.clone()));
-                            self.mechanic_states
-                                .entry(controller)
-                                .or_default()
-                                .on_minion_deathrattle(info);
+                            recorded_minion_death = true;
+                            deathrattle_info = info;
                         } else if eff_type == "SPELL"
                             && matches!(prev_zone.as_str(), "HAND" | "PLAY" | "SECRET")
                         {
@@ -2232,6 +3282,42 @@ impl GameState {
                         }
                     }
                 }
+            }
+            if recorded_minion_death {
+                let silenced = self
+                    .entities
+                    .get(&entity_id)
+                    .and_then(|e| e.tags.get("SILENCED"))
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                let st = self.mechanic_states.entry(controller).or_default();
+                st.on_minion_deathrattle(deathrattle_info);
+                if let Some(ci) = deathrattle_info {
+                    if is_ysondre_card(ci) && !transformed_different {
+                        st.on_ysondre_death();
+                    }
+                    if is_treant_card(ci) {
+                        st.on_treant_death();
+                    }
+                    let has_deathrattle = deathrattle_tag
+                        || ci.mechanics
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case("DEATHRATTLE"));
+                    if ci.card_id.eq_ignore_ascii_case("MEND_800")
+                        && !transformed_different
+                        && !silenced
+                        && has_deathrattle
+                    {
+                        st.on_silver_hand_deathrattle_death();
+                    }
+                }
+                self.record_minion_death_counters(controller);
+            }
+            if recorded_discard {
+                self.mechanic_states
+                    .entry(controller)
+                    .or_default()
+                    .on_card_discarded();
             }
 
             // If an entity receives a Quest / Sidequest / Questline / Sigil / Objective tag, ensure it's never tracked as a Secret
@@ -2335,14 +3421,75 @@ impl GameState {
             }
         }
 
-        // Handle DISCARDED=1 arriving right after ZONE=GRAVEYARD inside the same tag stream
+        // Handle DISCARDED=1 arriving right after ZONE=GRAVEYARD inside the same tag stream.
+        // If the card was first misclassified as played, roll back every play-side effect
+        // (cards/spells played, outside-deck count, Therazane school, played lists).
         if tag == "DISCARDED" && value == "1" && controller > 0 && !card_id.is_empty() {
-            let gy = self.graveyards.entry(controller).or_default();
-            gy.cast_spells.retain(|(eid, _)| *eid != entity_id);
+            if self.pending_discard_plays.contains_key(&entity_id) {
+                self.rollback_pending_discard_play(entity_id);
+            }
+            let mut new_discard = false;
+            {
+                let gy = self.graveyards.entry(controller).or_default();
+                gy.cast_spells.retain(|(eid, _)| *eid != entity_id);
+                if !gy.discarded_cards.iter().any(|(eid, _)| *eid == entity_id) {
+                    gy.discarded_cards.push((entity_id, card_id.clone()));
+                    new_discard = true;
+                }
+            }
             self.player_played_entities.remove(&entity_id);
             self.opponent_played_entities.remove(&entity_id);
-            if !gy.discarded_cards.iter().any(|(eid, _)| *eid == entity_id) {
-                gy.discarded_cards.push((entity_id, card_id.clone()));
+            self.battlecry_played_entities.remove(&entity_id);
+            self.battlecry_power_counts.remove(&entity_id);
+            if new_discard {
+                self.mechanic_states
+                    .entry(controller)
+                    .or_default()
+                    .on_card_discarded();
+            }
+        }
+
+        // Initialization-only DEATHRATTLE tag: allow补判 only within the same FULL_ENTITY
+        // entry window and only for the entering controller's record.
+        if tag == "DEATHRATTLE" && value == "1" && controller > 0 && new_zone == "PLAY" && from_init {
+            if let Some(rec) = self.nzoth_entries.get(&entity_id).cloned() {
+                if !rec.counted && !rec.resolved && rec.controller == controller {
+                    let info = card_db.get_by_id(&card_id);
+                    let is_minion = rec.is_minion
+                        || card_type == "MINION"
+                        || info
+                            .map(|ci| ci.card_type.eq_ignore_ascii_case("MINION"))
+                            .unwrap_or(false);
+                    if is_minion {
+                        if let Some(r) = self.nzoth_entries.get_mut(&entity_id) {
+                            r.is_minion = true;
+                        }
+                        self.nzoth_try_count_record(entity_id);
+                    }
+                }
+            }
+        }
+
+        // CARDTYPE may follow ZONE=PLAY inside a FULL_ENTITY dump; resolve the same entry record.
+        if tag == "CARDTYPE" && value == "MINION" && controller > 0 && new_zone == "PLAY" && from_init {
+            if let Some(rec) = self.nzoth_entries.get(&entity_id).cloned() {
+                if !rec.counted && !rec.resolved && rec.controller == controller {
+                    let info = card_db.get_by_id(&card_id);
+                    let is_deathrattle = deathrattle_tag
+                        || info
+                            .map(|ci| {
+                                ci.mechanics
+                                    .iter()
+                                    .any(|m| m.eq_ignore_ascii_case("DEATHRATTLE"))
+                            })
+                            .unwrap_or(false);
+                    if let Some(r) = self.nzoth_entries.get_mut(&entity_id) {
+                        r.is_minion = true;
+                    }
+                    if is_deathrattle {
+                        self.nzoth_try_count_record(entity_id);
+                    }
+                }
             }
         }
 
@@ -5629,6 +6776,2279 @@ mod tests {
         }
         assert_eq!(gs_standard.game_format, "STANDARD");
         assert!(gs_standard.is_standard_constructed());
+    }
+
+
+    fn replay_counter_lines(gs: &mut GameState, db: &CardDb, lines: &[&str]) {
+        for line in lines {
+            let event = parse_power_line(line).unwrap_or_else(|| {
+                let prefixed = format!("D 12:00:00.000 GameState.DebugPrintPower() - {line}");
+                parse_power_line(&prefixed).unwrap_or_else(|| panic!("unparsed {line}"))
+            });
+            assert!(gs.apply_event(event, db, &[]).is_none());
+        }
+    }
+
+    fn make_counter_test_card(
+        dbf: u32,
+        cid: &str,
+        name: &str,
+        cost: i32,
+        ctype: &str,
+        text: &str,
+        mechanics: &[&str],
+    ) -> crate::models::CardInfo {
+        crate::models::CardInfo {
+            dbf_id: dbf,
+            card_id: cid.to_string(),
+            name: name.to_string(),
+            cost,
+            card_class: "NEUTRAL".to_string(),
+            rarity: "COMMON".to_string(),
+            card_type: ctype.to_string(),
+            text: text.to_string(),
+            attack: None,
+            health: None,
+            set: "BE".to_string(),
+            mechanics: mechanics.iter().map(|m| m.to_string()).collect(),
+            collectible: true,
+            spell_school: None,
+            races: Vec::new(),
+            classes: Vec::new(),
+            referenced_tags: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    fn counter_test_base_lines() -> Vec<&'static str> {
+        vec![
+            "D 12:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.001 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 12:00:00.002 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 12:00:00.004 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Local#1111",
+            "D 12:00:00.005 GameState.DebugPrintGame() - PlayerID=2, PlayerName=Opponent#2222",
+            "D 12:00:00.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=STEP value=MAIN_READY",
+        ]
+    }
+
+    #[test]
+    fn nzoth_dreams_end_tracks_real_summons_dedupe_bounce_and_cost() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            128389,
+            "BE_017",
+            "恩佐斯，梦境之末",
+            15,
+            "MINION",
+            "在本局对战中，你每召唤过一个亡语随从，本牌的法力值消耗便减少（1）点。",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            70001,
+            "TEST_DR",
+            "亡语随从",
+            2,
+            "MINION",
+            "亡语：召唤一个1/1。",
+            &["DEATHRATTLE"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            70002,
+            "TEST_W",
+            "亡语武器",
+            2,
+            "WEAPON",
+            "亡语：抽一张牌。",
+            &["DEATHRATTLE"],
+        ));
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            // FULL_ENTITY straight into PLAY + duplicate TAG_CHANGE(ZONE=PLAY)
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=TEST_DR",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=DEATHRATTLE value=1",
+            "D 12:00:01.004 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=10 tag=ZONE value=PLAY",
+            // Hidden entry then SHOW_ENTITY reveal
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=11 CardID=",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:02.003 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=11 CardID=TEST_DR",
+            "D 12:00:02.004 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.005 GameState.DebugPrintPower() -     tag=DEATHRATTLE value=1",
+            "D 12:00:02.006 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            // Weapon with DEATHRATTLE is not a minion and must not count
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=12 CardID=TEST_W",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=WEAPON",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=DEATHRATTLE value=1",
+            "D 12:00:03.004 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            // Bounce back to hand (HIDE_ENTITY before TAG_CHANGE) then replay -> counts again
+            "D 12:00:04.000 GameState.DebugPrintPower() - HIDE_ENTITY - Entity=10 tag=ZONE value=HAND",
+            "D 12:00:04.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=10 tag=ZONE value=HAND",
+            "D 12:00:04.002 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=10 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.003 GameState.DebugPrintPower() - TAG_CHANGE Entity=10 tag=ZONE value=PLAY",
+            "D 12:00:04.004 GameState.DebugPrintPower() - BLOCK_END",
+            // Control change while staying in PLAY must not count as a new summon
+            "D 12:00:05.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=10 tag=CONTROLLER value=2",
+            // N'Zoth in hand with observed COST tag
+            "D 12:00:06.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=20 CardID=BE_017",
+            "D 12:00:06.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.002 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:06.003 GameState.DebugPrintPower() -     tag=COST value=12",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert_eq!(gs.mechanic_states[&1].nzoth_deathrattle_summoned, 3);
+        assert_eq!(
+            gs.mechanic_states
+                .get(&2)
+                .map(|s| s.nzoth_deathrattle_summoned)
+                .unwrap_or(0),
+            0
+        );
+        let snap = gs.snapshot(&db);
+        let nz = snap
+            .player_counters
+            .iter()
+            .find(|c| c.id == "nzoth_dreams_end")
+            .expect("N'Zoth counter should show");
+        assert_eq!(nz.value, "3只");
+        assert_eq!(nz.sub_text.as_deref(), Some("现12费"));
+        assert!(nz.details.iter().any(|d| d.contains("手牌/牌库观测费用：12 费")));
+    }
+
+    #[test]
+    fn generic_counter_events_attacks_cancel_turn_reset_discard_overload_and_not_in_deck() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            80001,
+            "TEST_BASE",
+            "初始牌",
+            2,
+            "MINION",
+            "",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            80002,
+            "TEST_OV",
+            "过载法术",
+            1,
+            "SPELL",
+            "造成2点伤害。过载：（1）",
+            &["OVERLOAD"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            80003,
+            "FIR_919",
+            "永燃火凤",
+            4,
+            "MINION",
+            "在本回合中你每使用过一张牌，本牌的法力值消耗便减少（1）点。",
+            &["DEATHRATTLE"],
+        ));
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=30 CardID=TEST_BASE",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.004 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=31 CardID=HERO_01",
+            "D 12:00:01.005 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.006 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 12:00:01.007 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.008 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=32 CardID=TEST_BASE",
+            "D 12:00:01.009 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:01.010 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.011 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            // Real minion attack
+            "D 12:00:02.000 GameState.DebugPrintPower() - BLOCK_START BlockType=ATTACK Entity=30 EffectCardId= EffectIndex=0 Target=32",
+            "D 12:00:02.001 GameState.DebugPrintPower() - BLOCK_END",
+            // Cancelled proposed attack must not count
+            "D 12:00:03.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=PROPOSED_ATTACKER value=31",
+            "D 12:00:03.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=PROPOSED_DEFENDER value=32",
+            "D 12:00:03.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=PROPOSED_ATTACKER value=0",
+            // Real hero attack
+            "D 12:00:04.000 GameState.DebugPrintPower() - BLOCK_START BlockType=ATTACK Entity=31 EffectCardId= EffectIndex=0 Target=32",
+            "D 12:00:04.001 GameState.DebugPrintPower() - BLOCK_END",
+            // Opponent attack
+            "D 12:00:04.500 GameState.DebugPrintPower() - BLOCK_START BlockType=ATTACK Entity=32 EffectCardId= EffectIndex=0 Target=31",
+            "D 12:00:04.501 GameState.DebugPrintPower() - BLOCK_END",
+            // Discard one card from hand
+            "D 12:00:05.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=40 CardID=TEST_BASE",
+            "D 12:00:05.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.004 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=41 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=40 tag=ZONE value=GRAVEYARD",
+            "D 12:00:05.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=40 tag=DISCARDED value=1",
+            "D 12:00:05.007 GameState.DebugPrintPower() - BLOCK_END",
+            // Play a generated phoenix from hand (cards played + not in deck)
+            "D 12:00:06.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=50 CardID=FIR_919",
+            "D 12:00:06.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:06.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:06.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=50 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:06.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=50 tag=ZONE value=PLAY",
+            "D 12:00:06.006 GameState.DebugPrintPower() - BLOCK_END",
+            // Opponent plays a card too
+            "D 12:00:06.500 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=51 CardID=TEST_OV",
+            "D 12:00:06.501 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:06.502 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:06.503 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:06.504 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=51 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:06.505 GameState.DebugPrintPower() - TAG_CHANGE Entity=51 tag=ZONE value=PLAY",
+            "D 12:00:06.506 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert_eq!(gs.mechanic_states[&1].friendly_attacks, 2);
+        assert_eq!(gs.mechanic_states[&1].hero_attacks, 1);
+        assert_eq!(gs.mechanic_states[&2].friendly_attacks, 1);
+        assert_eq!(gs.mechanic_states[&2].hero_attacks, 0);
+        assert_eq!(gs.mechanic_states[&1].cards_discarded, 1);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 1);
+        assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 1);
+        assert_eq!(gs.mechanic_states[&2].cards_played_turn, 1);
+        assert_eq!(gs.mechanic_states[&2].spells_played_turn, 1);
+
+        // Turn switch clears turn-scoped counters for BOTH players.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:07.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=3",
+            "D 12:00:07.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 0);
+        assert_eq!(gs.mechanic_states[&1].spells_played_turn, 0);
+        assert_eq!(gs.mechanic_states[&2].cards_played_turn, 0);
+        assert_eq!(gs.mechanic_states[&2].spells_played_turn, 0);
+        assert_eq!(gs.mechanic_states[&1].dead_minions_turn, 0);
+        assert_eq!(gs.mechanic_states[&2].dead_minions_turn, 0);
+
+        // Base-deck card does not count as outside deck; generated one does.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:08.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=60 CardID=TEST_BASE",
+            "D 12:00:08.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:08.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:08.003 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:08.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=ZONE value=HAND",
+            "D 12:00:08.005 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=60 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:08.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=ZONE value=PLAY",
+            "D 12:00:08.007 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:09.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=61 CardID=TEST_BASE",
+            "D 12:00:09.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:09.002 GameState.DebugPrintPower() -     tag=CREATOR value=50",
+            "D 12:00:09.003 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:09.004 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:09.005 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=61 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:09.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=61 tag=ZONE value=PLAY",
+            "D 12:00:09.007 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 2);
+
+        // Overload fallback then exact tag calibration without double counting.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:10.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=70 CardID=TEST_OV",
+            "D 12:00:10.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:10.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:10.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:10.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=70 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:10.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=70 tag=ZONE value=PLAY",
+            "D 12:00:10.006 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:10.007 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=OVERLOAD_THIS_GAME value=1",
+            "D 12:00:11.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=71 CardID=TEST_OV",
+            "D 12:00:11.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:11.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:11.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:11.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=71 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:11.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=71 tag=ZONE value=PLAY",
+            "D 12:00:11.006 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].overload_this_game, 1);
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:12.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=OVERLOAD_THIS_GAME value=2",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].overload_this_game, 2);
+
+        // Minion deaths update friendly + total turn counters for both players.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:13.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=30 tag=ZONE value=GRAVEYARD",
+            "D 12:00:14.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=32 tag=ZONE value=GRAVEYARD",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].friendly_dead_minions, 1);
+        assert_eq!(gs.mechanic_states[&2].friendly_dead_minions, 1);
+        assert_eq!(gs.mechanic_states[&1].dead_minions_turn, 2);
+        assert_eq!(gs.mechanic_states[&2].dead_minions_turn, 2);
+        assert_eq!(gs.mechanic_states[&1].friendly_dead_minions_turn, 1);
+        assert_eq!(gs.mechanic_states[&2].friendly_dead_minions_turn, 1);
+    }
+
+    #[test]
+    fn rewind_restores_new_mechanic_counters() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            70001,
+            "TEST_DR",
+            "亡语随从",
+            2,
+            "MINION",
+            "亡语：召唤一个1/1。",
+            &["DEATHRATTLE"],
+        ));
+        let mut gs = GameState::default();
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "tag=STEP value=MAIN_READY",
+                // One deathrattle minion already on board before the rewound play.
+                "FULL_ENTITY - Creating ID=10 CardID=TEST_DR",
+                "tag=CONTROLLER value=1",
+                "tag=CARDTYPE value=MINION",
+                "tag=DEATHRATTLE value=1",
+                "tag=ZONE value=PLAY",
+                // Hand card that will be played then rewound.
+                "FULL_ENTITY - Creating ID=60 CardID=TEST_DR",
+                "tag=CONTROLLER value=1",
+                "tag=CARDTYPE value=MINION",
+                "tag=DEATHRATTLE value=1",
+                "tag=ZONE value=HAND",
+                "BLOCK_START BlockType=PLAY Entity=60 EffectCardId= EffectIndex=0 Target=0",
+                "SHOW_ENTITY - Updating Entity=60 CardID=TEST_DR",
+                "tag=CARDTYPE value=MINION",
+                "tag=ZONE value=PLAY",
+                "tag=REWIND value=1",
+                "FULL_ENTITY - Creating ID=160 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=60",
+                "tag=ZONE value=HAND",
+                "BLOCK_END",
+            ],
+        );
+        assert_eq!(gs.mechanic_states[&1].nzoth_deathrattle_summoned, 2);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 1);
+        assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 1);
+
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "BLOCK_START BlockType=GAME_RESET Entity=60 EffectCardId= EffectIndex=-1 Target=0",
+                "RESET_GAME",
+                "tag=CONTROLLER value=1",
+                "tag=TURN value=5",
+                "FULL_ENTITY - Updating [entityName=Card id=60 zone=PLAY zonePos=6 cardId=TEST_DR player=1] CardID=",
+                "tag=ZONE value=HAND",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE_POSITION value=3",
+                "BLOCK_END",
+            ],
+        );
+        assert_eq!(gs.mechanic_states[&1].nzoth_deathrattle_summoned, 1);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 0);
+        assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 0);
+    }
+
+
+    #[test]
+    fn nzoth_entry_window_excludes_transform_late_tag_control_and_token_cost() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            128389,
+            "BE_017",
+            "恩佐斯，梦境之末",
+            15,
+            "MINION",
+            "在本局对战中，你每召唤过一个亡语随从，本牌的法力值消耗便减少（1）点。",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            128398,
+            "BE_017t3",
+            "恩佐斯的召唤",
+            0,
+            "SPELL",
+            "发现并召唤一个亡语随从。",
+            &["DISCOVER"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            70001,
+            "TEST_DR",
+            "亡语随从",
+            2,
+            "MINION",
+            "亡语：召唤一个1/1。",
+            &["DEATHRATTLE"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            70003,
+            "TEST_NORMAL",
+            "普通随从",
+            2,
+            "MINION",
+            "",
+            &[],
+        ));
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            // 1. Hidden entry then SHOW_ENTITY by same controller counts once.
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=10 CardID=",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.004 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=10 CardID=TEST_DR",
+            "D 12:00:01.005 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.006 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.007 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:01.008 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=10 CardID=TEST_DR",
+            "D 12:00:01.009 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.010 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            // 2. Control changed before SHOW_ENTITY must never count for either side.
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=11 CardID=",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:02.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=11 tag=CONTROLLER value=2",
+            "D 12:00:02.005 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=11 CardID=TEST_DR",
+            "D 12:00:02.006 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:02.007 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.008 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            // 3. Late TAG_CHANGE DEATHRATTLE on an existing minion must not count.
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=12 CardID=TEST_NORMAL",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:03.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=12 tag=DEATHRATTLE value=1",
+            // 4. CHANGE_ENTITY transform into a deathrattle minion must not count.
+            "D 12:00:04.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=13 CardID=TEST_NORMAL",
+            "D 12:00:04.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:04.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:04.004 GameState.DebugPrintPower() - CHANGE_ENTITY - Updating Entity=13 CardID=TEST_DR",
+            "D 12:00:04.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=13 tag=DEATHRATTLE value=1",
+            // 5. FULL_ENTITY directly in PLAY with DEATHRATTLE tag arriving after ZONE counts once.
+            "D 12:00:05.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=14 CardID=TEST_DR",
+            "D 12:00:05.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:05.004 GameState.DebugPrintPower() -     tag=DEATHRATTLE value=1",
+            "D 12:00:05.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=14 tag=ZONE value=PLAY",
+            // 6. BE_017t3 token COST and SETASIDE BE_017 COST must not calibrate.
+            "D 12:00:06.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=20 CardID=BE_017t3",
+            "D 12:00:06.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.002 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:06.003 GameState.DebugPrintPower() -     tag=COST value=12",
+            "D 12:00:07.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=21 CardID=BE_017",
+            "D 12:00:07.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:07.002 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:07.003 GameState.DebugPrintPower() -     tag=COST value=17",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert_eq!(gs.mechanic_states[&1].nzoth_deathrattle_summoned, 2);
+        assert_eq!(
+            gs.mechanic_states
+                .get(&2)
+                .map(|s| s.nzoth_deathrattle_summoned)
+                .unwrap_or(0),
+            0
+        );
+        assert!(gs.mechanic_states[&1].nzoth_observed_cost.is_none());
+
+        // Real BE_017 in HAND with COST 17 calibrates exactly (including cost increase).
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:08.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=22 CardID=BE_017",
+            "D 12:00:08.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:08.002 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:08.003 GameState.DebugPrintPower() -     tag=COST value=17",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].nzoth_observed_cost, Some(17));
+        let snap = gs.snapshot(&db);
+        let nz = snap
+            .player_counters
+            .iter()
+            .find(|c| c.id == "nzoth_dreams_end")
+            .unwrap();
+        assert_eq!(nz.sub_text.as_deref(), Some("现17费"));
+        assert!(nz.details.iter().any(|d| d.contains("累计减费：+2 费")));
+
+        // Leaving HAND clears live calibration and falls back to summon discount (15 - 2 = 13).
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:09.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=22 tag=ZONE value=PLAY",
+        ]);
+        assert!(gs.mechanic_states[&1].nzoth_observed_cost.is_none());
+        let snap2 = gs.snapshot(&db);
+        let nz2 = snap2
+            .player_counters
+            .iter()
+            .find(|c| c.id == "nzoth_dreams_end")
+            .unwrap();
+        assert_eq!(nz2.sub_text.as_deref(), Some("现13费"));
+    }
+
+    #[test]
+    fn setaside_choice_cards_do_not_light_new_counters() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            128389,
+            "BE_017",
+            "恩佐斯，梦境之末",
+            15,
+            "MINION",
+            "在本局对战中，你每召唤过一个亡语随从，本牌的法力值消耗便减少（1）点。",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            131126,
+            "BE_780",
+            "奥迪尔隔离区",
+            3,
+            "LOCATION",
+            "直到你使用了每种符文的牌才会开启。",
+            &[],
+        ));
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=30 CardID=BE_017",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:01.003 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=31 CardID=BE_780",
+            "D 12:00:01.004 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.005 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        let snap = gs.snapshot(&db);
+        assert!(!snap.player_counters.iter().any(|c| c.id == "nzoth_dreams_end"));
+        assert!(!snap.player_counters.iter().any(|c| c.id == "uldir_runes"));
+        // Moving the card into a real zone lights the counter.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:02.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=30 tag=ZONE value=HAND",
+        ]);
+        let snap2 = gs.snapshot(&db);
+        assert!(snap2.player_counters.iter().any(|c| c.id == "nzoth_dreams_end"));
+    }
+
+    #[test]
+    fn uldir_location_instances_and_second_location_unlock_first() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        let mut uldir_card = make_counter_test_card(
+            131126,
+            "BE_780",
+            "奥迪尔隔离区",
+            3,
+            "LOCATION",
+            "直到你使用了每种符文的牌才会开启。",
+            &[],
+        );
+        uldir_card.rune_cost = Some(crate::models::RuneCost {
+            blood: 1,
+            frost: 1,
+            unholy: 1,
+        });
+        db.insert_card_for_test(uldir_card);
+        let mut fu = make_counter_test_card(90001, "DK_FU", "冰邪卡", 2, "SPELL", "", &[]);
+        fu.rune_cost = Some(crate::models::RuneCost {
+            blood: 0,
+            frost: 1,
+            unholy: 1,
+        });
+        db.insert_card_for_test(fu);
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=40 CardID=BE_780",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=LOCATION",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=40 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:01.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=40 tag=ZONE value=PLAY",
+            "D 12:00:01.006 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert_eq!(gs.mechanic_states[&1].uldir_instance_mask(40), 0);
+        assert_eq!(gs.mechanic_states[&1].uldir_runes_mask, 0);
+        let snap = gs.snapshot(&db);
+        let ul = snap.player_counters.iter().find(|c| c.id == "uldir_runes").unwrap();
+        assert_eq!(ul.value, "0/3");
+        // Play a frost+unholy rune card -> lights two runes on the in-play location.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=42 CardID=DK_FU",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=42 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=42 tag=ZONE value=PLAY",
+            "D 12:00:03.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=42 tag=ZONE value=GRAVEYARD",
+            "D 12:00:03.007 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].uldir_instance_mask(40), 0b110);
+        let snap2 = gs.snapshot(&db);
+        let ul2 = snap2.player_counters.iter().find(|c| c.id == "uldir_runes").unwrap();
+        assert_eq!(ul2.value, "2/3");
+        // Second Uldir unlocks the first, itself remains 0/3.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:04.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=43 CardID=BE_780",
+            "D 12:00:04.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=LOCATION",
+            "D 12:00:04.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:04.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=43 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=43 tag=ZONE value=PLAY",
+            "D 12:00:04.006 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].uldir_instance_mask(40), 0b111);
+        assert_eq!(gs.mechanic_states[&1].uldir_instance_mask(43), 0);
+        assert_eq!(gs.mechanic_states[&1].uldir_runes_mask, 0b111);
+    }
+
+    #[test]
+    fn overload_owed_only_and_end_030_no_pseudo_increase() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            121193,
+            "END_030",
+            "失控龙蛙",
+            6,
+            "MINION",
+            "<b>扰魔</b>。<b>嘲讽</b>。在本局对战中，你每<b>过载</b>一个法力水晶，本牌的法力值消耗便减少（1）点。",
+            &["ELUSIVE", "TAUNT"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90010,
+            "TEST_OV1",
+            "闪电箭",
+            1,
+            "SPELL",
+            "造成$3点伤害，<b>过载：</b>（1）",
+            &["OVERLOAD"],
+        ));
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=50 CardID=END_030",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=50 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:01.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=50 tag=ZONE value=PLAY",
+            "D 12:00:01.006 GameState.DebugPrintPower() - BLOCK_END",
+            // Play overload spell: fallback +1; OWED=1 must not make it 2.
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=51 CardID=TEST_OV1",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:02.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=51 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:02.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=51 tag=ZONE value=PLAY",
+            "D 12:00:02.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=51 tag=ZONE value=GRAVEYARD",
+            "D 12:00:02.007 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:02.008 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=OVERLOAD_OWED value=1",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        // Only TEST_OV1 contributes +1; END_030 added 0 and OWED=1 keeps effective at 1.
+        assert_eq!(gs.mechanic_states[&1].overload_card_fallback, 1);
+        assert_eq!(gs.mechanic_states[&1].effective_overload_this_game(), 1);
+        // Second overload spell: OWED source stays authoritative, no double count.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=52 CardID=TEST_OV1",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=52 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=52 tag=ZONE value=PLAY",
+            "D 12:00:03.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=52 tag=ZONE value=GRAVEYARD",
+            "D 12:00:03.007 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].overload_card_fallback, 2);
+        assert_eq!(gs.mechanic_states[&1].effective_overload_this_game(), 1);
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:04.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=OVERLOAD_OWED value=2",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].effective_overload_this_game(), 2);
+    }
+
+    #[test]
+    fn leyline_replay_resets_battlecry_count_and_map_upgrade_counts_only_chosen() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            123515,
+            "MEND_506",
+            "秘魔刃豹",
+            2,
+            "MINION",
+            "战吼：在本局对战中，你的魔网牌的效果提高1。",
+            &["BATTLECRY", "ELUSIVE"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123507,
+            "MEND_503",
+            "湍流之针",
+            4,
+            "MINION",
+            "战吼：在本局对战中，你的魔网牌额外触发一次。",
+            &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123514,
+            "MEND_505",
+            "魔网地图",
+            6,
+            "SPELL",
+            "获取全部三张魔网牌。为你的魔网选择一项升级。",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123497,
+            "MEND_505t",
+            "充能",
+            0,
+            "SPELL",
+            "在本局对战中，你的魔网牌额外触发一次。",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123499,
+            "MEND_505t2",
+            "导通",
+            0,
+            "SPELL",
+            "在本局对战中，你的魔网牌的法力值消耗减少（2）点。",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123501,
+            "MEND_505t3",
+            "强化",
+            0,
+            "SPELL",
+            "在本局对战中，你的魔网牌的效果提高2。",
+            &[],
+        ));
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            // First normal play of MEND_506.
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=60 CardID=MEND_506",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=60 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:01.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=ZONE value=PLAY",
+            "D 12:00:01.006 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=60 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:01.007 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:01.008 GameState.DebugPrintPower() - BLOCK_END",
+            // Bounce then replay same entity -> second normal play counts exactly once (+1 => total 2).
+            "D 12:00:02.000 GameState.DebugPrintPower() - HIDE_ENTITY - Entity=60 tag=ZONE value=HAND",
+            "D 12:00:02.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=ZONE value=HAND",
+            "D 12:00:02.002 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=60 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:02.003 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=ZONE value=PLAY",
+            "D 12:00:02.004 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=60 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:02.005 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:02.006 GameState.DebugPrintPower() - BLOCK_END",
+            // Real double Battlecry in one play: two POWER blocks -> +1 base +1 extra = +2 triggers.
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=61 CardID=MEND_503",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=61 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=61 tag=ZONE value=PLAY",
+            "D 12:00:03.006 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=61 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.007 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:03.008 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=61 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.009 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:03.010 GameState.DebugPrintPower() - BLOCK_END",
+            // MEND_505 play plus 3 SETASIDE upgrade options.
+            "D 12:00:04.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=70 CardID=MEND_505",
+            "D 12:00:04.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:04.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:04.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=70 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=70 tag=ZONE value=GRAVEYARD",
+            "D 12:00:04.006 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=71 CardID=MEND_505t",
+            "D 12:00:04.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.012 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:04.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=72 CardID=MEND_505t2",
+            "D 12:00:04.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.022 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:04.030 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=73 CardID=MEND_505t3",
+            "D 12:00:04.031 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.032 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            // Confirmed choice: only MEND_505t2 (导通, -2 cost) is chosen.
+            "D 12:00:05.000 GameState.SendChoices() - id=9 ChoiceType=GENERAL",
+            "D 12:00:05.001 GameState.SendChoices() -   m_chosenEntities[0]=[entityName=导通 id=72 zone=SETASIDE zonePos=0 cardId=MEND_505t2 player=1]",
+            "D 12:00:05.010 GameState.DebugPrintEntitiesChosen() - id=9 Player=Local#1111 EntitiesCount=1",
+            "D 12:00:05.011 GameState.DebugPrintEntitiesChosen() -   Entities[0]=[entityName=导通 id=72 zone=SETASIDE zonePos=0 cardId=MEND_505t2 player=1]",
+            // Unselected option 71 goes to GRAVEYARD: must never count.
+            "D 12:00:06.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=71 tag=ZONE value=GRAVEYARD",
+            // Chosen upgrade auto-casts to PLAY/GRAVEYARD: deduped by entity_id.
+            "D 12:00:07.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=72 tag=ZONE value=PLAY",
+            "D 12:00:07.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=72 tag=ZONE value=GRAVEYARD",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        let st = &gs.mechanic_states[&1];
+        assert_eq!(st.leyline_power, 2, "two normal plays of MEND_506 = +2, not +3");
+        assert_eq!(st.leyline_extra_triggers, 2, "double battlecry MEND_503 = +2");
+        assert_eq!(st.leyline_discount, 2, "only chosen MEND_505t2 = -2 cost");
+        assert_eq!(st.leyline_power, 2);
+    }
+
+    #[test]
+    fn generic_turn_boundary_steal_delayed_discard_and_secret_therazane() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            80001,
+            "TEST_BASE",
+            "初始牌",
+            2,
+            "MINION",
+            "",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            131010,
+            "BE_337",
+            "地母塞拉赞恩",
+            6,
+            "MINION",
+            "战吼：你每个派系的下一张法术牌会施放两次。",
+            &["BATTLECRY"],
+        ));
+        let mut fire_spell = make_counter_test_card(
+            90020,
+            "TEST_FIRE",
+            "火焰法术",
+            2,
+            "SPELL",
+            "造成2点伤害。",
+            &[],
+        );
+        fire_spell.spell_school = Some("FIRE".to_string());
+        db.insert_card_for_test(fire_spell);
+        let mut secret_card = make_counter_test_card(
+            90021,
+            "TEST_SECRET",
+            "火焰奥秘",
+            3,
+            "SPELL",
+            "奥秘：测试。",
+            &["SECRET"],
+        );
+        secret_card.spell_school = Some("FIRE".to_string());
+        db.insert_card_for_test(secret_card);
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:01.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            "D 12:00:01.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            // 1. Steal opponent's initial deck card and play it -> counts outside deck.
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=60 CardID=TEST_BASE",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:02.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=ZONE value=HAND",
+            "D 12:00:02.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=CONTROLLER value=1",
+            "D 12:00:02.006 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=60 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:02.007 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=ZONE value=PLAY",
+            "D 12:00:02.008 GameState.DebugPrintPower() - BLOCK_END",
+            // Local initial deck card played normally must NOT count outside deck.
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=61 CardID=TEST_BASE",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:03.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=61 tag=ZONE value=HAND",
+            "D 12:00:03.005 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=61 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=61 tag=ZONE value=PLAY",
+            "D 12:00:03.007 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 1);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 2);
+
+        // 2. TURN=3 -> play card -> CURRENT_PLAYER=1 must not clear the new turn mid-way.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:04.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=3",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 0);
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:04.100 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=62 CardID=TEST_BASE",
+            "D 12:00:04.101 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.102 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:04.103 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:04.1031 GameState.DebugPrintPower() - TAG_CHANGE Entity=62 tag=ZONE value=HAND",
+            "D 12:00:04.104 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=62 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.105 GameState.DebugPrintPower() - TAG_CHANGE Entity=62 tag=ZONE value=PLAY",
+            "D 12:00:04.106 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.200 GameState.DebugPrintPower() - TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 1);
+        // Reverse order: CURRENT_PLAYER changes first, play card, then TURN arrives -> stays.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:05.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 0);
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:05.100 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=63 CardID=TEST_BASE",
+            "D 12:00:05.101 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.102 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.103 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:05.1031 GameState.DebugPrintPower() - TAG_CHANGE Entity=63 tag=ZONE value=HAND",
+            "D 12:00:05.104 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=63 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.105 GameState.DebugPrintPower() - TAG_CHANGE Entity=63 tag=ZONE value=PLAY",
+            "D 12:00:05.106 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:05.200 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=4",
+            "D 12:00:05.300 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=4",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 1);
+        // Extra turn same active player still resets on TURN change; duplicate tag does not clear again.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:06.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=5",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 0);
+
+        // 3. Delayed DISCARDED=1 rolls back play/spell/outside-deck/Therazane consumption.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:07.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=70 CardID=BE_337",
+            "D 12:00:07.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:07.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:07.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:07.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=70 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:07.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=70 tag=ZONE value=PLAY",
+            "D 12:00:07.006 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert!(gs.mechanic_states[&1].therazane_active);
+        assert_eq!(gs.mechanic_states[&1].therazane_remaining_count(), 7);
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:08.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=71 CardID=TEST_FIRE",
+            "D 12:00:08.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:08.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:08.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            // Misclassified as played because DISCARDED arrives after ZONE=GRAVEYARD.
+            "D 12:00:08.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=71 tag=ZONE value=GRAVEYARD",
+        ]);
+        // Therazane play (1) + misclassified spell (1) = 2 cards played this turn.
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 2);
+        assert_eq!(gs.mechanic_states[&1].spells_played_turn, 1);
+        assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 3);
+        assert_eq!(gs.mechanic_states[&1].therazane_remaining_count(), 6);
+        assert!(gs.player_played_entities.contains(&71));
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:08.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=71 tag=DISCARDED value=1",
+        ]);
+        // Rollback removes only the misclassified spell; Therazane's own play remains.
+        assert_eq!(gs.mechanic_states[&1].cards_played_turn, 1);
+        assert_eq!(gs.mechanic_states[&1].spells_played_turn, 0);
+        assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 2);
+        assert_eq!(gs.mechanic_states[&1].therazane_remaining_count(), 7);
+        assert!(gs.mechanic_states[&1].therazane_active);
+        assert_eq!(gs.mechanic_states[&1].cards_discarded, 1);
+        assert!(!gs.player_played_entities.contains(&71));
+
+        // 4. Old secret SECRET -> GRAVEYARD must never consume a Therazane school.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:09.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=80 CardID=TEST_SECRET",
+            "D 12:00:09.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:09.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:09.003 GameState.DebugPrintPower() -     tag=ZONE value=SECRET",
+            "D 12:00:09.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=80 tag=ZONE value=GRAVEYARD",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].therazane_remaining_count(), 7);
+        assert!(gs.mechanic_states[&1].therazane_active);
+    }
+
+
+    #[test]
+    fn second_batch_raptor_events_and_delayed_discard_rollback() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            114326, "EDR_464", "泰兰德", 7, "MINION",
+            "战吼：你使用的下三张法术牌会施放两次。", &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90001, "TEST_SPELL", "测试法术", 1, "SPELL", "造成1点伤害。", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            115264, "EDR_895", "艾维娜，艾露恩钦选者", 9, "MINION",
+            "战吼：开启为期三回合的月相演变。", &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            114340, "EDR_465", "伊森德雷", 7, "MINION",
+            "嘲讽。亡语：在本局对战中伊森德雷每死亡过一次，随机召唤一条龙。",
+            &["DEATHRATTLE", "TAUNT"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            114518, "EDR_526", "雷弗拉尔，恶念巨蛛", 3, "MINION",
+            "战吼：随机使你对手手牌中的1张牌困住一回合。", &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            117341, "TLC_426", "潜入葛拉卡", 1, "SPELL",
+            "可重复任务：召唤6个鱼人。奖励：你召唤的鱼人获得+1/+1。", &["QUEST"],
+        ));
+        let mut murloc = make_counter_test_card(90002, "TEST_MURLOC", "测试鱼人", 1, "MINION", "", &[]);
+        murloc.races = vec!["MURLOC".to_string()];
+        db.insert_card_for_test(murloc);
+        db.insert_card_for_test(make_counter_test_card(
+            90003, "TEST_NORMAL", "普通随从", 2, "MINION", "", &[],
+        ));
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            // Tyrande played -> 3 charges.
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=50 CardID=EDR_464",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=50 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:01.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=50 tag=ZONE value=PLAY",
+            "D 12:00:01.006 GameState.DebugPrintPower() - BLOCK_END",
+            // Real spell cast -> 2 charges.
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=51 CardID=TEST_SPELL",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:02.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=51 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:02.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=51 tag=ZONE value=PLAY",
+            "D 12:00:02.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=51 tag=ZONE value=GRAVEYARD",
+            "D 12:00:02.007 GameState.DebugPrintPower() - BLOCK_END",
+            // Delayed discard: misclassified play then DISCARDED=1 must roll back Tyrande charge.
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=52 CardID=TEST_SPELL",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=52 tag=ZONE value=GRAVEYARD",
+            "D 12:00:03.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=52 tag=DISCARDED value=1",
+            // Old secret leaving SECRET to GRAVEYARD must not consume Tyrande charge.
+            "D 12:00:04.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=53 CardID=TEST_SPELL",
+            "D 12:00:04.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:04.003 GameState.DebugPrintPower() -     tag=ZONE value=SECRET",
+            "D 12:00:04.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=53 tag=ZONE value=GRAVEYARD",
+            // Aviana played -> 3-turn cycle.
+            "D 12:00:05.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=56 CardID=EDR_895",
+            "D 12:00:05.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=56 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=56 tag=ZONE value=PLAY",
+            "D 12:00:05.006 GameState.DebugPrintPower() - BLOCK_END",
+            // Ysondre deaths: normal + silenced count; transformed away does not.
+            "D 12:00:06.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=60 CardID=EDR_465",
+            "D 12:00:06.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:06.003 GameState.DebugPrintPower() -     tag=DEATHRATTLE value=1",
+            "D 12:00:06.004 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:06.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=60 tag=ZONE value=GRAVEYARD",
+            "D 12:00:06.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=61 CardID=EDR_465",
+            "D 12:00:06.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:06.013 GameState.DebugPrintPower() -     tag=SILENCED value=1",
+            "D 12:00:06.014 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:06.015 GameState.DebugPrintPower() - TAG_CHANGE Entity=61 tag=ZONE value=GRAVEYARD",
+            "D 12:00:06.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=62 CardID=TEST_NORMAL",
+            "D 12:00:06.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:06.023 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:06.024 GameState.DebugPrintPower() - CHANGE_ENTITY - Updating Entity=62 CardID=EDR_465",
+            "D 12:00:06.025 GameState.DebugPrintPower() - TAG_CHANGE Entity=62 tag=ZONE value=GRAVEYARD",
+            // Renferal played twice (bounce + replay) + delayed discard rollback.
+            "D 12:00:07.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=63 CardID=EDR_526",
+            "D 12:00:07.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:07.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:07.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:07.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=63 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:07.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=63 tag=ZONE value=PLAY",
+            "D 12:00:07.006 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:07.010 GameState.DebugPrintPower() - HIDE_ENTITY - Entity=63 tag=ZONE value=HAND",
+            "D 12:00:07.011 GameState.DebugPrintPower() - TAG_CHANGE Entity=63 tag=ZONE value=HAND",
+            "D 12:00:07.012 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=63 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:07.013 GameState.DebugPrintPower() - TAG_CHANGE Entity=63 tag=ZONE value=PLAY",
+            "D 12:00:07.014 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:07.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=64 CardID=EDR_526",
+            "D 12:00:07.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:07.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:07.023 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:07.024 GameState.DebugPrintPower() - TAG_CHANGE Entity=64 tag=ZONE value=GRAVEYARD",
+            "D 12:00:07.025 GameState.DebugPrintPower() - TAG_CHANGE Entity=64 tag=DISCARDED value=1",
+            // Dive quest + 7 Murlocs fallback.
+            "D 12:00:08.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=70 CardID=TLC_426",
+            "D 12:00:08.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:08.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:08.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:08.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=70 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:08.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=70 tag=ZONE value=SECRET",
+            "D 12:00:08.006 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        for i in 0..7 {
+            let id = 80 + i;
+            lines.push(Box::leak(format!("D 12:00:09.{:03} GameState.DebugPrintPower() - FULL_ENTITY - Creating ID={} CardID=TEST_MURLOC", i, id).into_boxed_str()));
+            lines.push(Box::leak(format!("D 12:00:09.{:03}1 GameState.DebugPrintPower() -     tag=CONTROLLER value=1", i).into_boxed_str()));
+            lines.push(Box::leak(format!("D 12:00:09.{:03}2 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION", i).into_boxed_str()));
+            lines.push(Box::leak(format!("D 12:00:09.{:03}3 GameState.DebugPrintPower() -     tag=ZONE value=PLAY", i).into_boxed_str()));
+        }
+        replay_counter_lines(&mut gs, &db, &lines);
+
+        // Tyrande: 2 real casts consumed, delayed discard & old secret did not.
+        assert_eq!(gs.mechanic_states[&1].tyrande_spells_remaining, 1);
+        // Ysondre: only real body deaths counted (normal + silenced), transformed-away excluded.
+        assert_eq!(gs.mechanic_states[&1].ysondre_deaths, 2);
+        // Renferal: 2 real plays, delayed discard rolled back.
+        assert_eq!(gs.mechanic_states[&1].renferal_played_count, 2);
+        // Dive quest fallback: 7 Murlocs -> 1 completed + 1/6 progress.
+        assert_eq!(gs.mechanic_states[&1].dive_completed, 1);
+        assert_eq!(gs.mechanic_states[&1].dive_progress, 1);
+
+        // QUEST_PROGRESS tags override fallback and count a completion on wrap.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:10.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=70 tag=QUEST_PROGRESS value=5",
+            "D 12:00:10.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=70 tag=QUEST_PROGRESS value=0",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].dive_completed, 2);
+        assert_eq!(gs.mechanic_states[&1].dive_progress, 0);
+        assert!(gs.mechanic_states[&1].dive_progress_tag_seen);
+
+        // Aviana: 3 own turn starts -> Full Moon.
+        for i in 0..3 {
+            replay_counter_lines(&mut gs, &db, &[
+                "D 12:00:11.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1",
+            ]);
+            replay_counter_lines(&mut gs, &db, &[
+                "D 12:00:11.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            ]);
+            let _ = i;
+        }
+        assert_eq!(gs.mechanic_states[&1].aviana_turns_remaining, 0);
+        assert!(gs.mechanic_states[&1].aviana_full_moon);
+    }
+
+    #[test]
+    fn second_batch_scarab_godfrey_silver_hand_animal_and_bashana() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            126701, "JAIL_509e", "高弗雷的监控", 0, "ENCHANTMENT", "", &["TRIGGER_VISUAL"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90010, "TLC_451", "测试暂存牌", 2, "SPELL", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123623, "MEND_803", "砺胆重剑", 5, "WEAPON",
+            "战吼：在本局对战中，使你的白银之手新兵获得+1/+1。", &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123621, "MEND_801", "坚定的救援者", 3, "MINION",
+            "圣盾。在本随从失去圣盾后，在本局对战中，使你的白银之手新兵获得+1生命值。",
+            &["DIVINE_SHIELD", "TRIGGER_VISUAL"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123620, "MEND_800", "莽撞的战场军官", 2, "MINION",
+            "突袭。亡语：在本局对战中，使你的白银之手新兵获得+1攻击力。",
+            &["DEATHRATTLE", "RUSH"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123492, "MEND_304", "塔雅·陆行", 5, "MINION",
+            "战吼：在本局对战中，你的召唤动物伙伴的卡牌多召唤一个伙伴。", &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123486, "MEND_300", "驯服宠物", 1, "SPELL",
+            "将你此后的动物伙伴替换为法力值消耗增加（1）点的随机野兽。抽一张牌。", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123513, "MEND_307", "自由漫步", 7, "SPELL",
+            "将你此后的动物伙伴替换为法力值消耗增加（2）点的随机野兽。", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123491, "MEND_303", "迁徙的雷象", 2, "MINION",
+            "嘲讽。战吼：将你此后的动物伙伴替换为法力值消耗增加（1）点的随机野兽。",
+            &["BATTLECRY", "TAUNT"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            123493, "MEND_046", "巴珊娜·符文图腾", 7, "MINION",
+            "战吼：获取三张2/2的树人，并在这些树人身上刻下总计消耗12点法力值的自然法术。",
+            &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            130722, "MEND_046t", "树人", 1, "MINION", "战吼：施放 {0}。", &["BATTLECRY"],
+        ));
+        let mut nature10 = make_counter_test_card(90011, "TEST_NATURE10", "台风", 10, "SPELL", "", &[]);
+        nature10.spell_school = Some("NATURE".to_string());
+        db.insert_card_for_test(nature10);
+        let mut nature2 = make_counter_test_card(90012, "TEST_NATURE2", "丰裕之角", 2, "SPELL", "", &[]);
+        nature2.spell_school = Some("NATURE".to_string());
+        db.insert_card_for_test(nature2);
+        let mut nature0 = make_counter_test_card(90013, "TEST_NATURE0", "零费自然", 0, "SPELL", "", &[]);
+        nature0.spell_school = Some("NATURE".to_string());
+        db.insert_card_for_test(nature0);
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            // Godfrey start-of-game enchantment enters PLAY.
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=91 CardID=JAIL_509e",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=ENCHANTMENT",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:01.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=91 tag=ZONE value=PLAY",
+            // Stored overdraw display copy (hidden entity 150, revealed copy 151).
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=150 CardID=",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:02.003 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=151 CardID=",
+            "D 12:00:02.004 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.005 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:02.006 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=151 CardID=TLC_451",
+            "D 12:00:02.007 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.008 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:02.009 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:02.010 GameState.DebugPrintPower() -     tag=CREATOR value=91",
+            "D 12:00:02.011 GameState.DebugPrintPower() -     tag=COPIED_FROM_ENTITY_ID value=150",
+            "D 12:00:02.020 GameState.DebugPrintPower() - TAG_CHANGE Entity=91 tag=TAG_SCRIPT_DATA_NUM_2 value=1",
+            // Silver Hand: MEND_803 battlecry, MEND_801 shield loss, MEND_800 deathrattle.
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=100 CardID=MEND_803",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=WEAPON",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=100 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=100 tag=ZONE value=PLAY",
+            "D 12:00:03.006 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:03.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=101 CardID=MEND_801",
+            "D 12:00:03.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.013 GameState.DebugPrintPower() -     tag=DIVINE_SHIELD value=1",
+            "D 12:00:03.014 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:03.015 GameState.DebugPrintPower() - TAG_CHANGE Entity=101 tag=DIVINE_SHIELD value=0",
+            "D 12:00:03.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=102 CardID=MEND_801",
+            "D 12:00:03.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.023 GameState.DebugPrintPower() -     tag=DIVINE_SHIELD value=1",
+            "D 12:00:03.024 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:03.025 GameState.DebugPrintPower() - TAG_CHANGE Entity=102 tag=SILENCED value=1",
+            "D 12:00:03.026 GameState.DebugPrintPower() - TAG_CHANGE Entity=102 tag=DIVINE_SHIELD value=0",
+            "D 12:00:03.030 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=103 CardID=MEND_800",
+            "D 12:00:03.031 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.032 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.034 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:03.035 GameState.DebugPrintPower() - TAG_CHANGE Entity=103 tag=ZONE value=GRAVEYARD",
+            "D 12:00:03.040 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=104 CardID=MEND_800",
+            "D 12:00:03.041 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.042 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.044 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:03.045 GameState.DebugPrintPower() - TAG_CHANGE Entity=104 tag=SILENCED value=1",
+            "D 12:00:03.046 GameState.DebugPrintPower() - TAG_CHANGE Entity=104 tag=ZONE value=GRAVEYARD",
+            // Animal Companion: double battlecry Talya + bounce/replay + cost upgrades.
+            "D 12:00:04.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=110 CardID=MEND_304",
+            "D 12:00:04.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:04.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:04.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=110 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=110 tag=ZONE value=PLAY",
+            "D 12:00:04.006 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=110 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.007 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.008 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=110 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.009 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.010 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.020 GameState.DebugPrintPower() - HIDE_ENTITY - Entity=110 tag=ZONE value=HAND",
+            "D 12:00:04.021 GameState.DebugPrintPower() - TAG_CHANGE Entity=110 tag=ZONE value=HAND",
+            "D 12:00:04.022 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=110 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.023 GameState.DebugPrintPower() - TAG_CHANGE Entity=110 tag=ZONE value=PLAY",
+            "D 12:00:04.024 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=110 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.025 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.026 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.030 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=111 CardID=MEND_300",
+            "D 12:00:04.031 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.032 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:04.033 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:04.034 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=111 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.035 GameState.DebugPrintPower() - TAG_CHANGE Entity=111 tag=ZONE value=GRAVEYARD",
+            "D 12:00:04.036 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.040 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=112 CardID=MEND_307",
+            "D 12:00:04.041 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.042 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:04.043 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:04.044 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=112 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.045 GameState.DebugPrintPower() - TAG_CHANGE Entity=112 tag=ZONE value=GRAVEYARD",
+            "D 12:00:04.046 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.050 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=113 CardID=MEND_303",
+            "D 12:00:04.051 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.052 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:04.053 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:04.054 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=113 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.055 GameState.DebugPrintPower() - TAG_CHANGE Entity=113 tag=ZONE value=PLAY",
+            "D 12:00:04.056 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=113 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.057 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.058 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=113 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.059 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.060 GameState.DebugPrintPower() - BLOCK_END",
+            // Bashana + treants with carved spell script data.
+            "D 12:00:05.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=120 CardID=TEST_NATURE10",
+            "D 12:00:05.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.002 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:05.003 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=121 CardID=TEST_NATURE2",
+            "D 12:00:05.004 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.005 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:05.006 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=122 CardID=TEST_NATURE0",
+            "D 12:00:05.007 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.008 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:05.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=140 CardID=MEND_046",
+            "D 12:00:05.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.013 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.014 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=140 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.015 GameState.DebugPrintPower() - TAG_CHANGE Entity=140 tag=ZONE value=PLAY",
+            "D 12:00:05.016 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:05.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=130 CardID=MEND_046t",
+            "D 12:00:05.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.023 GameState.DebugPrintPower() -     tag=TAG_SCRIPT_DATA_NUM_1 value=120",
+            "D 12:00:05.024 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.030 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=131 CardID=MEND_046t",
+            "D 12:00:05.031 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.032 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.033 GameState.DebugPrintPower() -     tag=TAG_SCRIPT_DATA_NUM_1 value=121",
+            "D 12:00:05.034 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.035 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=132 CardID=MEND_046t",
+            "D 12:00:05.036 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.037 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.038 GameState.DebugPrintPower() -     tag=TAG_SCRIPT_DATA_NUM_1 value=122",
+            "D 12:00:05.039 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.040 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=130 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.041 GameState.DebugPrintPower() - TAG_CHANGE Entity=130 tag=ZONE value=PLAY",
+            "D 12:00:05.042 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert_eq!(gs.mechanic_states[&1].godfrey_stored_cards.len(), 1);
+        assert_eq!(
+            gs.mechanic_states[&1].godfrey_stored_cards.get(&150).map(|s| s.as_str()),
+            Some("TLC_451")
+        );
+        assert_eq!(gs.mechanic_states[&1].effective_godfrey_stored_count(), 1);
+        // Silver Hand: +2/+2 (MEND_803 + MEND_800; silenced MEND_801/MEND_800 excluded).
+        assert_eq!(gs.mechanic_states[&1].silver_hand_attack_buff, 2);
+        assert_eq!(gs.mechanic_states[&1].silver_hand_health_buff, 2);
+        // Animal Companion: double-battlecry Talya (+2) + replay (+1) = +3; cost bonus 1+2+2=5.
+        assert_eq!(gs.mechanic_states[&1].animal_companion_extra, 3);
+        assert_eq!(gs.mechanic_states[&1].animal_companion_cost_bonus, 5);
+        // Bashana: 12 pool, first treant cost 10 -> 2 remaining.
+        assert_eq!(gs.mechanic_states[&1].bashana_total_carved, 12);
+        assert_eq!(gs.mechanic_states[&1].bashana_remaining_mana, 2);
+
+        // Return stored Godfrey card: hidden entity 150 -> HAND, tag count -> 0.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:06.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=150 tag=ZONE value=HAND",
+            "D 12:00:06.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=91 tag=TAG_SCRIPT_DATA_NUM_2 value=0",
+        ]);
+        assert!(gs.mechanic_states[&1].godfrey_stored_cards.is_empty());
+        assert_eq!(gs.mechanic_states[&1].effective_godfrey_stored_count(), 0);
+
+        // Second treant (cost 2) brings remaining to 0, but one treant is still pending.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:07.000 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=131 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:07.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=131 tag=ZONE value=PLAY",
+            "D 12:00:07.002 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].bashana_remaining_mana, 0);
+        assert_eq!(gs.mechanic_states[&1].bashana_pending_treants, 1);
+        let snap = gs.snapshot(&db);
+        assert_eq!(
+            snap.player_counters
+                .iter()
+                .find(|c| c.id == "bashana")
+                .unwrap()
+                .value,
+            "0费"
+        );
+        // Third treant (cost 0) completes the batch -> auto-hide.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:07.100 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=132 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:07.101 GameState.DebugPrintPower() - TAG_CHANGE Entity=132 tag=ZONE value=PLAY",
+            "D 12:00:07.102 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].bashana_pending_treants, 0);
+        let snap = gs.snapshot(&db);
+        assert!(!snap.player_counters.iter().any(|c| c.id == "bashana"));
+        assert_eq!(
+            snap.player_counters
+                .iter()
+                .find(|c| c.id == "animal_companion_aura")
+                .unwrap()
+                .value,
+            "+3伙伴"
+        );
+        assert_eq!(
+            snap.player_counters
+                .iter()
+                .find(|c| c.id == "silver_hand_recruit_aura")
+                .unwrap()
+                .value,
+            "+2/+2"
+        );
+
+        // Delayed discard of Bashana rolls back pool increase.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:08.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=141 CardID=MEND_046",
+            "D 12:00:08.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:08.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:08.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:08.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=141 tag=ZONE value=GRAVEYARD",
+            "D 12:00:08.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=141 tag=DISCARDED value=1",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].bashana_total_carved, 12);
+        assert_eq!(gs.mechanic_states[&1].bashana_remaining_mana, 0);
+        // Delayed discard of Emboldening Blade rolls back Silver Hand buffs.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:09.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=142 CardID=MEND_803",
+            "D 12:00:09.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:09.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=WEAPON",
+            "D 12:00:09.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:09.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=142 tag=ZONE value=GRAVEYARD",
+            "D 12:00:09.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=142 tag=DISCARDED value=1",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].silver_hand_attack_buff, 2);
+        assert_eq!(gs.mechanic_states[&1].silver_hand_health_buff, 2);
+    }
+
+    #[test]
+    fn second_batch_spellweaver_aqir_jade_hero_damage_and_small_counters() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            122454, "CATA_452", "织法者的光辉", 10, "SPELL",
+            "召唤一条6/6的龙。在本回合中，你每用法术造成一点伤害，本牌的法力值消耗便减少（1）点。",
+            &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            130115, "BE_721", "亚基巨怪", 8, "MINION",
+            "在本回合中每使用过一张连击牌，本牌的法力值消耗便减少（2）点。", &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            130021, "JAIL_474", "青玉守卫", 5, "SPELL",
+            "在本局对战中你每使用过一张消耗（2）点法力的牌，这两张牌的法力值消耗便减少（1）点。", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            121107, "END_009", "破碎现实", 4, "SPELL", "召唤两个2/2的树人。", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            121108, "END_009t", "树人", 1, "MINION", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90030, "TEST_ANCIENT", "荒语古树", 5, "MINION", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            122775, "CATA_529", "贪婪的邪能钓鱼者", 6, "MINION",
+            "在本局对战中，你每施放一个邪能法术，本牌的法力值消耗便减少（1）点。", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            114920, "EDR_477", "明根捕食花", 6, "MINION",
+            "嘲讽。在本局对战中，你每使用一次英雄技能，本牌的法力值消耗便减少（1）点。",
+            &["TAUNT"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            120859, "TIME_047", "狡诈的郊狼", 5, "MINION",
+            "潜行。在本回合中，敌方英雄每受到一次伤害，本牌的法力值消耗便减少（1）点。",
+            &["STEALTH"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90031, "TEST_SPELL_DMG", "伤害法术", 2, "SPELL", "造成3点伤害。", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90032, "TEST_COMBO", "连击牌", 2, "MINION", "", &["COMBO"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90033, "TEST_2COST", "二费牌", 2, "MINION", "", &[],
+        ));
+        let mut fel = make_counter_test_card(90034, "TEST_FEL", "邪能法术", 1, "SPELL", "", &[]);
+        fel.spell_school = Some("FEL".to_string());
+        db.insert_card_for_test(fel);
+        let mut secret_fel = make_counter_test_card(90035, "TEST_SECRET_FEL", "邪能奥秘", 2, "SPELL", "奥秘：测试。", &["SECRET"]);
+        secret_fel.spell_school = Some("FEL".to_string());
+        db.insert_card_for_test(secret_fel);
+        db.insert_card_for_test(make_counter_test_card(
+            90036, "TEST_MINION", "普通随从", 2, "MINION", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90037, "HERO_04fbp", "援军", 2, "HERO_POWER", "", &[],
+        ));
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            "D 12:00:00.101 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            // Cards in hand making the local-only counters visible.
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=200 CardID=CATA_452",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.004 GameState.DebugPrintPower() -     tag=COST value=10",
+            "D 12:00:01.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=201 CardID=BE_721",
+            "D 12:00:01.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.013 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=202 CardID=JAIL_474",
+            "D 12:00:01.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:01.023 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.030 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=203 CardID=END_009",
+            "D 12:00:01.031 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.032 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:01.033 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.040 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=204 CardID=CATA_529",
+            "D 12:00:01.041 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.042 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.043 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.050 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=205 CardID=EDR_477",
+            "D 12:00:01.051 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.052 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.053 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.060 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=206 CardID=TIME_047",
+            "D 12:00:01.061 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.062 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.063 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            // Target minion 211, enemy hero 212, attack minion 213.
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=211 CardID=TEST_MINION",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:02.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=212 CardID=HERO_02",
+            "D 12:00:02.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:02.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 12:00:02.013 GameState.DebugPrintPower() -     tag=ARMOR value=5",
+            "D 12:00:02.014 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:02.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=213 CardID=TEST_MINION",
+            "D 12:00:02.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.023 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            // Spell damage block: PREDAMAGE ignored, minion +3, hero armor -3 & health -1.
+            "D 12:00:02.100 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=210 CardID=TEST_SPELL_DMG",
+            "D 12:00:02.101 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.102 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:02.103 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.000 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=210 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=210 tag=ZONE value=PLAY",
+            "D 12:00:03.004 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=210 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=211 tag=PREDAMAGE value=4",
+            "D 12:00:03.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=211 tag=PREDAMAGE value=0",
+            "D 12:00:03.007 GameState.DebugPrintPower() - TAG_CHANGE Entity=211 tag=DAMAGE value=3",
+            "D 12:00:03.010 GameState.DebugPrintPower() - META_DATA - Meta=DAMAGE Data=4 InfoCount=1",
+            "D 12:00:03.011 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=ARMOR value=2",
+            "D 12:00:03.012 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=DAMAGE value=1",
+            "D 12:00:03.020 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:03.021 GameState.DebugPrintPower() - BLOCK_END",
+            // Non-spell damage block must not add to spell damage.
+            "D 12:00:04.000 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=213 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.001 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=213 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=211 tag=DAMAGE value=5",
+            "D 12:00:04.003 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:04.004 GameState.DebugPrintPower() - BLOCK_END",
+            // Aqir combo + 2-mana card + paid-with-health exclusion.
+            "D 12:00:05.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=220 CardID=TEST_COMBO",
+            "D 12:00:05.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.004 GameState.DebugPrintPower() -     tag=COST value=2",
+            "D 12:00:05.005 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=220 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=220 tag=ZONE value=PLAY",
+            "D 12:00:05.007 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:05.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=221 CardID=TEST_2COST",
+            "D 12:00:05.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.013 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.014 GameState.DebugPrintPower() -     tag=COST value=2",
+            "D 12:00:05.015 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=221 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.016 GameState.DebugPrintPower() - TAG_CHANGE Entity=221 tag=ZONE value=PLAY",
+            "D 12:00:05.017 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:05.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=222 CardID=TEST_2COST",
+            "D 12:00:05.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.023 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.024 GameState.DebugPrintPower() -     tag=COST value=2",
+            "D 12:00:05.025 GameState.DebugPrintPower() -     tag=CARD_COSTS_HEALTH value=1",
+            "D 12:00:05.026 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=222 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.027 GameState.DebugPrintPower() - TAG_CHANGE Entity=222 tag=ZONE value=PLAY",
+            "D 12:00:05.028 GameState.DebugPrintPower() - BLOCK_END",
+            // Treant death counts; non-treant Ancient does not.
+            "D 12:00:06.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=230 CardID=END_009t",
+            "D 12:00:06.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:06.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:06.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=230 tag=ZONE value=GRAVEYARD",
+            "D 12:00:06.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=231 CardID=TEST_ANCIENT",
+            "D 12:00:06.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:06.013 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:06.014 GameState.DebugPrintPower() - TAG_CHANGE Entity=231 tag=ZONE value=GRAVEYARD",
+            // Fel spell played; non-fel ignored; delayed discard rolled back; old secret ignored.
+            "D 12:00:07.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=240 CardID=TEST_FEL",
+            "D 12:00:07.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:07.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:07.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:07.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=240 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:07.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=240 tag=ZONE value=GRAVEYARD",
+            "D 12:00:07.006 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:07.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=241 CardID=TEST_SPELL_DMG",
+            "D 12:00:07.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:07.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:07.013 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:07.014 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=241 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:07.015 GameState.DebugPrintPower() - TAG_CHANGE Entity=241 tag=ZONE value=GRAVEYARD",
+            "D 12:00:07.016 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:07.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=242 CardID=TEST_FEL",
+            "D 12:00:07.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:07.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:07.023 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:07.024 GameState.DebugPrintPower() - TAG_CHANGE Entity=242 tag=ZONE value=GRAVEYARD",
+            "D 12:00:07.025 GameState.DebugPrintPower() - TAG_CHANGE Entity=242 tag=DISCARDED value=1",
+            "D 12:00:07.030 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=243 CardID=TEST_SECRET_FEL",
+            "D 12:00:07.031 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:07.032 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:07.033 GameState.DebugPrintPower() -     tag=ZONE value=SECRET",
+            "D 12:00:07.034 GameState.DebugPrintPower() - TAG_CHANGE Entity=243 tag=ZONE value=GRAVEYARD",
+            // Hero Power fallback + tag priority.
+            "D 12:00:08.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=250 CardID=HERO_04fbp",
+            "D 12:00:08.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:08.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO_POWER",
+            "D 12:00:08.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:08.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=250 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:08.005 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:08.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=NUM_TIMES_HERO_POWER_USED_THIS_GAME value=1",
+            "D 12:00:08.010 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=250 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:08.011 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:08.012 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=NUM_TIMES_HERO_POWER_USED_THIS_GAME value=2",
+            // Two attack blocks on enemy hero: armor+health in one block counts once.
+            "D 12:00:09.000 GameState.DebugPrintPower() - BLOCK_START BlockType=ATTACK Entity=213 EffectCardId= EffectIndex=0 Target=212",
+            "D 12:00:09.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=ARMOR value=0",
+            "D 12:00:09.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=DAMAGE value=2",
+            "D 12:00:09.003 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:09.010 GameState.DebugPrintPower() - BLOCK_START BlockType=ATTACK Entity=213 EffectCardId= EffectIndex=0 Target=212",
+            "D 12:00:09.011 GameState.DebugPrintPower() - META_DATA - Meta=DAMAGE Data=1 InfoCount=1",
+            "D 12:00:09.012 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=DAMAGE value=3",
+            "D 12:00:09.013 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+
+        let st = &gs.mechanic_states[&1];
+        assert_eq!(st.spell_damage_dealt_turn, 7, "3 minion + 3 armor + 1 health");
+        assert_eq!(st.combo_cards_played_turn, 1);
+        assert_eq!(st.cards_played_for_two_mana_game, 4);
+        assert_eq!(st.treant_dead, 1);
+        assert_eq!(st.fel_spells_cast_game, 1);
+        assert_eq!(st.effective_hero_power_use(), 2);
+        // Spell hero hit (1) + attack block 1 (1) + attack block 2 (1) = 3 instances.
+        assert_eq!(st.enemy_hero_damage_instances_turn, 3);
+
+        // COST calibration on HAND/DECK cards overrides estimates.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:10.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=200 tag=COST value=5",
+            "D 12:00:10.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=201 tag=COST value=5",
+            "D 12:00:10.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=202 tag=COST value=4",
+            "D 12:00:10.003 GameState.DebugPrintPower() - TAG_CHANGE Entity=206 tag=COST value=4",
+        ]);
+        let snap = gs.snapshot(&db);
+        assert_eq!(
+            snap.player_counters
+                .iter()
+                .find(|c| c.id == "spellweavers_brilliance")
+                .unwrap()
+                .sub_text
+                .as_deref(),
+            Some("现5费")
+        );
+        assert_eq!(
+            snap.player_counters
+                .iter()
+                .find(|c| c.id == "aqir_goliath")
+                .unwrap()
+                .sub_text
+                .as_deref(),
+            Some("现5费")
+        );
+        assert!(snap
+            .player_counters
+            .iter()
+            .find(|c| c.id == "jade_guardians")
+            .unwrap()
+            .details
+            .iter()
+            .any(|d| d.contains("当前观测费用：4 费")));
+        assert_eq!(
+            snap.player_counters
+                .iter()
+                .find(|c| c.id == "hero_damage_instances_turn")
+                .unwrap()
+                .sub_text
+                .as_deref(),
+            Some("现4费")
+        );
+
+        // Turn boundary resets turn-scoped counters and observed costs.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:11.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=3",
+        ]);
+        let st = &gs.mechanic_states[&1];
+        assert_eq!(st.spell_damage_dealt_turn, 0);
+        assert_eq!(st.combo_cards_played_turn, 0);
+        assert_eq!(st.enemy_hero_damage_instances_turn, 0);
+        let snap2 = gs.snapshot(&db);
+        assert_eq!(
+            snap2.player_counters
+                .iter()
+                .find(|c| c.id == "spellweavers_brilliance")
+                .unwrap()
+                .sub_text
+                .as_deref(),
+            Some("现10费")
+        );
+        assert_eq!(
+            snap2.player_counters
+                .iter()
+                .find(|c| c.id == "aqir_goliath")
+                .unwrap()
+                .sub_text
+                .as_deref(),
+            Some("现8费")
+        );
+        assert_eq!(
+            snap2.player_counters
+                .iter()
+                .find(|c| c.id == "hero_damage_instances_turn")
+                .unwrap()
+                .sub_text
+                .as_deref(),
+            Some("现5费")
+        );
+        // Delayed discard of a Combo 2-cost card rolls back combo + two-mana counters.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:12.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=260 CardID=TEST_COMBO",
+            "D 12:00:12.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:12.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:12.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:12.004 GameState.DebugPrintPower() -     tag=COST value=2",
+            "D 12:00:12.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=260 tag=ZONE value=GRAVEYARD",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].combo_cards_played_turn, 1);
+        assert_eq!(gs.mechanic_states[&1].cards_played_for_two_mana_game, 5);
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:12.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=260 tag=DISCARDED value=1",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].combo_cards_played_turn, 0);
+        assert_eq!(gs.mechanic_states[&1].cards_played_for_two_mana_game, 4);
+    }
+
+    #[test]
+    fn second_batch_setaside_filter_and_rewind_restore() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            122775, "CATA_529", "贪婪的邪能钓鱼者", 6, "MINION",
+            "在本局对战中，你每施放一个邪能法术，本牌的法力值消耗便减少（1）点。", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            120859, "TIME_047", "狡诈的郊狼", 5, "MINION",
+            "潜行。在本回合中，敌方英雄每受到一次伤害，本牌的法力值消耗便减少（1）点。", &["STEALTH"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            114326, "EDR_464", "泰兰德", 7, "MINION",
+            "战吼：你使用的下三张法术牌会施放两次。", &["BATTLECRY"],
+        ));
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            // SETASIDE candidates must not light any new counters.
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=30 CardID=CATA_529",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:01.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=31 CardID=TIME_047",
+            "D 12:00:01.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.012 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        let snap = gs.snapshot(&db);
+        assert!(!snap.player_counters.iter().any(|c| c.id == "fel_spells"));
+        assert!(!snap
+            .player_counters
+            .iter()
+            .any(|c| c.id == "hero_damage_instances_turn"));
+        // Moving into HAND lights the counter.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:02.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=30 tag=ZONE value=HAND",
+        ]);
+        let snap2 = gs.snapshot(&db);
+        assert!(snap2.player_counters.iter().any(|c| c.id == "fel_spells"));
+
+        // Rewind restores second-batch mechanic state (Tyrande charges).
+        let mut gs2 = GameState::default();
+        replay_counter_lines(
+            &mut gs2,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "tag=STEP value=MAIN_READY",
+                "FULL_ENTITY - Creating ID=60 CardID=EDR_464",
+                "tag=CONTROLLER value=1",
+                "tag=CARDTYPE value=MINION",
+                "tag=ZONE value=HAND",
+                "BLOCK_START BlockType=PLAY Entity=60 EffectCardId= EffectIndex=0 Target=0",
+                "SHOW_ENTITY - Updating Entity=60 CardID=EDR_464",
+                "tag=CARDTYPE value=MINION",
+                "tag=ZONE value=PLAY",
+                "tag=REWIND value=1",
+                "FULL_ENTITY - Creating ID=160 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=60",
+                "tag=ZONE value=HAND",
+                "BLOCK_END",
+            ],
+        );
+        assert_eq!(gs2.mechanic_states[&1].tyrande_spells_remaining, 3);
+        replay_counter_lines(
+            &mut gs2,
+            &db,
+            &[
+                "BLOCK_START BlockType=GAME_RESET Entity=60 EffectCardId= EffectIndex=-1 Target=0",
+                "RESET_GAME",
+                "tag=CONTROLLER value=1",
+                "tag=TURN value=5",
+                "FULL_ENTITY - Updating [entityName=Card id=60 zone=PLAY zonePos=6 cardId=EDR_464 player=1] CardID=",
+                "tag=ZONE value=HAND",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE_POSITION value=3",
+                "BLOCK_END",
+            ],
+        );
+        assert_eq!(gs2.mechanic_states[&1].tyrande_spells_remaining, 0);
+    }
+
+
+    #[test]
+    fn second_batch_godfrey_returned_card_creator_tags_stay_in_deck() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            126701, "JAIL_509e", "高弗雷的监控", 0, "ENCHANTMENT", "", &["TRIGGER_VISUAL"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90010, "TLC_451", "测试暂存牌", 2, "SPELL", "", &[],
+        ));
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            "D 12:00:00.101 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=91 CardID=JAIL_509e",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=ENCHANTMENT",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:01.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=91 tag=ZONE value=PLAY",
+            // Stored hidden card + revealed display copy.
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=150 CardID=",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:02.003 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=151 CardID=",
+            "D 12:00:02.004 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.005 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:02.006 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=151 CardID=TLC_451",
+            "D 12:00:02.007 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.008 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:02.009 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:02.010 GameState.DebugPrintPower() -     tag=CREATOR value=91",
+            "D 12:00:02.011 GameState.DebugPrintPower() -     tag=COPIED_FROM_ENTITY_ID value=150",
+            "D 12:00:02.020 GameState.DebugPrintPower() - TAG_CHANGE Entity=91 tag=TAG_SCRIPT_DATA_NUM_2 value=1",
+            // Return hidden entity to hand, then reveal + creator tags written after return.
+            "D 12:00:03.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=150 tag=ZONE value=HAND",
+            "D 12:00:03.001 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=150 CardID=TLC_451",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:03.004 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.005 GameState.DebugPrintPower() -     tag=CREATOR value=91",
+            "D 12:00:03.006 GameState.DebugPrintPower() -     tag=CREATOR_DBID value=126701",
+            "D 12:00:03.007 GameState.DebugPrintPower() -     tag=COPIED_FROM_ENTITY_ID value=151",
+            // Play returned card: must still count as started in deck.
+            "D 12:00:04.000 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=150 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.001 GameState.DebugPrintPower() - TAG_CHANGE Entity=150 tag=ZONE value=PLAY",
+            "D 12:00:04.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=150 tag=ZONE value=GRAVEYARD",
+            "D 12:00:04.003 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert!(gs.entities[&150].godfrey_returned);
+        assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 0);
+        assert!(gs.mechanic_states[&1].godfrey_stored_cards.is_empty());
+    }
+
+    #[test]
+    fn second_batch_damage_filtering_armor_fatigue_nested_and_multi_hit() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            122454, "CATA_452", "织法者的光辉", 10, "SPELL", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            120859, "TIME_047", "狡诈的郊狼", 5, "MINION", "", &["STEALTH"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90031, "TEST_SPELL_DMG", "伤害法术", 2, "SPELL", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90036, "TEST_MINION", "普通随从", 2, "MINION", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90040, "BE_561", "起源熔炉", 3, "SPELL", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90041, "TLC_601", "消耗护甲", 3, "SPELL", "", &[],
+        ));
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            "D 12:00:00.101 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=200 CardID=CATA_452",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=201 CardID=TIME_047",
+            "D 12:00:01.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.013 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=211 CardID=TEST_MINION",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            "D 12:00:02.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=212 CardID=HERO_02",
+            "D 12:00:02.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:02.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=HERO",
+            "D 12:00:02.013 GameState.DebugPrintPower() -     tag=ARMOR value=10",
+            "D 12:00:02.014 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+            // 1. Pure armor spending (BE_561 / TLC_601) with no damage signal -> ignored.
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=220 CardID=BE_561",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=220 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=220 tag=ZONE value=PLAY",
+            "D 12:00:03.006 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=220 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.007 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=ARMOR value=5",
+            "D 12:00:03.008 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:03.009 GameState.DebugPrintPower() - TAG_CHANGE Entity=220 tag=ZONE value=GRAVEYARD",
+            "D 12:00:03.010 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:03.020 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=221 CardID=TLC_601",
+            "D 12:00:03.021 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.022 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:03.023 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.024 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=221 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.025 GameState.DebugPrintPower() - TAG_CHANGE Entity=221 tag=ZONE value=PLAY",
+            "D 12:00:03.026 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=221 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:03.027 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=ARMOR value=0",
+            "D 12:00:03.028 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:03.029 GameState.DebugPrintPower() - TAG_CHANGE Entity=221 tag=ZONE value=GRAVEYARD",
+            "D 12:00:03.030 GameState.DebugPrintPower() - BLOCK_END",
+            // 2. Fatigue damage ignored.
+            "D 12:00:04.000 GameState.DebugPrintPower() - BLOCK_START BlockType=FATIGUE Entity=GameEntity EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.001 GameState.DebugPrintPower() - META_DATA - Meta=DAMAGE Data=3 InfoCount=1",
+            "D 12:00:04.002 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=DAMAGE value=3",
+            "D 12:00:04.003 GameState.DebugPrintPower() - BLOCK_END",
+            // 3. Spell nested TRIGGER on a minion must not count as spell damage.
+            "D 12:00:05.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=230 CardID=TEST_SPELL_DMG",
+            "D 12:00:05.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:05.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=230 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=230 tag=ZONE value=PLAY",
+            "D 12:00:05.006 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=230 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.007 GameState.DebugPrintPower() - BLOCK_START BlockType=TRIGGER Entity=211 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.008 GameState.DebugPrintPower() - META_DATA - Meta=DAMAGE Data=2 InfoCount=1",
+            "D 12:00:05.009 GameState.DebugPrintPower() - TAG_CHANGE Entity=211 tag=DAMAGE value=2",
+            "D 12:00:05.010 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:05.011 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:05.012 GameState.DebugPrintPower() - TAG_CHANGE Entity=230 tag=ZONE value=GRAVEYARD",
+            "D 12:00:05.013 GameState.DebugPrintPower() - BLOCK_END",
+            // 4. Same spell block, two independent damage pulses to hero -> 2 instances; each pulse's
+            //    armor+health belong to the same single instance.
+            "D 12:00:06.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=231 CardID=TEST_SPELL_DMG",
+            "D 12:00:06.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:06.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:06.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:06.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=231 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:06.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=231 tag=ZONE value=PLAY",
+            "D 12:00:06.006 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=231 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:06.007 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=ARMOR value=6",
+            "D 12:00:06.008 GameState.DebugPrintPower() - META_DATA - Meta=DAMAGE Data=7 InfoCount=1",
+            "D 12:00:06.009 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=ARMOR value=3",
+            "D 12:00:06.010 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=DAMAGE value=5",
+            "D 12:00:06.011 GameState.DebugPrintPower() - META_DATA - Meta=DAMAGE Data=2 InfoCount=1",
+            "D 12:00:06.012 GameState.DebugPrintPower() - TAG_CHANGE Entity=212 tag=DAMAGE value=7",
+            "D 12:00:06.013 GameState.DebugPrintPower() - BLOCK_END",
+            "D 12:00:06.014 GameState.DebugPrintPower() - TAG_CHANGE Entity=231 tag=ZONE value=GRAVEYARD",
+            "D 12:00:06.015 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        let st = &gs.mechanic_states[&1];
+        // Only pulse 1 (3 armor + 2 health = 5) + pulse 2 (2 health) count = 7;
+        // pure armor spend, fatigue and nested minion trigger add 0.
+        assert_eq!(st.spell_damage_dealt_turn, 7);
+        // Pulse 1 and pulse 2 are two distinct instances; armor+health of pulse 1 merged into 1.
+        assert_eq!(st.enemy_hero_damage_instances_turn, 2);
+    }
+
+    #[test]
+    fn second_batch_bashana_missing_links_and_discard_behavior() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            123493, "MEND_046", "巴珊娜·符文图腾", 7, "MINION", "", &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            130722, "MEND_046t", "树人", 1, "MINION", "", &["BATTLECRY"],
+        ));
+        let mut nature2 = make_counter_test_card(90012, "TEST_NATURE2", "丰裕之角", 2, "SPELL", "", &[]);
+        nature2.spell_school = Some("NATURE".to_string());
+        db.insert_card_for_test(nature2);
+        let mut fire_spell = make_counter_test_card(90050, "TEST_FIRE_SPELL", "火焰法术", 3, "SPELL", "", &[]);
+        fire_spell.spell_school = Some("FIRE".to_string());
+        db.insert_card_for_test(fire_spell);
+
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            "D 12:00:00.101 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=140 CardID=MEND_046",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=140 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:01.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=140 tag=ZONE value=PLAY",
+            "D 12:00:01.006 GameState.DebugPrintPower() - BLOCK_END",
+            // Direct discard inside POWER block: no deduction.
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=130 CardID=MEND_046t",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=TAG_SCRIPT_DATA_NUM_1 value=120",
+            "D 12:00:02.004 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:02.005 GameState.DebugPrintPower() - BLOCK_START BlockType=POWER Entity=141 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:02.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=130 tag=ZONE value=GRAVEYARD",
+            "D 12:00:02.007 GameState.DebugPrintPower() - BLOCK_END",
+            // Delayed DISCARDED=1: rollback must restore pending/remaining.
+            "D 12:00:03.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=131 CardID=MEND_046t",
+            "D 12:00:03.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.003 GameState.DebugPrintPower() -     tag=TAG_SCRIPT_DATA_NUM_1 value=120",
+            "D 12:00:03.004 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:03.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=131 tag=ZONE value=GRAVEYARD",
+            "D 12:00:03.006 GameState.DebugPrintPower() - TAG_CHANGE Entity=131 tag=DISCARDED value=1",
+            // Missing script-data association: unknown, upper bound stays 12 (no fake -4).
+            "D 12:00:04.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=132 CardID=MEND_046t",
+            "D 12:00:04.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:04.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:04.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=132 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=132 tag=ZONE value=PLAY",
+            "D 12:00:04.006 GameState.DebugPrintPower() - BLOCK_END",
+            // Non-Nature spell association: treated as unknown.
+            "D 12:00:04.100 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=150 CardID=TEST_FIRE_SPELL",
+            "D 12:00:04.101 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.102 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:04.110 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=133 CardID=MEND_046t",
+            "D 12:00:04.111 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:04.112 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:04.113 GameState.DebugPrintPower() -     tag=TAG_SCRIPT_DATA_NUM_1 value=150",
+            "D 12:00:04.114 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:04.120 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=133 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:04.121 GameState.DebugPrintPower() - TAG_CHANGE Entity=133 tag=ZONE value=PLAY",
+            "D 12:00:04.122 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert_eq!(gs.mechanic_states[&1].bashana_pending_treants, 1);
+        assert_eq!(gs.mechanic_states[&1].bashana_unknown_treants, 2);
+        assert_eq!(gs.mechanic_states[&1].bashana_remaining_mana, 12);
+        let snap = gs.snapshot(&db);
+        let bs = snap.player_counters.iter().find(|c| c.id == "bashana").unwrap();
+        assert_eq!(bs.value, "≤12费");
+        assert_eq!(bs.sub_text.as_deref(), Some("含未知"));
+
+        // Final known Nature treant consumes the batch -> pending 0, hide.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:05.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=121 CardID=TEST_NATURE2",
+            "D 12:00:05.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.002 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:05.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=134 CardID=MEND_046t",
+            "D 12:00:05.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:05.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:05.013 GameState.DebugPrintPower() -     tag=TAG_SCRIPT_DATA_NUM_1 value=121",
+            "D 12:00:05.014 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:05.020 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=134 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:05.021 GameState.DebugPrintPower() - TAG_CHANGE Entity=134 tag=ZONE value=PLAY",
+            "D 12:00:05.022 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].bashana_pending_treants, 0);
+        assert_eq!(gs.mechanic_states[&1].bashana_remaining_mana, 0);
+        let snap2 = gs.snapshot(&db);
+        assert!(!snap2.player_counters.iter().any(|c| c.id == "bashana"));
+    }
+
+    #[test]
+    fn second_batch_dive_quest_progress_edges_and_treant_visibility() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        db.insert_card_for_test(make_counter_test_card(
+            117341, "TLC_426", "潜入葛拉卡", 1, "SPELL", "", &["QUEST"],
+        ));
+        let mut murloc = make_counter_test_card(90002, "TEST_MURLOC", "测试鱼人", 1, "MINION", "", &[]);
+        murloc.races = vec!["MURLOC".to_string()];
+        db.insert_card_for_test(murloc);
+        let mut all_race = make_counter_test_card(90060, "TEST_ALL", "全种族随从", 2, "MINION", "", &[]);
+        all_race.races = vec!["ALL".to_string()];
+        db.insert_card_for_test(all_race);
+        db.insert_card_for_test(make_counter_test_card(
+            121107, "END_009", "破碎现实", 4, "SPELL", "", &[],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            120511, "EDR_500", "奔逃树人", 2, "MINION", "", &["BATTLECRY"],
+        ));
+        db.insert_card_for_test(make_counter_test_card(
+            90061, "TEST_TREANT", "树人", 1, "MINION", "", &[],
+        ));
+
+        // 1. SETASIDE unselected quest receiving QUEST_PROGRESS must not activate/light.
+        let mut gs = GameState::default();
+        let mut lines = counter_test_base_lines();
+        lines.extend([
+            "D 12:00:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            "D 12:00:00.101 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=40 CardID=TLC_426",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=SETASIDE",
+            "D 12:00:01.004 GameState.DebugPrintPower() - TAG_CHANGE Entity=40 tag=QUEST_PROGRESS value=0",
+            "D 12:00:01.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=40 tag=QUEST_PROGRESS value=5",
+        ]);
+        replay_counter_lines(&mut gs, &db, &lines);
+        assert!(!gs.mechanic_states[&1].dive_quest_active);
+        assert!(!gs.mechanic_states[&1].dive_progress_tag_seen);
+        let snap0 = gs.snapshot(&db);
+        assert!(!snap0
+            .player_counters
+            .iter()
+            .any(|c| c.id == "dive_the_golakka_depths"));
+
+        // 2. Play the real quest; 5 fallback Murlocs + 1 ALL-race minion = 1 completed round.
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:02.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=41 CardID=TLC_426",
+            "D 12:00:02.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:02.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:02.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:02.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=41 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:02.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=41 tag=ZONE value=SECRET",
+            "D 12:00:02.006 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        assert!(gs.mechanic_states[&1].dive_quest_active);
+        for i in 0..5 {
+            let id = 80 + i;
+            replay_counter_lines(&mut gs, &db, &[
+                &format!("D 12:00:03.{:03} GameState.DebugPrintPower() - FULL_ENTITY - Creating ID={} CardID=TEST_MURLOC", i, id),
+                &format!("D 12:00:03.{:03}1 GameState.DebugPrintPower() -     tag=CONTROLLER value=1", i),
+                &format!("D 12:00:03.{:03}2 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION", i),
+                &format!("D 12:00:03.{:03}3 GameState.DebugPrintPower() -     tag=ZONE value=PLAY", i),
+            ]);
+        }
+        replay_counter_lines(&mut gs, &db, &[
+            "D 12:00:03.500 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=90 CardID=TEST_ALL",
+            "D 12:00:03.501 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:03.502 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:00:03.503 GameState.DebugPrintPower() -     tag=ZONE value=PLAY",
+        ]);
+        assert_eq!(gs.mechanic_states[&1].dive_murlocs_summoned, 6);
+        assert_eq!(gs.mechanic_states[&1].dive_completed, 1);
+        assert_eq!(gs.mechanic_states[&1].dive_progress, 0);
+
+        // 3. Fresh state: 5 fallback Murlocs then first QUEST_PROGRESS=0 baseline -> no phantom round.
+        let mut gs2 = GameState::default();
+        let mut lines2 = counter_test_base_lines();
+        lines2.extend([
+            "D 12:00:00.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            "D 12:00:00.101 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            "D 12:00:01.000 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=41 CardID=TLC_426",
+            "D 12:00:01.001 GameState.DebugPrintPower() -     tag=CONTROLLER value=1",
+            "D 12:00:01.002 GameState.DebugPrintPower() -     tag=CARDTYPE value=SPELL",
+            "D 12:00:01.003 GameState.DebugPrintPower() -     tag=ZONE value=HAND",
+            "D 12:00:01.004 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=41 EffectCardId= EffectIndex=0 Target=0",
+            "D 12:00:01.005 GameState.DebugPrintPower() - TAG_CHANGE Entity=41 tag=ZONE value=SECRET",
+            "D 12:00:01.006 GameState.DebugPrintPower() - BLOCK_END",
+        ]);
+        replay_counter_lines(&mut gs2, &db, &lines2);
+        for i in 0..5 {
+            let id = 100 + i;
+            replay_counter_lines(&mut gs2, &db, &[
+                &format!("D 12:00:03.{:03} GameState.DebugPrintPower() - FULL_ENTITY - Creating ID={} CardID=TEST_MURLOC", i, id),
+                &format!("D 12:00:03.{:03}1 GameState.DebugPrintPower() -     tag=CONTROLLER value=1", i),
+                &format!("D 12:00:03.{:03}2 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION", i),
+                &format!("D 12:00:03.{:03}3 GameState.DebugPrintPower() -     tag=ZONE value=PLAY", i),
+            ]);
+        }
+        assert_eq!(gs2.mechanic_states[&1].dive_completed, 0);
+        assert_eq!(gs2.mechanic_states[&1].dive_progress, 5);
+        replay_counter_lines(&mut gs2, &db, &[
+            "D 12:00:04.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=41 tag=QUEST_PROGRESS value=0",
+        ]);
+        assert_eq!(gs2.mechanic_states[&1].dive_completed, 0);
+        assert_eq!(gs2.mechanic_states[&1].dive_progress, 0);
+        assert!(gs2.mechanic_states[&1].dive_progress_tag_seen);
+        // 5 -> 6 -> 0 counts once; then 5 -> 0 (skip 6) counts once.
+        replay_counter_lines(&mut gs2, &db, &[
+            "D 12:00:04.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=41 tag=QUEST_PROGRESS value=5",
+            "D 12:00:04.101 GameState.DebugPrintPower() - TAG_CHANGE Entity=41 tag=QUEST_PROGRESS value=6",
+            "D 12:00:04.102 GameState.DebugPrintPower() - TAG_CHANGE Entity=41 tag=QUEST_PROGRESS value=0",
+        ]);
+        assert_eq!(gs2.mechanic_states[&1].dive_completed, 1);
+        replay_counter_lines(&mut gs2, &db, &[
+            "D 12:00:04.200 GameState.DebugPrintPower() - TAG_CHANGE Entity=41 tag=QUEST_PROGRESS value=5",
+            "D 12:00:04.201 GameState.DebugPrintPower() - TAG_CHANGE Entity=41 tag=QUEST_PROGRESS value=0",
+        ]);
+        assert_eq!(gs2.mechanic_states[&1].dive_completed, 2);
+
+        // 4. Treant deaths do not light the counter without END_009; observing END_009 later shows history.
+        let mut gs3 = GameState::default();
+        replay_counter_lines(&mut gs3, &db, &[
+            "CREATE_GAME",
+            "GameEntity EntityID=1",
+            "Player EntityID=2 PlayerID=1",
+            "Player EntityID=3 PlayerID=2",
+            "tag=STEP value=MAIN_READY",
+            "FULL_ENTITY - Creating ID=200 CardID=EDR_500",
+            "tag=CONTROLLER value=1",
+            "tag=CARDTYPE value=MINION",
+            "tag=ZONE value=PLAY",
+            "TAG_CHANGE Entity=200 tag=ZONE value=GRAVEYARD",
+        ]);
+        assert_eq!(gs3.mechanic_states[&1].treant_dead, 1);
+        let snap3 = gs3.snapshot(&db);
+        assert!(!snap3.player_counters.iter().any(|c| c.id == "treant_dead"));
+        replay_counter_lines(&mut gs3, &db, &[
+            "FULL_ENTITY - Creating ID=201 CardID=END_009",
+            "tag=CONTROLLER value=1",
+            "tag=CARDTYPE value=SPELL",
+            "tag=ZONE value=HAND",
+        ]);
+        let snap4 = gs3.snapshot(&db);
+        assert_eq!(
+            snap4
+                .player_counters
+                .iter()
+                .find(|c| c.id == "treant_dead")
+                .unwrap()
+                .value,
+            "1只"
+        );
     }
 
 }

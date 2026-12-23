@@ -1,119 +1,17 @@
+use super::*;
 use crate::card_db::CardDb;
 use crate::models::{CardInfo, Deck, MechanicCounter};
 use std::collections::HashSet;
 
 // 4-bit bitmask for C'Thun, Eye of the Empire (Reign of the Black Empire)
-const CTHUN_BIT_WRATH: u8 = 1 << 0; // 克苏恩的愤怒 / 克苏恩之怒 / Wrath of C'Thun
-const CTHUN_BIT_DOMAIN: u8 = 1 << 1; // 克苏恩的领域 / 克苏恩领域 / Domain of C'Thun
-const CTHUN_BIT_GLARE: u8 = 1 << 2; // 克苏恩的凝视 / 克苏恩凝视 / Glare of C'Thun
-const CTHUN_BIT_SERVANTS: u8 = 1 << 3; // 克苏恩的仆从 / 克苏恩仆从 / Servants of C'Thun
+const CTHUN_BIT_WRATH: u8 = 1 << 0;
+const CTHUN_BIT_DOMAIN: u8 = 1 << 1;
+const CTHUN_BIT_GLARE: u8 = 1 << 2;
+const CTHUN_BIT_SERVANTS: u8 = 1 << 3;
 
 const YSHAARJ_MANA_TARGET: i32 = 30;
 
-#[derive(Debug, Clone, Default)]
-pub struct PlayerMechanicState {
-    // 1. C'Thun (Standard: Eye of the Empire 4 abilities + classic C'Thun buff compatibility)
-    pub cthun_ability_mask: u8,
-    pub cthun_trigger_count: i32,
-    pub cthun_attack_buff: i32,
-    pub cthun_health_buff: i32,
-    pub seen_cthun_card: bool,
-    pub cthun_ability_texts: [Option<String>; 4],
-    seen_cthun_entities: HashSet<i32>,
-
-    // 2. Herald (Cataclysm: 0 -> 2 [Tier 1] -> 4 [Max Tier])
-    pub herald_count: i32,
-    pub herald_tag_count: Option<i32>,
-    pub seen_herald_card: bool,
-
-    // 3. Deathwing Cost Reduction (Ultraxion & live Deathwing COST observation)
-    pub deathwing_discount: i32,
-    pub deathwing_observed_cost: Option<i32>,
-    pub deathwing_base_cost: i32,
-    pub seen_deathwing_synergy: bool,
-
-    // 4. Imbue (Into the Emerald Dream: Hero Power upgrades)
-    pub imbue_count: i32,
-    pub imbue_tag_count: Option<i32>,
-    pub imbue_hp_level: i32,
-    pub seen_imbue_card: bool,
-
-    // 5. Kindred (The Lost City of Un'Goro: same minion type / spell school played last turn)
-    pub prev_turn_kindred_tags: HashSet<String>,
-    pub curr_turn_kindred_tags: HashSet<String>,
-    pub seen_kindred_card: bool,
-
-    // 6. Y'Shaarj, Titan Bane (Reign of the Black Empire: 30 Mana spent on minions -> Immune)
-    pub minion_mana_spent: i32,
-    pub yshaarj_observed_progress: i32,
-}
-
-pub struct CounterContext<'a> {
-    pub is_local_player: bool,
-    pub in_game: bool,
-    pub turn: i32,
-    pub deck_remaining: i32,
-    pub fatigue: i32,
-    pub active_deck: Option<&'a Deck>,
-    pub has_yshaarj_in_live_deck: bool,
-}
-
 impl PlayerMechanicState {
-    pub fn on_new_turn(&mut self) {
-        self.prev_turn_kindred_tags = std::mem::take(&mut self.curr_turn_kindred_tags);
-    }
-
-    pub fn effective_herald_count(&self) -> i32 {
-        match self.herald_tag_count {
-            Some(tag_val) => self.herald_count.max(tag_val),
-            None => self.herald_count,
-        }
-    }
-
-    pub fn effective_deathwing_discount(&self) -> i32 {
-        let base = if self.deathwing_base_cost > 0 {
-            self.deathwing_base_cost
-        } else {
-            10
-        };
-        if let Some(obs) = self.deathwing_observed_cost {
-            let observed_disc = (base - obs).max(0);
-            if observed_disc > 0 {
-                return observed_disc;
-            }
-        }
-        self.deathwing_discount
-    }
-
-    pub fn effective_imbue_count(&self) -> i32 {
-        let from_tag = self.imbue_tag_count.unwrap_or(0);
-        self.imbue_count.max(from_tag).max(self.imbue_hp_level)
-    }
-
-    pub fn effective_yshaarj_mana(&self) -> i32 {
-        self.minion_mana_spent.max(self.yshaarj_observed_progress)
-    }
-
-    /// Observe ONLY exact known PlayerEntity tags from Power.log.
-    /// Never wildcard-match `HERALD`/`IMBUE` tags because Hearthstone sets internal enum/ID tags
-    /// (e.g. class/colossal ID = 8) at Turn 0 during CREATE_GAME.
-    pub fn on_player_tag(&mut self, tag: &str, value: &str) {
-        let up = tag.to_uppercase();
-        if let Ok(v) = value.parse::<i32>() {
-            if up == "CTHUN_ATTACK_BUFF" {
-                self.cthun_attack_buff = v;
-                if v > 0 {
-                    self.seen_cthun_card = true;
-                }
-            } else if up == "CTHUN_HEALTH_BUFF" {
-                self.cthun_health_buff = v;
-                if v > 0 {
-                    self.seen_cthun_card = true;
-                }
-            }
-        }
-    }
-
     /// Observe TAG_SCRIPT_DATA_NUM_1 on an Imbued Hero Power in PLAY.
     pub fn on_imbue_hero_power_script_data(&mut self, value: i32) {
         if value > 0 {
@@ -131,7 +29,7 @@ impl PlayerMechanicState {
 
     /// Observe a card/entity passively (e.g. created in SETASIDE as a choice option or sitting in deck/hand).
     /// NEVER counts C'Thun abilities as triggered — only records that C'Thun / Deathwing / Imbue / Kindred synergy is present.
-    pub fn on_card_observed(&mut self, card_id: &str, info: Option<&CardInfo>) {
+    pub(super) fn observe_legacy_card(&mut self, card_id: &str, info: Option<&CardInfo>) {
         if let Some(bit) = detect_cthun_ability_bit(card_id, info) {
             self.seen_cthun_card = true;
             self.record_cthun_ability_text(bit, info);
@@ -186,7 +84,7 @@ impl PlayerMechanicState {
     }
 
     /// Called when a card is played from hand by this player.
-    pub fn on_card_played(
+    pub(super) fn on_card_played_legacy(
         &mut self,
         entity_id: i32,
         card_id: &str,
@@ -195,7 +93,6 @@ impl PlayerMechanicState {
         actual_mana_cost: Option<i32>,
         paid_with_alt_resource: bool,
     ) {
-        self.on_card_observed(card_id, info);
         // If one of the 4 C'Thun abilities is directly played as a spell from hand, count it
         self.on_cthun_ability_triggered(Some(entity_id), card_id, info);
 
@@ -274,7 +171,7 @@ impl PlayerMechanicState {
 
     /// Called on repeated Battlecry executions (e.g. Double/Triple Battlecry via Brann, Shudderblock,
     /// or repeat-Battlecry triggers) so Ultraxion / Herald / Imbue minions count each extra execution.
-    pub fn on_battlecry_triggered(&mut self, info: Option<&CardInfo>) {
+    pub(super) fn on_battlecry_triggered_legacy(&mut self, info: Option<&CardInfo>) {
         let Some(ci) = info else {
             return;
         };
@@ -306,38 +203,6 @@ impl PlayerMechanicState {
         }
     }
 
-    /// Called when a minion dies on board (catches Deathrattle: Herald and Deathrattle: Imbue).
-    pub fn on_minion_deathrattle(&mut self, info: Option<&CardInfo>) {
-        if let Some(ci) = info {
-            if is_deathrattle_herald_card(ci) {
-                self.herald_count = self.effective_herald_count() + 1;
-                self.seen_herald_card = true;
-            }
-            if is_deathrattle_imbue_card(ci) {
-                self.imbue_count = self.effective_imbue_count() + 1;
-                self.seen_imbue_card = true;
-            }
-        }
-    }
-
-    /// Called when a live Deathwing entity in hand/deck reports an updated `COST` tag.
-    pub fn on_deathwing_cost_observed(&mut self, base_cost: i32, observed_cost: i32) {
-        if base_cost > 0 {
-            self.deathwing_base_cost = base_cost;
-        }
-        if observed_cost >= 0 {
-            self.deathwing_observed_cost = Some(observed_cost);
-            let base = if self.deathwing_base_cost > 0 {
-                self.deathwing_base_cost
-            } else {
-                10
-            };
-            if observed_cost < base {
-                self.deathwing_discount = (base - observed_cost).max(0);
-            }
-            self.seen_deathwing_synergy = true;
-        }
-    }
 }
 
 pub fn is_deathwing_card(info: &CardInfo) -> bool {
@@ -401,7 +266,7 @@ fn parse_deathwing_discount_from_card(info: &CardInfo) -> Option<i32> {
     None
 }
 
-fn strip_html(text: &str) -> String {
+pub(super) fn strip_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_tag = false;
     for ch in text.chars() {
@@ -772,12 +637,12 @@ fn format_kindred_tag_list(tags: &HashSet<String>, filter: Option<&HashSet<Strin
         .collect()
 }
 
-pub fn build_mechanic_counters(
+pub(super) fn build_legacy_counters(
     state: &PlayerMechanicState,
     ctx: &CounterContext<'_>,
     card_db: &CardDb,
-) -> Vec<MechanicCounter> {
-    let mut out = Vec::new();
+    out: &mut Vec<MechanicCounter>,
+) {
     let flags = scan_deck_flags(ctx.active_deck, card_db);
 
     // 1. C'Thun Counter (Standard: Eye of the Empire 4 abilities; Classic fallback: +atk/+hp)
@@ -1117,247 +982,4 @@ pub fn build_mechanic_counters(
         });
     }
 
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::DeckCardEntry;
-    use std::path::PathBuf;
-
-    fn mock_card(
-        id: &str,
-        name: &str,
-        cost: i32,
-        card_type: &str,
-        text: &str,
-        mechanics: &[&str],
-    ) -> CardInfo {
-        CardInfo {
-            dbf_id: 1,
-            card_id: id.to_string(),
-            name: name.to_string(),
-            cost,
-            card_class: "NEUTRAL".to_string(),
-            rarity: "LEGENDARY".to_string(),
-            card_type: card_type.to_string(),
-            text: text.to_string(),
-            attack: None,
-            health: None,
-            set: "CATACLYSM".to_string(),
-            mechanics: mechanics.iter().map(|s| s.to_string()).collect(),
-            collectible: true,
-            spell_school: None,
-            races: Vec::new(),
-            classes: Vec::new(),
-            referenced_tags: Vec::new(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn test_standard_cthun_herald_and_deathwing_discount_counters() {
-        let db = CardDb::new(PathBuf::from("target/test_cache_cnt"), "zhCN");
-        let mut st = PlayerMechanicState::default();
-
-        // 1. Herald x2 via regular Herald cards -> reaches Tier 1
-        let herald_minion = mock_card(
-            "CAT_001",
-            "末世特使",
-            3,
-            "MINION",
-            "<b>战吼：</b><b>兆示</b>你的巨型随从。",
-            &["BATTLECRY", "HERALD"],
-        );
-        st.on_card_played(10, "CAT_001", Some(&herald_minion), "MINION", Some(3), false);
-        st.on_card_played(11, "CAT_001", Some(&herald_minion), "MINION", Some(3), false);
-        assert_eq!(st.effective_herald_count(), 2);
-
-        // 2. Ultraxion played with 2 prior Heralds -> discounts Deathwing by 1 + 2 = 3, and Heralds becomes 3!
-        let ultraxion = mock_card(
-            "CAT_099",
-            "奥卓克希昂",
-            6,
-            "MINION",
-            "<b>战吼：</b><b>兆示</b>你的巨型随从。死亡之翼的法力值消耗减少（1）点<i>（随你的兆示次数提升）</i>。",
-            &["BATTLECRY", "HERALD"],
-        );
-        st.on_card_played(12, "CAT_099", Some(&ultraxion), "MINION", Some(6), false);
-        assert_eq!(st.effective_herald_count(), 3);
-        assert_eq!(st.effective_deathwing_discount(), 3);
-
-        // 3. One more Herald -> reaches Max Tier (4)
-        st.on_card_played(13, "CAT_001", Some(&herald_minion), "MINION", Some(3), false);
-        assert_eq!(st.effective_herald_count(), 4);
-
-        // 4. Direct live Deathwing COST observation (e.g. discounted further to 5 mana -> -5)
-        st.on_deathwing_cost_observed(10, 5);
-        assert_eq!(st.effective_deathwing_discount(), 5);
-
-        // 5. C'Thun, Eye of the Empire: creating all 4 in SETASIDE must NOT count as triggered!
-        let cthun_wrath = mock_card("RBE_101", "克苏恩的愤怒", 0, "SPELL", "造成6点伤害", &[]);
-        let cthun_domain = mock_card("RBE_102", "克苏恩的领域", 0, "SPELL", "获得+2/+2", &[]);
-        let cthun_glare = mock_card("RBE_103", "克苏恩的凝视", 0, "SPELL", "吸血，造成5点伤害", &[]);
-        let cthun_servants = mock_card("RBE_104", "克苏恩的仆从", 0, "SPELL", "召唤两个嘲讽", &[]);
-
-        st.on_card_observed("RBE_101", Some(&cthun_wrath));
-        st.on_card_observed("RBE_102", Some(&cthun_domain));
-        st.on_card_observed("RBE_103", Some(&cthun_glare));
-        st.on_card_observed("RBE_104", Some(&cthun_servants));
-        assert_eq!(st.cthun_ability_mask, 0);
-        assert_eq!(st.cthun_trigger_count, 0);
-
-        st.on_cthun_ability_triggered(Some(20), "RBE_101", Some(&cthun_wrath));
-        st.on_cthun_ability_triggered(Some(20), "RBE_101", Some(&cthun_wrath));
-        assert_eq!(st.cthun_trigger_count, 1);
-
-        st.on_cthun_ability_triggered(Some(21), "RBE_102", Some(&cthun_domain));
-        let base_ctx = CounterContext {
-            is_local_player: true,
-            in_game: true,
-            turn: 8,
-            deck_remaining: 15,
-            fatigue: 0,
-            active_deck: None,
-            has_yshaarj_in_live_deck: false,
-        };
-        let mid_counters = build_mechanic_counters(&st, &base_ctx, &db);
-        let cthun_mid = mid_counters.iter().find(|c| c.id == "cthun").unwrap();
-        assert_eq!(cthun_mid.value, "2/4");
-        assert_eq!(cthun_mid.sub_text.as_deref(), Some("怒·域"));
-        // Without Y'Shaarj in deck, yshaarj_mana counter must NOT appear!
-        assert!(!mid_counters.iter().any(|c| c.id == "yshaarj_mana"));
-
-        st.on_cthun_ability_triggered(Some(22), "RBE_103", Some(&cthun_glare));
-        st.on_cthun_ability_triggered(Some(23), "RBE_104", Some(&cthun_servants));
-        assert_eq!(st.cthun_trigger_count, 4);
-
-        let counters = build_mechanic_counters(&st, &base_ctx, &db);
-        let cthun = counters.iter().find(|c| c.id == "cthun").unwrap();
-        assert_eq!(cthun.value, "4/4");
-        assert_eq!(cthun.sub_text.as_deref(), Some("四倍就绪"));
-        assert_eq!(cthun.tone, "emerald");
-
-        let herald = counters.iter().find(|c| c.id == "herald").unwrap();
-        assert_eq!(herald.value, "4次");
-        assert_eq!(herald.sub_text.as_deref(), Some("满阶"));
-        assert_eq!(herald.tone, "emerald");
-
-        let dw = counters.iter().find(|c| c.id == "deathwing_discount").unwrap();
-        assert_eq!(dw.value, "-5费");
-        assert_eq!(dw.sub_text.as_deref(), Some("现5费"));
-    }
-
-    #[test]
-    fn test_imbue_kindred_fatigue_and_yshaarj_counters() {
-        let db = CardDb::new(PathBuf::from("target/test_cache_cnt"), "zhCN");
-        let mut st = PlayerMechanicState::default();
-
-        // 1. Imbue x2 + Hero Power script data level 3
-        let imbue_card = mock_card(
-            "EDR_010",
-            "梦境灌注者",
-            2,
-            "MINION",
-            "<b>战吼：</b><b>灌注</b>你的英雄技能。",
-            &["BATTLECRY", "IMBUE"],
-        );
-        st.on_card_played(1, "EDR_010", Some(&imbue_card), "MINION", Some(2), false);
-        st.on_card_played(2, "EDR_010", Some(&imbue_card), "MINION", Some(2), false);
-        st.on_imbue_hero_power_script_data(3);
-        assert_eq!(st.effective_imbue_count(), 3);
-
-        // 2. Kindred: play a Dragon minion on turn N, rotate to turn N+1 -> Dragon active!
-        let mut dragon_kindred = mock_card(
-            "TLC_020",
-            "延系巨龙",
-            5,
-            "MINION",
-            "<b>延系：</b>获得+3/+3。",
-            &["KINDRED"],
-        );
-        dragon_kindred.races = vec!["DRAGON".to_string()];
-        st.on_card_played(3, "TLC_020", Some(&dragon_kindred), "MINION", Some(4), false); // discounted to 4 mana
-        st.on_new_turn();
-
-        // 3. Y'Shaarj mana tracking:
-        //    2 + 2 + 4 = 8 mana so far; add a 22-mana total minion spend (e.g. 22 via 2x10 + 2),
-        //    AND a health-paid minion (5 cost, paid_with_alt_resource = true) which MUST NOT count!
-        let big_minion = mock_card("RBE_200", "泰坦巨像", 10, "MINION", "", &[]);
-        st.on_card_played(4, "RBE_200", Some(&big_minion), "MINION", Some(10), false);
-        st.on_card_played(5, "RBE_200", Some(&big_minion), "MINION", Some(10), false);
-        st.on_card_played(6, "RBE_200", Some(&big_minion), "MINION", Some(5), true); // paid with Health -> 0 mana!
-        assert_eq!(st.effective_yshaarj_mana(), 28);
-
-        let fake_deck = Deck {
-            id: "d1".to_string(),
-            name: "测试".to_string(),
-            hero_class: "WARRIOR".to_string(),
-            format: 2,
-            deck_code: String::new(),
-            cards: vec![DeckCardEntry {
-                dbf_id: 999999,
-                count: 1,
-                sideboard_owner: None,
-            }],
-            created_at: 0,
-            updated_at: 0,
-            hsguru_deck_id: None,
-            hsguru_archetype: None,
-        };
-
-        // 4. With Y'Shaarj in live deck & empty deck (fatigue = 2 -> next draw -3)
-        let ctx_with_ys = CounterContext {
-            is_local_player: true,
-            in_game: true,
-            turn: 20,
-            deck_remaining: 0,
-            fatigue: 2,
-            active_deck: Some(&fake_deck),
-            has_yshaarj_in_live_deck: true,
-        };
-        let list = build_mechanic_counters(&st, &ctx_with_ys, &db);
-
-        let imbue = list.iter().find(|c| c.id == "imbue").unwrap();
-        assert_eq!(imbue.value, "3次");
-
-        let kindred = list.iter().find(|c| c.id == "kindred").unwrap();
-        assert_eq!(kindred.value, "龙");
-        assert_eq!(kindred.sub_text.as_deref(), Some("已激活"));
-        assert_eq!(kindred.tone, "emerald");
-
-        let ys = list.iter().find(|c| c.id == "yshaarj_mana").unwrap();
-        assert_eq!(ys.value, "28/30");
-        assert_eq!(ys.sub_text.as_deref(), Some("差2"));
-
-        let fat = list.iter().find(|c| c.id == "fatigue").unwrap();
-        assert_eq!(fat.value, "下抽-3");
-        assert_eq!(fat.sub_text.as_deref(), Some("已2次"));
-        assert_eq!(fat.tone, "warning");
-
-        // Spend 2 more mana on a minion -> reaches 30/30 Immune Ready!
-        st.on_card_played(7, "EDR_010", Some(&imbue_card), "MINION", Some(2), false);
-        let list2 = build_mechanic_counters(&st, &ctx_with_ys, &db);
-        let ys2 = list2.iter().find(|c| c.id == "yshaarj_mana").unwrap();
-        assert_eq!(ys2.value, "30/30");
-        assert_eq!(ys2.sub_text.as_deref(), Some("免疫就绪"));
-        assert_eq!(ys2.tone, "emerald");
-
-        // Opponent view must NEVER display Y'Shaarj counter even if has_yshaarj_in_live_deck were true
-        let opp_ctx = CounterContext {
-            is_local_player: false,
-            in_game: true,
-            turn: 20,
-            deck_remaining: 0,
-            fatigue: 3,
-            active_deck: None,
-            has_yshaarj_in_live_deck: false,
-        };
-        let opp_list = build_mechanic_counters(&st, &opp_ctx, &db);
-        assert!(!opp_list.iter().any(|c| c.id == "yshaarj_mana"));
-        let opp_fat = opp_list.iter().find(|c| c.id == "fatigue").unwrap();
-        assert_eq!(opp_fat.value, "下抽-4");
-        assert_eq!(opp_fat.tone, "rose");
-    }
 }
