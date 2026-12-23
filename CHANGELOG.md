@@ -1,6 +1,18 @@
 # 更新日志（Changelog）
 
-本文件记录 HSBuddy 各版本的更新内容。推送 `v*` 标签时，GitHub Actions 会自动截取对应版本段落作为 Release 说明。
+本文件记录 HearthLens（炉镜，原 HSBuddy）各版本的更新内容。推送 `v*` 标签时，GitHub Actions 会自动截取对应版本段落作为 Release 说明。
+
+## v0.7.0 (2026-12-24)
+
+### 品牌焕新（HearthLens 炉镜）与老数据平滑迁移
+- **品牌更名与视觉焕新**：项目正式更名为 **HearthLens（炉镜）**，启用全新「暗夜冷蓝光学透镜」品牌图标与桌面/落地页矢量视觉；仓库迁至 `Pikaconan/HearthLens`（GitHub Pages 保留 `hsbuddy.html` 兼容入口防止旧外链 404）。
+- **新数据目录**：应用数据根目录迁移至 `%LocalAppData%\com.hearthlens.tracker\`（数据库 `hearthlens.db`、运行日志 `logs\hearthlens.log`、默认录屏目录 `Videos\HearthLens`）。
+- **首次启动安全自动迁移**：仅当新库不存在且检测到旧 `%LocalAppData%\com.hsbuddy.tracker\hsbuddy.db` 时触发，只读拷贝卡组、历史战绩、设置与待落盘队列（`pending_persist_queue.json` 及 `.json.tmp` 恢复文件）；采用暂存副本 + `PRAGMA wal_checkpoint(TRUNCATE)` 合并 WAL + `PRAGMA quick_check` 与核心业务表校验后原子落盘，绝不修改或删除旧目录/旧库；队列拷贝失败回滚并中止启动，缓存失败仅告警不阻断。
+- **向下兼容**：旧版 `Videos\HSBuddy\*.mp4` 录像路径继续可读可播，旧主题本地存储键 `hsbuddy.*` 自动迁移回写，旧 `*.hsbuddy.bak` 备份保护不覆盖，单实例互斥同时兼容新旧互斥名与窗口标题。
+
+### 2026 圣甲虫年标准模式对局计数器体系全面补齐
+- **30+ 项动态对局计数器**：覆盖古神恩佐斯、死亡骑士体系、通用机制、奇闻/光环、2025 迅猛龙年与 2026 圣甲虫年等 30+ 项动态对局计数器，支持按需显隐、延迟弃牌回滚与「回溯」快照完整还原。
+- **计时浮窗计数器限高滚动**：计时浮窗计数器区域支持限高滚动，兼容锁定穿透滚轮与防双轮。
 
 ## v0.6.1 (2026-12-23)
 
