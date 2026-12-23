@@ -213,7 +213,7 @@ class SilentStdout:
 class BridgeTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = Path(tempfile.mkdtemp(prefix="hsbuddy-hp-bridge-test-"))
+        cls.tmp = Path(tempfile.mkdtemp(prefix="hearthlens-hp-bridge-test-"))
         client_dir = cls.tmp / "client"
         client_dir.mkdir(parents=True, exist_ok=True)
         for name, content in FAKE_MODULES.items():
@@ -285,7 +285,7 @@ class BridgeTestBase(unittest.TestCase):
         return thread
 
     def _prepare_real_run(self, log_text):
-        run_dir = Path(tempfile.mkdtemp(prefix="hsbuddy-hp-run-"))
+        run_dir = Path(tempfile.mkdtemp(prefix="hearthlens-hp-run-"))
         self.addCleanup(shutil.rmtree, run_dir, True)
         session = run_dir / "session"
         session.mkdir()

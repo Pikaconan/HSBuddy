@@ -117,7 +117,7 @@ export const HearthPilotPanel: React.FC<HearthPilotPanelProps> = ({
   };
 
   const title = hpState?.title || "HearthPilot 助手";
-  const activeProfileLabel = hpState?.activeProfileLabel || "跟随 HSBuddy 卡组";
+  const activeProfileLabel = hpState?.activeProfileLabel || "跟随 HearthLens 卡组";
   const profiles = hpState?.profiles ?? [];
   const posteriorText = hpState?.posteriorText || "等待炉石对局";
   const winrateText = hpState?.winrate.text || "预估胜率：--";

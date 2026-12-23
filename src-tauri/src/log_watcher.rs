@@ -444,7 +444,7 @@ pub struct DecksLogEntry {
 
 /// Tailer for Hearthstone `Decks.log`:
 /// - On `Deck Contents Received:` / `Finished Editing Deck:`, reads all decks & deduplicates them.
-/// - On `Finding Game With Deck:` (or `Selected`), marks that deck as `is_selected = true` so HSBuddy auto-activates it
+/// - On `Finding Game With Deck:` (or `Selected`), marks that deck as `is_selected = true` so HearthLens auto-activates it
 ///   ONLY when the event occurs live (never overwriting user selection from historical startup replay or split lines).
 pub struct DecksLogTailer {
     current_path: Option<PathBuf>,
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn malformed_line_does_not_block_following_records_or_split_utf8() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("hsbuddy-tail-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("hearthlens-tail-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         for name in ["Power.log", "LoadingScreen.log", "Decks.log"] {
             let path = dir.join(name);
@@ -816,7 +816,7 @@ mod tests {
 
     #[test]
     fn session_rollover_after_bad_bytes_never_replays_the_old_session() {
-        let root = std::env::temp_dir().join(format!("hsbuddy-roll-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("hearthlens-roll-{}", uuid::Uuid::new_v4()));
         let old = root.join("Hearthstone_A");
         let new = root.join("Hearthstone_B");
         fs::create_dir_all(&old).unwrap();
@@ -839,7 +839,7 @@ mod tests {
 
     #[test]
     fn startup_offsets_use_original_bytes_and_last_complete_scene() {
-        let dir = std::env::temp_dir().join(format!("hsbuddy-attach-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("hearthlens-attach-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let power = dir.join("Power.log");
         let scene = dir.join("LoadingScreen.log");
@@ -858,7 +858,7 @@ mod tests {
     #[test]
     fn test_initial_offset_guards_against_stale_or_non_gameplay_logs() {
         let dir = std::env::temp_dir().join(format!(
-            "hsbuddy_log_guard_test_{}",
+            "hearthlens_log_guard_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -913,7 +913,7 @@ mod tests {
 
     #[test]
     fn test_tailer_detects_truncation_same_length_replace_and_ignores_transient_zero() {
-        let f = std::env::temp_dir().join(format!("hsbuddy-tail-a5-{}.log", uuid::Uuid::new_v4()));
+        let f = std::env::temp_dir().join(format!("hearthlens-tail-a5-{}.log", uuid::Uuid::new_v4()));
         let mut t = PowerLogTailer::default();
 
         fs::write(&f, "previous long line\n").unwrap();
@@ -938,11 +938,11 @@ mod tests {
 
     #[test]
     fn test_c11_decks_log_distinguishes_historical_backfill_from_live_selection() {
-        let dir = std::env::temp_dir().join(format!("hsbuddy-decks-c11-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("hearthlens-decks-c11-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let decks_log = dir.join("Decks.log");
 
-        // Pre-existing historical selection in Decks.log before HSBuddy starts
+        // Pre-existing historical selection in Decks.log before HearthLens starts
         let initial = "\
 I 12:00:00.000 Finding Game With Deck:\n\
 I 12:00:00.001 ### Historical Deck\n\
@@ -974,7 +974,7 @@ I 12:05:00.003 AAECAf0EBMABoIoE8dMEvO0EDfyeBP+iBPuiBMagBI2yBKqYBeDDBf3EBfPyBfGAB
     #[test]
     fn test_d6_historical_selection_split_across_polls_stays_non_live() {
         use std::io::Write;
-        let dir = std::env::temp_dir().join(format!("hsbuddy-decks-d6-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("hearthlens-decks-d6-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let decks_log = dir.join("Decks.log");
 
@@ -1022,7 +1022,7 @@ I 12:05:00.003 AAECAf0EBMABoIoE8dMEvO0EDfyeBP+iBPuiBMagBI2yBKqYBeDDBf3EBfPyBfGAB
 
     #[test]
     fn test_d2_loading_screen_poll_scene_transitions_preserves_order() {
-        let dir = std::env::temp_dir().join(format!("hsbuddy-ls-d2-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("hearthlens-ls-d2-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("LoadingScreen.log"),

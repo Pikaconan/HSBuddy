@@ -5,6 +5,7 @@ pub mod card_browser;
 pub mod card_db;
 mod commands;
 pub mod counters;
+mod data_migration;
 pub mod deck_code;
 mod deck_support;
 pub mod discover_pool;
@@ -104,14 +105,20 @@ pub(crate) fn app_data_root(app: &AppHandle) -> PathBuf {
     app.path().app_local_data_dir().unwrap_or_else(|_| {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("HSBuddy")
+            .join(data_migration::NEW_APP_DATA_DIR)
     })
 }
 
 fn default_app_data_root() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("com.hsbuddy.tracker")
+        .join(data_migration::NEW_APP_DATA_DIR)
+}
+
+fn legacy_app_data_root() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(data_migration::LEGACY_APP_DATA_DIR)
 }
 
 fn startup_error(message: &str) {
@@ -126,7 +133,7 @@ fn startup_error(message: &str) {
             MessageBoxW(
                 None,
                 PCWSTR(wide.as_ptr()),
-                w!("HSBuddy"),
+                w!("HearthLens"),
                 MB_OK | MB_ICONERROR,
             );
         }
@@ -135,7 +142,7 @@ fn startup_error(message: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Enforce single-instance: if HSBuddy is already running, focus its main window and exit immediately
+    // Enforce single-instance: if HearthLens is already running, focus its main window and exit immediately
     // BEFORE initializing WebView2 or SQLite so concurrent instances never conflict.
     let Some(_single_instance_guard) = overlay_win32::acquire_single_instance() else {
         return;
@@ -149,19 +156,26 @@ pub fn run() {
     app_log::info(
         "startup",
         format!(
-            "HSBuddy v{} starting (data_root={:?}, log={:?})",
+            "HearthLens v{} starting (data_root={:?}, log={:?})",
             env!("CARGO_PKG_VERSION"),
             root,
             log_path
         ),
     );
-    let db_path = root.join("hsbuddy.db");
+    let legacy_root = legacy_app_data_root();
+    if let Err(error) = data_migration::migrate_legacy_data(&root, &legacy_root) {
+        startup_error(&format!(
+            "无法迁移旧版 HSBuddy 数据，HearthLens 将退出。\n{error}\n\n旧目录与旧数据库均保持原样未修改，请检查磁盘空间与文件访问权限后重试。"
+        ));
+        return;
+    }
+    let db_path = root.join("hearthlens.db");
     let cache_dir = root.join("cache");
 
     let storage = match Storage::open(&db_path) {
         Ok(storage) => storage,
         Err(error) => {
-            startup_error(&format!("无法打开本地数据库，HSBuddy 将退出。\n{error}\n\n请保留原数据库，检查应用版本和文件访问权限后重试。"));
+            startup_error(&format!("无法打开本地数据库，HearthLens 将退出。\n{error}\n\n请保留原数据库，检查应用版本和文件访问权限后重试。"));
             return;
         }
     };
@@ -415,11 +429,11 @@ pub fn run() {
             commands::plugins::open_plugin_url_cmd,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building HSBuddy Tauri application");
+        .expect("error while building HearthLens Tauri application");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
-            app_log::info("shutdown", "HSBuddy exiting cleanly");
+            app_log::info("shutdown", "HearthLens exiting cleanly");
             let state = app_handle.state::<AppState>();
             if let Ok(mut hp) = state.hearthpilot.lock() {
                 hp.stop(None);

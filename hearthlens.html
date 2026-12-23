@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HSBuddy — 为炉石传说打造的现代轻量化记牌器</title>
+  <title>HearthLens（炉镜）— 为炉石传说打造的现代轻量化记牌器</title>
   <style>
     :root {
       --bg: #f5f5f7;
@@ -814,7 +814,7 @@
             <path d="M14.25 8.8L16.35 12L14.25 15.2L12.15 12L14.25 8.8Z" fill="var(--logo-bg)"/>
           </svg>
         </span>
-        <span>HSBuddy</span>
+        <span>HearthLens 炉镜</span>
       </a>
       <ul class="nav-links" id="navLinks">
         <li><a href="#hero" class="active">概览</a></li>
@@ -842,11 +842,11 @@
         <span class="hero-gradient-text">洞悉每一回合胜机。</span>
       </h1>
       <p>
-        HSBuddy 是一款面向 Windows 平台《炉石传说》的现代开源记牌器。
+        HearthLens（炉镜）是一款面向 Windows 平台《炉石传说》的现代开源记牌器。
         零内存读取、不注入进程，集双向透明记牌、起手留牌建议、全量卡牌图鉴、标准机制计数器、GPU 零拷贝录屏、三源最新资讯、驴子网环境卡组、战网双号切换与可选扩展插件于一身。
       </p>
       <div class="hero-cta">
-        <a href="https://github.com/Pikaconan/HSBuddy/releases" target="_blank" rel="noopener noreferrer" class="btn-primary">下载 Windows 客户端</a>
+        <a href="https://github.com/Pikaconan/HearthLens/releases" target="_blank" rel="noopener noreferrer" class="btn-primary">下载 Windows 客户端</a>
         <a href="#hud" class="btn-secondary">探索浮窗 HUD</a>
       </div>
 
@@ -1235,7 +1235,7 @@
           <div class="card-badge">战网个人双号快速切换</div>
           <h3>不存密码、自动备份，国服外服省心切。</h3>
           <p>
-            仅安全读写战网官方 <code>Battle.net.config</code>（首次修改自动备份为 <code>.hsbuddy.bak</code>），为防滥用限存 2 个个人自有账号，支持同邮箱国服与国际服分别保存、邮箱脱敏展示、炉石运行中安全提醒与一键登录新账号。
+            仅安全读写战网官方 <code>Battle.net.config</code>（首次修改自动备份为 <code>.hearthlens.bak</code>），为防滥用限存 2 个个人自有账号，支持同邮箱国服与国际服分别保存、邮箱脱敏展示、炉石运行中安全提醒与一键登录新账号。
           </p>
         </div>
 
@@ -1291,10 +1291,10 @@
 
   <footer>
     <div class="container footer-inner">
-      <div>HSBuddy · 炉石传说现代化桌面记牌器（Tauri v2 · Rust · React 19 · Tailwind CSS v4）</div>
+      <div>HearthLens（炉镜） · 炉石传说现代化桌面记牌器（Tauri v2 · Rust · React 19 · Tailwind CSS v4）</div>
       <div>
         纯官方日志驱动 · 本地离线优先 ·
-        <a href="https://github.com/Pikaconan/HSBuddy" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/Pikaconan/HearthLens" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
       </div>
     </div>
   </footer>
@@ -1316,11 +1316,11 @@
         themeIcon.textContent = "🌙";
         themeText.textContent = "深色模式";
       }
-      try { localStorage.setItem("hsbuddy-page-theme", theme); } catch {}
+      try { localStorage.setItem("hearthlens-page-theme", theme); } catch {}
     }
 
     const savedTheme = (() => {
-      try { return localStorage.getItem("hsbuddy-page-theme"); } catch { return null; }
+      try { return localStorage.getItem("hearthlens-page-theme"); } catch { return null; }
     })();
     if (savedTheme) {
       applyTheme(savedTheme);

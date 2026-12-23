@@ -1,10 +1,10 @@
-name: Deploy HSBuddy Landing Page to GitHub Pages
+name: Deploy HearthLens Landing Page to GitHub Pages
 
 on:
   push:
     branches: ["main"]
     paths:
-      - "hsbuddy.html"
+      - "hearthlens.html"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -27,8 +27,10 @@ jobs:
       - name: Prepare static site
         run: |
           mkdir -p _site
-          cp hsbuddy.html _site/index.html
-          cp hsbuddy.html _site/hsbuddy.html
+          cp hearthlens.html _site/index.html
+          cp hearthlens.html _site/hearthlens.html
+          # Legacy alias kept so old bookmarks and external links keep working.
+          cp hearthlens.html _site/hsbuddy.html
           touch _site/.nojekyll
 
       - name: Setup Pages

@@ -1155,7 +1155,7 @@ export const BnetAccountManager: React.FC<Props> = ({
                 删除「{accountLabel(deletingAccount, accounts, maskEmail)}」？
               </h3>
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                确认后将从 HSBuddy 的切换列表中移除该记录。
+                确认后将从 HearthLens 的切换列表中移除该记录。
               </p>
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
                 提示：从列表移除不会清除战网本地已授权的登录状态，如不再使用该设备，请在战网内主动点击「注销」或在暴雪官网撤销设备登录。

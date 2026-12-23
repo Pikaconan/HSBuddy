@@ -17,13 +17,13 @@
     return;
   }
 
-  const INITIAL_CFG = __HSBUDDY_INITIAL_CONFIG__;
-  if (window.__HSBUDDY_META__) {
-    window.__HSBUDDY_META__.setConfig(INITIAL_CFG);
+  const INITIAL_CFG = __HEARTHLENS_INITIAL_CONFIG__;
+  if (window.__HEARTHLENS_META__) {
+    window.__HEARTHLENS_META__.setConfig(INITIAL_CFG);
     return;
   }
-  const INJECTED_CSS = __HSBUDDY_INJECTED_CSS__;
-  let rawCardDict = __HSBUDDY_CARD_DICT__ || {};
+  const INJECTED_CSS = __HEARTHLENS_INJECTED_CSS__;
+  let rawCardDict = __HEARTHLENS_CARD_DICT__ || {};
 
   const CFG_STORAGE_KEY = "__hsb_meta_cfg_v1";
   const cfg = { ...INITIAL_CFG };
@@ -102,9 +102,9 @@
 
   // ==================== 2. Style Injection ====================
   function ensureStyleElement() {
-    if (document.getElementById("hsbuddy-meta-style")) return;
+    if (document.getElementById("hearthlens-meta-style")) return;
     const style = document.createElement("style");
-    style.id = "hsbuddy-meta-style";
+    style.id = "hearthlens-meta-style";
     style.textContent = INJECTED_CSS;
     (document.head || document.documentElement).appendChild(style);
   }
@@ -112,11 +112,11 @@
   function applyStyleFlag() {
     const cf = isCloudflareChallenge();
     if (cf) {
-      document.documentElement.classList.remove("hsbuddy-enhanced");
+      document.documentElement.classList.remove("hearthlens-enhanced");
       return;
     }
     ensureStyleElement();
-    document.documentElement.classList.toggle("hsbuddy-enhanced", cfg.enhancedStyle);
+    document.documentElement.classList.toggle("hearthlens-enhanced", cfg.enhancedStyle);
   }
 
   // ==================== 3. Two-Layer Local Dictionary ====================
@@ -531,7 +531,7 @@
   function shouldSkipElement(el) {
     if (!el) return true;
     if (SKIP_TAGS.has(el.tagName)) return true;
-    if (el.closest && el.closest(".hsbuddy-no-translate")) return true;
+    if (el.closest && el.closest(".hearthlens-no-translate")) return true;
     return false;
   }
 
@@ -858,7 +858,7 @@
     try {
       const body = Object.assign({}, payload, reqId ? { reqId } : {});
       const encoded = utf8ToBase64Url(JSON.stringify(body));
-      window.location.href = "hsbuddy-action://mulligan-snapshot?d=" + encoded;
+      window.location.href = "hearthlens-action://mulligan-snapshot?d=" + encoded;
     } catch (_) {}
   }
 
@@ -886,7 +886,7 @@
       if (!resp.ok || isCloudflareDocument(doc, text)) {
         const isCf = resp.status === 403 || resp.status === 503 || isCloudflareDocument(doc, text);
         window.location.href =
-          "hsbuddy-action://mulligan-error?reqId=" +
+          "hearthlens-action://mulligan-error?reqId=" +
           encodeURIComponent(reqId) +
           "&cf=" +
           (isCf ? "1" : "0") +
@@ -897,7 +897,7 @@
       const parsed = parseCardStatsDoc(doc, urlObj.toString());
       if (!parsed || parsed.cards.length === 0) {
         window.location.href =
-          "hsbuddy-action://mulligan-error?reqId=" +
+          "hearthlens-action://mulligan-error?reqId=" +
           encodeURIComponent(reqId) +
           "&cf=0&msg=" +
           encodeURIComponent("该筛选条件下暂无单卡留牌样本数据");
@@ -906,7 +906,7 @@
       emitMulliganPayload(parsed, reqId);
     } catch (err) {
       window.location.href =
-        "hsbuddy-action://mulligan-error?reqId=" +
+        "hearthlens-action://mulligan-error?reqId=" +
         encodeURIComponent(reqId) +
         "&cf=0&msg=" +
         encodeURIComponent(String(err || "fetch failed"));
@@ -944,7 +944,7 @@
     if (lastCfState === active) return;
     lastCfState = active;
     try {
-      window.location.href = `hsbuddy-action://cf-state?active=${active ? "1" : "0"}`;
+      window.location.href = `hearthlens-action://cf-state?active=${active ? "1" : "0"}`;
     } catch (_) {}
   }
 
@@ -965,7 +965,7 @@
       const walker = ownerDoc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       let node;
       while ((node = walker.nextNode())) {
-        if (node.parentElement && node.parentElement.closest(".hsbuddy-no-translate")) continue;
+        if (node.parentElement && node.parentElement.closest(".hearthlens-no-translate")) continue;
         const txt = originalTexts.has(node) ? originalTexts.get(node) : node.nodeValue;
         if (txt) out += " " + txt;
       }
@@ -1067,7 +1067,7 @@
     ];
     for (const sel of selectors) {
       const el = container.querySelector(sel);
-      if (!el || el.closest(".hsbuddy-no-translate")) continue;
+      if (!el || el.closest(".hearthlens-no-translate")) continue;
       const txt = getOriginalInnerText(el);
       if (
         txt &&
@@ -1214,7 +1214,7 @@
     const emitErr = (cf, msg) => {
       try {
         window.location.href =
-          "hsbuddy-action://deck-resolve-error?reqId=" +
+          "hearthlens-action://deck-resolve-error?reqId=" +
           encodeURIComponent(reqId) +
           "&cf=" +
           (cf ? "1" : "0") +
@@ -1254,7 +1254,7 @@
             const payload = utf8ToBase64Url(
               JSON.stringify({ reqId, u: resp.url || directUrl, did: did || null, arch: arch || null, items: [] })
             );
-            window.location.href = "hsbuddy-action://deck-resolved?d=" + payload;
+            window.location.href = "hearthlens-action://deck-resolved?d=" + payload;
             return;
           }
         }
@@ -1292,7 +1292,7 @@
       const payload = utf8ToBase64Url(
         JSON.stringify({ reqId, u: listResp.url || listUrl, did: null, arch: null, items })
       );
-      window.location.href = "hsbuddy-action://deck-resolved?d=" + payload;
+      window.location.href = "hearthlens-action://deck-resolved?d=" + payload;
     } catch (err) {
       emitErr(false, String(err || "deck resolve failed"));
     }
@@ -1327,7 +1327,7 @@
       const MAX_B64_LEN = 24000;
       const single = utf8ToBase64Url(JSON.stringify({ u: url, cid: digest, idx: 0, tot: 1, items }));
       if (single.length <= MAX_B64_LEN || items.length <= 1) {
-        window.location.href = "hsbuddy-action://" + actionName + "?d=" + single;
+        window.location.href = "hearthlens-action://" + actionName + "?d=" + single;
         return;
       }
 
@@ -1354,7 +1354,7 @@
             const enc = utf8ToBase64Url(
               JSON.stringify({ u: url, cid: digest, idx, tot, items: chunk })
             );
-            window.location.href = "hsbuddy-action://" + actionName + "?d=" + enc;
+            window.location.href = "hearthlens-action://" + actionName + "?d=" + enc;
           } catch (_) {}
         };
         if (idx === 0) {
@@ -1762,7 +1762,7 @@
       );
       links.forEach((a) => {
         if (byName.size >= 60) return;
-        if (a.closest("header, nav, footer, .hsbuddy-no-translate")) return;
+        if (a.closest("header, nav, footer, .hearthlens-no-translate")) return;
         const href = a.getAttribute("href") || "";
         let rawName = cleanArchetypeName(getOriginalInnerText(a));
         if (!isValidArchetypeName(rawName)) {
@@ -1869,8 +1869,8 @@
   function startObserver() {
     // Two boot scripts can both be waiting for DOMContentLoaded. Reuse the
     // first observer and its original-text map when the second one fires.
-    if (window.__HSBUDDY_META__) {
-      window.__HSBUDDY_META__.setConfig(INITIAL_CFG);
+    if (window.__HEARTHLENS_META__) {
+      window.__HEARTHLENS_META__.setConfig(INITIAL_CFG);
       return;
     }
     // On a Cloudflare challenge page, notify host passively (to surface the WebView for user verification)
@@ -1882,8 +1882,8 @@
     notifyCfState(false);
     acceptConfig(cachedConfig());
     persistConfig();
-    window.__HSBUDDY_META_LOADED__ = true;
-    window.__HSBUDDY_META__ = {
+    window.__HEARTHLENS_META_LOADED__ = true;
+    window.__HEARTHLENS_META__ = {
       setConfig(next) {
         if (isCloudflareChallenge() || !acceptConfig(next)) return;
         persistConfig();
@@ -1915,20 +1915,20 @@
     };
 
     window.addEventListener("pageshow", (event) => {
-      if (event.persisted) window.__HSBUDDY_META__.setConfig(cachedConfig());
+      if (event.persisted) window.__HEARTHLENS_META__.setConfig(cachedConfig());
     });
     runEnhancements();
     if (!document.documentElement) return;
     const styleGuard = new MutationObserver(() => {
       if (!isCloudflareChallenge() &&
-          document.documentElement.classList.contains("hsbuddy-enhanced") !== cfg.enhancedStyle) {
+          document.documentElement.classList.contains("hearthlens-enhanced") !== cfg.enhancedStyle) {
         applyStyleFlag();
       }
     });
     styleGuard.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
     const observer = new MutationObserver(() => {
       if (isCloudflareChallenge()) {
-        document.documentElement.classList.remove("hsbuddy-enhanced");
+        document.documentElement.classList.remove("hearthlens-enhanced");
         notifyCfState(true);
         observer.disconnect();
         styleGuard.disconnect();

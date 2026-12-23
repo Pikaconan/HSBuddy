@@ -1,6 +1,6 @@
-# HSBuddy — 炉石传说轻量化记牌器
+# HearthLens（炉镜） — 炉石传说轻量化记牌器
 
-**HSBuddy** 是一款基于 **Tauri v2 + Rust + React 19** 构建的 Windows 平台《炉石传说》桌面记牌器。项目坚持 **100% 纯官方日志解析**（`Power.log` / `Decks.log` / `LoadingScreen.log`），**不读取游戏内存、不注入游戏进程、不修改客户端文件**，兼具低资源占用与现代极简界面体验。
+**HearthLens（炉镜）** 是一款基于 **Tauri v2 + Rust + React 19** 构建的 Windows 平台《炉石传说》桌面记牌器。项目坚持 **100% 纯官方日志解析**（`Power.log` / `Decks.log` / `LoadingScreen.log`），**不读取游戏内存、不注入游戏进程、不修改客户端文件**，兼具低资源占用与现代极简界面体验。
 
 ---
 
@@ -48,16 +48,16 @@
 
 ### 8. 全量卡牌图鉴与战网账号快速切换
 - **卡牌图鉴（2026 圣甲虫年标准轮换）**：独立侧边栏页面支持标准 / 狂野切换（狂野保留重印版本）与「包含衍生 / 不可收集牌」开关，提供空格多词模糊搜索、常驻职业与法力多选、可折叠多维筛选（扩展包 / 稀有度 / 类型 / 种族 / 派系 / 关键字 / 死骑符文 / 攻血范围）、高清卡图网格与列表双视图、键盘翻页、返回顶部及完整单卡详情弹窗（高清原图、风味文本、画师、关联衍生牌跳转、发现池预览与我的卡组引用直达）。
-- **战网个人双号免密切换**：仅通过安全读写战网官方 `Battle.net.config`（不存储密码、不读取内存、首次修改自动备份为 `.hsbuddy.bak`），支持个人自有账号最多保存 **2 个**（支持同邮箱国服与国际服分别保存）、自动区服同步、昵称与邮箱脱敏展示、炉石运行中安全确认与「登录新账号」自动清理战网登录态。
+- **战网个人双号免密切换**：仅通过安全读写战网官方 `Battle.net.config`（不存储密码、不读取内存、首次修改自动备份为 `.hearthlens.bak`（兼容保留已有 `.hsbuddy.bak` 备份）），支持个人自有账号最多保存 **2 个**（支持同邮箱国服与国际服分别保存）、自动区服同步、昵称与邮箱脱敏展示、炉石运行中安全确认与「登录新账号」自动清理战网登录态。
 
 ### 9. 扩展插件（可选接入 HearthPilot 标准模式 AI 决策助手）
-- **零打包、低耦合、关闭零开销**：左侧导航栏新增「扩展插件」页面，所有插件独立部署在用户本机目录，HSBuddy 本体不打包任何 Python / PyTorch / .NET 运行时或模型权重；关闭插件时 0 子进程、0 轮询开销。
+- **零打包、低耦合、关闭零开销**：左侧导航栏新增「扩展插件」页面，所有插件独立部署在用户本机目录，HearthLens 本体不打包任何 Python / PyTorch / .NET 运行时或模型权重；关闭插件时 0 子进程、0 轮询开销。
 - **首个集成插件 — HearthPilot（只读建议模式）**：内置无头桥接脚本直接调用用户本地 HearthPilot 的 `client/` 模块（零改动原仓库、不弹出原生 Tkinter 窗口、不包含自动打牌与内存读写）。提供 GitHub 引导、一键 5 项环境体检（含 CUDA 加速检测与缺失项修复命令）、高级自定义 venv/Conda Python 与设备选择、以及离线 `Power.log` 回放测试。
-- **100% 还原游戏内建议浮窗**：默认自动同步 HSBuddy 当前追踪卡组（同时保留 HearthPilot 预设 Profile 切换），以 HSBuddy 原生可拖拽透明浮窗完整呈现对手卡组推断、预估胜率（含局面直评）、斩杀提醒、换牌/发现抉择与回合打法推荐（含 Top 3 候选与胜率差）。开启后随《炉石传说》进程自动预热与回收，非标准模式（狂野等）自动静默暂停并隐藏。
+- **100% 还原游戏内建议浮窗**：默认自动同步 HearthLens 当前追踪卡组（同时保留 HearthPilot 预设 Profile 切换），以 HearthLens 原生可拖拽透明浮窗完整呈现对手卡组推断、预估胜率（含局面直评）、斩杀提醒、换牌/发现抉择与回合打法推荐（含 Top 3 候选与胜率差）。开启后随《炉石传说》进程自动预热与回收，非标准模式（狂野等）自动静默暂停并隐藏。
 
 ### 10. 极简外观、单实例与日志诊断
 - **全局浅色 / 深色 / 随系统主题**：主窗口与 Windows 原生标题栏联动换肤，透明浮窗支持独立浅色/深色/跟随主界面设置。
-- **单实例互斥与持久化日志**：防止重复启动多个进程冲突（重复打开自动唤起已有窗口），并内置自动轮转运行日志（`logs\hsbuddy.log`）与两步首次启动引导。
+- **单实例互斥与持久化日志**：防止重复启动多个进程冲突（重复打开自动唤起已有窗口），并内置自动轮转运行日志（`logs\hearthlens.log`）与两步首次启动引导。
 
 ---
 
@@ -73,7 +73,7 @@
 ## 目录结构
 
 ```text
-hsbuddy/
+hearthlens/
 ├── src/                        # 前端 React + TypeScript
 │   ├── App.tsx                 # 主窗口布局、主题切换与首次启动引导
 │   ├── components/             # 卡组库、卡牌图鉴、环境卡组、最新资讯、战绩统计、战网账号、扩展插件、回放播放器、系统设置
@@ -94,6 +94,7 @@ hsbuddy/
 │   │   ├── recording_files.rs  # 录像文件删除与保留策略
 │   │   ├── replay.rs           # 本地录像回放协议与分段读取
 │   │   ├── app_log.rs          # 自动轮转本地运行日志与 Panic 持久化
+│   │   ├── data_migration.rs   # 旧版 HSBuddy 数据目录首次启动安全平滑迁移（仅拷贝、WAL 校验）
 │   │   ├── parser.rs           # Power.log 事件解析器
 │   │   ├── game_state.rs       # 对局事件、职业锁定、区域迁移和断线重连
 │   │   ├── game_state/         # 回溯处理、牌库与场攻计算、浮窗快照
@@ -115,7 +116,7 @@ hsbuddy/
 │   └── assets/                 # HSGuru、资讯阅读器注入脚本与 HearthPilot 无头桥接脚本
 ├── index.html                  # 主窗口 HTML 入口
 ├── overlay.html                # 透明游戏浮窗 HTML 入口
-├── hsbuddy.html                # 项目独立展示落地页
+├── hearthlens.html             # 项目独立展示落地页
 ├── package.json
 └── vite.config.ts
 ```
@@ -138,7 +139,7 @@ npm.cmd run tauri dev
 
 ### 运行测试与构建检查
 
-推送到 `main` 和提交 PR 时，[Windows CI](.github/workflows/ci.yml) 会运行以下检查。网页测试使用 Playwright Core 和已安装的 Chrome，在独立临时环境中加载离线样例。使用 Edge 时可在 PowerShell 中先设置 `$env:HSBUDDY_TEST_BROWSER = "msedge"`。
+推送到 `main` 和提交 PR 时，[Windows CI](.github/workflows/ci.yml) 会运行以下检查。网页测试使用 Playwright Core 和已安装的 Chrome，在独立临时环境中加载离线样例。使用 Edge 时可在 PowerShell 中先设置 `$env:HEARTHLENS_TEST_BROWSER = "msedge"`（仍向下兼容旧的 `HSBUDDY_TEST_BROWSER`）。
 
 ```powershell
 npm.cmd run check:inject
@@ -189,28 +190,37 @@ python tests/check-av.py $clip.FullName --tone
 npm.cmd run tauri build -- --no-bundle
 ```
 当前开发预览阶段默认仅输出绿色免安装单文件：
-- 可执行文件：`src-tauri/target/release/hsbuddy.exe`（下载/复制后双击即可运行）
+- 可执行文件：`src-tauri/target/release/hearthlens.exe`（下载/复制后双击即可运行）
 
 ---
 
 ## 数据目录与卸载说明
 
-HSBuddy（包含绿色单文件版 `hsbuddy.exe`）**不会在程序所在目录产生残留文件，也不会写入 Windows 注册表**，所有本地数据集中存放在以下路径：
+HearthLens（包含绿色单文件版 `hearthlens.exe`）**不会在程序所在目录产生残留文件，也不会写入 Windows 注册表**，所有本地数据集中存放在以下路径：
 
 | 目录 | 触发时机 | 说明 |
 | :--- | :--- | :--- |
-| `%LocalAppData%\com.hsbuddy.tracker\` | 启动即生成 | SQLite 数据库（`hsbuddy.db`）、运行日志（`logs\hsbuddy.log`）、卡牌与环境卡组缓存（`cache\`）、可选插件桥接脚本（`plugins\`）、内置浏览器数据（`EBWebView\`、`meta_webview\`） |
-| `%LocalAppData%\com.hsbuddy.tracker\pending_persist_queue.json` | 写入或清理需重试时 | 待处理战绩和录像信息。处理完成后自动清理，损坏的队列保留为 `pending_persist_queue.invalid-*` |
-| `%UserProfile%\Videos\HSBuddy\` | 仅开启录屏并打对局时生成 | 对局 `.mp4` 录像文件（若在设置中修改了录像目录，则位于自定义目录） |
-| `%LocalAppData%\Blizzard\Hearthstone\` | 仅点击「一键配置炉石日志」时写入 | 合并写入炉石官方 `log.config`（首次修改前自动备份原文件为 `log.config.hsbuddy.bak`） |
-| `%AppData%\Battle.net\` | 仅使用「战网账号切换」时修改 | 更新战网 `Battle.net.config` 的登录列表与区服字段（首次修改前自动备份原文件为 `Battle.net.config.hsbuddy.bak`） |
+| `%LocalAppData%\com.hearthlens.tracker\` | 启动即生成 | SQLite 数据库（`hearthlens.db`）、运行日志（`logs\hearthlens.log`）、卡牌与环境卡组缓存（`cache\`）、可选插件桥接脚本（`plugins\`）、内置浏览器数据（`EBWebView\`、`meta_webview\`） |
+| `%LocalAppData%\com.hearthlens.tracker\pending_persist_queue.json` | 写入或清理需重试时 | 待处理战绩和录像信息。处理完成后自动清理，损坏的队列保留为 `pending_persist_queue.invalid-*` |
+| `%UserProfile%\Videos\HearthLens\` | 仅开启录屏并打对局时生成 | 对局 `.mp4` 录像文件（若在设置中修改了录像目录，则位于自定义目录）；数据库中已登记的旧 `Videos\HSBuddy\*.mp4` 路径继续原生可读、可播、可管理 |
+| `%LocalAppData%\Blizzard\Hearthstone\` | 仅点击「一键配置炉石日志」时写入 | 合并写入炉石官方 `log.config`（首次修改前自动备份原文件为 `log.config.hearthlens.bak`） |
+| `%AppData%\Battle.net\` | 仅使用「战网账号切换」时修改 | 更新战网 `Battle.net.config` 的登录列表与区服字段（首次修改前自动备份原文件为 `Battle.net.config.hearthlens.bak`） |
+
+### 从旧版 HSBuddy 平滑迁移
+
+首次启动 HearthLens 时，若新的数据目录中尚无 `hearthlens.db`，且检测到旧版 `%LocalAppData%\com.hsbuddy.tracker\hsbuddy.db`，会自动执行一次性平滑迁移：
+
+- **仅拷贝、不修改旧目录**：旧目录与旧数据库保持原样，作为完整兜底备份保留；
+- **WAL 完整性与校验**：先将旧数据库（含未 checkpoint 的 `-wal` / `-shm`）拷贝到临时副本，执行 `PRAGMA wal_checkpoint(TRUNCATE)` 合并并 `PRAGMA quick_check` 校验通过后原子落盘为 `hearthlens.db`；任一步失败会弹窗报错并退出，绝不静默创建空库；
+- **待写入队列与缓存**：一并原子拷贝 `pending_persist_queue.json` 与 `cache\` 缓存文件（缓存失败仅记录脱敏日志，不阻断启动）；
+- **兼容保留**：旧版 `Videos\HSBuddy\*.mp4` 录像路径继续可读可播，旧主题偏好（`hsbuddy.*` 本地存储键）、旧 `*.hsbuddy.bak` 备份与旧单实例互斥名均自动兼容。
 
 ### 彻底卸载步骤
 
-1. **删除程序本体**：直接删除 `hsbuddy.exe`（若曾使用早期安装版，可在 Windows「设置 → 应用 → 已安装的应用」中卸载 **HSBuddy**）。
-2. **清理软件自身数据与缓存**：删除整个 `%LocalAppData%\com.hsbuddy.tracker\` 文件夹（在资源管理器地址栏粘贴该路径即可定位）。
-3. **按需清理录屏文件**：删除 `%UserProfile%\Videos\HSBuddy\`（或自定义的录像目录）。
-4. **（可选）还原炉石 / 战网配置**：`log.config` 与 `Battle.net.config` 属于游戏与战网自身配置文件，一般无需清理；如需恢复到使用本软件前的状态，可将对应目录下的 `*.hsbuddy.bak` 备份文件重命名还原。
+1. **删除程序本体**：直接删除 `hearthlens.exe`（若曾使用早期安装版，可在 Windows「设置 → 应用 → 已安装的应用」中卸载 **HearthLens**）。
+2. **清理软件自身数据与缓存**：删除整个 `%LocalAppData%\com.hearthlens.tracker\` 文件夹（在资源管理器地址栏粘贴该路径即可定位）；如仍保留旧版数据，可一并删除 `%LocalAppData%\com.hsbuddy.tracker\`。
+3. **按需清理录屏文件**：删除 `%UserProfile%\Videos\HearthLens\`（或自定义的录像目录，以及旧版 `Videos\HSBuddy\`）。
+4. **（可选）还原炉石 / 战网配置**：`log.config` 与 `Battle.net.config` 属于游戏与战网自身配置文件，一般无需清理；如需恢复到使用本软件前的状态，可将对应目录下的 `*.hearthlens.bak`（或旧版 `*.hsbuddy.bak`）备份文件重命名还原。
 
 ---
 
@@ -227,7 +237,7 @@ HSBuddy（包含绿色单文件版 `hsbuddy.exe`）**不会在程序所在目录
 
 - **QQ 交流群**：`1128868170`
 - **电子邮箱**：`pikaconan@qq.com`
-- **问题反馈**：[GitHub Issues](https://github.com/Pikaconan/HSBuddy/issues)
+- **问题反馈**：[GitHub Issues](https://github.com/Pikaconan/HearthLens/issues)
 
 ---
 

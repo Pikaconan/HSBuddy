@@ -281,12 +281,12 @@ export const MatchStats: React.FC<Props> = ({
     const deckText = sess.todayTopDeckName ? ` · 主力 ${sess.todayTopDeckName}` : "";
     const summary =
       sess.todayGames > 0
-        ? `[HSBuddy 战报 · ${modeTag}] 今日 ${sess.todayWins}胜 ${sess.todayLosses}负${
+        ? `[HearthLens 战报 · ${modeTag}] 今日 ${sess.todayWins}胜 ${sess.todayLosses}负${
             sess.todayTies > 0 ? ` ${sess.todayTies}平` : ""
           } (${sess.todayWinRate.toFixed(1)}%) · 总耗时 ${formatDurationHuman(
             sess.todayDurationSec
           )} · 场均 ${formatDurationMMSS(sess.todayAvgDurationSec)}${deckText}${streakText}`
-        : `[HSBuddy 战报 · ${modeTag}] 今日暂未对战（历史总计 ${stats?.wins ?? 0}胜 ${
+        : `[HearthLens 战报 · ${modeTag}] 今日暂未对战（历史总计 ${stats?.wins ?? 0}胜 ${
             stats?.losses ?? 0
           }负，胜率 ${(stats?.winRate ?? 0).toFixed(1)}%）`;
     try {

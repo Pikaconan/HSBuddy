@@ -24,7 +24,7 @@ fn scalar(db: &Connection, sql: &str) -> i64 {
 
 #[test]
 fn fresh_database_is_versioned_and_second_launch_does_no_ddl() {
-    let dir = std::env::temp_dir().join(format!("hsbuddy-migrate-{}", uuid::Uuid::new_v4()));
+    let dir = std::env::temp_dir().join(format!("hearthlens-migrate-{}", uuid::Uuid::new_v4()));
     let path = dir.join("test.db");
     let storage = Storage::open(&path).unwrap();
     assert_eq!(scalar(&storage.conn, "PRAGMA user_version"), 1);

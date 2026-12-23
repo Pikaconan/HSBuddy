@@ -190,20 +190,29 @@ mod imp {
         }
     }
 
-    pub struct SingleInstanceGuard(HANDLE);
+    pub struct SingleInstanceGuard {
+        handles: Vec<HANDLE>,
+    }
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                unsafe {
-                    let _ = CloseHandle(self.0);
+            for handle in self.handles.drain(..) {
+                if !handle.is_invalid() {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
                 }
             }
         }
     }
 
-    pub fn focus_existing_hsbuddy_window() {
-        let titles = ["HSBuddy — 炉石传说记牌器", "HSBuddy"];
+    pub fn focus_existing_window() {
+        let titles = [
+            "HearthLens 炉镜 — 炉石传说记牌器",
+            "HearthLens",
+            "HSBuddy — 炉石传说记牌器",
+            "HSBuddy",
+        ];
         for title in titles {
             let title_w = to_wide(title);
             if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title_w.as_ptr())) } {
@@ -223,7 +232,7 @@ mod imp {
         }
     }
 
-    pub fn acquire_single_instance_named(mutex_name: &str) -> Option<SingleInstanceGuard> {
+    fn create_single_instance_mutex(mutex_name: &str) -> Option<HANDLE> {
         let name_w = to_wide(mutex_name);
         let handle = unsafe { CreateMutexW(None, false, PCWSTR(name_w.as_ptr())) }.ok()?;
         let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -233,15 +242,45 @@ mod imp {
             }
             return None;
         }
-        Some(SingleInstanceGuard(handle))
+        Some(handle)
     }
 
-    /// Acquire the global HSBuddy single-instance lock.
-    /// If another instance is already running, brings its main window to the foreground and returns `None`.
+    pub fn acquire_single_instance_named(mutex_name: &str) -> Option<SingleInstanceGuard> {
+        let handle = create_single_instance_mutex(mutex_name)?;
+        Some(SingleInstanceGuard {
+            handles: vec![handle],
+        })
+    }
+
+    /// Acquire every mutex in `mutex_names`; if any already exists, release all acquired
+    /// handles and return `None` so two instances (including mixed old/new versions) can
+    /// never run concurrently.
+    pub fn acquire_single_instance_group(mutex_names: &[&str]) -> Option<SingleInstanceGuard> {
+        let mut handles = Vec::with_capacity(mutex_names.len());
+        for name in mutex_names {
+            match create_single_instance_mutex(name) {
+                Some(handle) => handles.push(handle),
+                None => {
+                    // Dropping the guard closes every mutex acquired so far.
+                    drop(SingleInstanceGuard { handles });
+                    return None;
+                }
+            }
+        }
+        Some(SingleInstanceGuard { handles })
+    }
+
+    /// Acquire the global HearthLens single-instance lock, holding both the current
+    /// mutex name and the legacy HSBuddy name so mixed old/new installs cannot double-run.
+    /// If another instance is already running, brings its main window to the foreground.
     pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-        let guard = acquire_single_instance_named("Local\\HSBuddy_SingleInstance_Mutex_v1");
+        const MUTEX_NAMES: [&str; 2] = [
+            "Local\\HearthLens_SingleInstance_Mutex_v1",
+            "Local\\HSBuddy_SingleInstance_Mutex_v1",
+        ];
+        let guard = acquire_single_instance_group(&MUTEX_NAMES);
         if guard.is_none() {
-            focus_existing_hsbuddy_window();
+            focus_existing_window();
         }
         guard
     }
@@ -263,7 +302,11 @@ mod imp {
         Some(SingleInstanceGuard)
     }
 
-    pub fn focus_existing_hsbuddy_window() {}
+    pub fn acquire_single_instance_group(_mutex_names: &[&str]) -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
+
+    pub fn focus_existing_window() {}
 
     pub fn start_mouse_wheel_observer(_tx: Sender<(i32, i32, i32)>) {}
 
@@ -293,10 +336,10 @@ mod imp {
 }
 
 pub use imp::{
-    acquire_single_instance, acquire_single_instance_named, find_hearthstone_hwnd_and_pid,
-    find_hearthstone_install_dir, find_hearthstone_window, focus_existing_hsbuddy_window,
-    focus_hearthstone_window, get_cursor_pos, is_window_foreground, start_mouse_wheel_observer,
-    SingleInstanceGuard,
+    acquire_single_instance, acquire_single_instance_group, acquire_single_instance_named,
+    find_hearthstone_hwnd_and_pid, find_hearthstone_install_dir, find_hearthstone_window,
+    focus_existing_window, focus_hearthstone_window, get_cursor_pos, is_window_foreground,
+    start_mouse_wheel_observer, SingleInstanceGuard,
 };
 
 #[cfg(test)]
@@ -305,7 +348,7 @@ mod tests {
 
     #[test]
     fn test_single_instance_mutex_blocks_second_and_releases_on_drop() {
-        let name = format!("Local\\HSBuddy_Test_Mutex_{}", uuid::Uuid::new_v4());
+        let name = format!("Local\\HearthLens_Test_Mutex_{}", uuid::Uuid::new_v4());
         let first = acquire_single_instance_named(&name);
         assert!(first.is_some(), "First acquisition must succeed");
 
@@ -322,5 +365,53 @@ mod tests {
             third.is_some(),
             "Acquisition after releasing first guard must succeed"
         );
+    }
+
+    #[test]
+    fn test_new_and_legacy_mutex_group_prevents_double_run() {
+        let new_name = format!("Local\\HearthLens_Test_New_{}", uuid::Uuid::new_v4());
+        let legacy_name = format!("Local\\HSBuddy_Test_Legacy_{}", uuid::Uuid::new_v4());
+        let names = [new_name.as_str(), legacy_name.as_str()];
+
+        let first = acquire_single_instance_group(&names);
+        assert!(first.is_some(), "First group acquisition must succeed");
+
+        let second = acquire_single_instance_group(&names);
+        assert!(
+            second.is_none(),
+            "Second group acquisition must be blocked by the held pair"
+        );
+
+        drop(first);
+        assert!(
+            acquire_single_instance_group(&names).is_some(),
+            "Releasing the pair must allow a new instance"
+        );
+    }
+
+    #[test]
+    fn test_legacy_mutex_holder_blocks_new_version() {
+        let new_name = format!("Local\\HearthLens_Test_New_{}", uuid::Uuid::new_v4());
+        let legacy_name = format!("Local\\HSBuddy_Test_Legacy_{}", uuid::Uuid::new_v4());
+        let names = [new_name.as_str(), legacy_name.as_str()];
+
+        // Simulate an old HSBuddy instance holding only the legacy mutex.
+        let legacy_only = acquire_single_instance_named(&legacy_name);
+        assert!(legacy_only.is_some());
+
+        assert!(
+            acquire_single_instance_group(&names).is_none(),
+            "Legacy mutex holder must block the new version"
+        );
+
+        // The failed group acquisition must not leak the newly created mutex:
+        // after releasing the legacy instance, the new version can start.
+        drop(legacy_only);
+        let reacquired = acquire_single_instance_group(&names);
+        assert!(
+            reacquired.is_some(),
+            "No mutex handle may leak after a blocked group acquisition"
+        );
+        drop(reacquired);
     }
 }

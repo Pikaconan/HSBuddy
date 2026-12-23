@@ -23,17 +23,17 @@ pub fn build_initialization_script(cfg_json: &str, card_dict_json: &str) -> Stri
     };
 
     META_INJECT_JS_TEMPLATE
-        .replace("__HSBUDDY_INITIAL_CONFIG__", cfg_json)
-        .replace("__HSBUDDY_INJECTED_CSS__", &css_json)
-        .replace("__HSBUDDY_CARD_DICT__", dict_literal)
+        .replace("__HEARTHLENS_INITIAL_CONFIG__", cfg_json)
+        .replace("__HEARTHLENS_INJECTED_CSS__", &css_json)
+        .replace("__HEARTHLENS_CARD_DICT__", dict_literal)
 }
 
 pub fn build_set_config_eval(cfg_json: &str, card_dict_json: &str) -> String {
     let fallback_boot = build_initialization_script(cfg_json, card_dict_json);
     // Keep Cloudflare verification interstitials untouched: never re-run fallback_boot
-    // (or trigger duplicate hsbuddy-action:// navigations) while a challenge page is active.
+    // (or trigger duplicate hearthlens-action:// navigations) while a challenge page is active.
     format!(
-        "if (window.__HSBUDDY_META__) {{ window.__HSBUDDY_META__.setConfig({cfg_json}); }} else if (!(location.pathname || '').startsWith('/cdn-cgi/') && !document.querySelector('#challenge-running, #challenge-stage, #challenge-form, #cf-wrapper, #turnstile-wrapper') && typeof window._cf_chl_opt === 'undefined') {{ {fallback_boot} }}"
+        "if (window.__HEARTHLENS_META__) {{ window.__HEARTHLENS_META__.setConfig({cfg_json}); }} else if (!(location.pathname || '').startsWith('/cdn-cgi/') && !document.querySelector('#challenge-running, #challenge-stage, #challenge-form, #cf-wrapper, #turnstile-wrapper') && typeof window._cf_chl_opt === 'undefined') {{ {fallback_boot} }}"
     )
 }
 
@@ -44,7 +44,7 @@ pub fn build_set_card_dict_eval(card_dict_json: &str) -> String {
         "{}"
     };
     format!(
-        "if (window.__HSBUDDY_META__) {{ window.__HSBUDDY_META__.setCardDict({}); }}",
+        "if (window.__HEARTHLENS_META__) {{ window.__HEARTHLENS_META__.setCardDict({}); }}",
         dict_literal
     )
 }
@@ -67,6 +67,6 @@ mod tests {
         assert!(script.contains(&format!("const INITIAL_CFG = {json};")));
         assert!(script.contains("#challenge-form"));
         assert!(script.contains("_cf_chl_opt"));
-        assert!(!script.contains("__HSBUDDY_INITIAL_CONFIG__"));
+        assert!(!script.contains("__HEARTHLENS_INITIAL_CONFIG__"));
     }
 }

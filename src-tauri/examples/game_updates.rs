@@ -1,5 +1,5 @@
 //! Local benchmark. Only synthetic events and this process's test window are used.
-use hsbuddy_lib::{
+use hearthlens_lib::{
     card_db::CardDb,
     game_state::GameState,
     models::{Deck, DeckCardEntry},
@@ -68,7 +68,7 @@ mod win {
             let window = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("STATIC"),
-                w!("HSBuddy fixture"),
+                w!("HearthLens fixture"),
                 WS_POPUP | WS_VISIBLE,
                 -24000,
                 -24000,

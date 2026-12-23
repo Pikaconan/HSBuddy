@@ -16,7 +16,7 @@ mod metrics;
 
 #[cfg(windows)]
 mod fixture {
-    use hsbuddy_lib::recorder::RecorderManager;
+    use hearthlens_lib::recorder::RecorderManager;
     use std::sync::{mpsc, Arc, OnceLock};
     use std::time::{Duration, Instant};
     use windows::{
@@ -104,7 +104,7 @@ mod fixture {
             let hwnd = CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
                 w!("STATIC"),
-                w!("HSBuddy AV fixture"),
+                w!("HearthLens AV fixture"),
                 WS_POPUP,
                 16,
                 24,

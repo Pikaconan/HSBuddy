@@ -59,7 +59,7 @@ fn rotated_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
         .map(|s| s.to_os_string())
-        .unwrap_or_else(|| "hsbuddy.log".into());
+        .unwrap_or_else(|| "hearthlens.log".into());
     name.push(".1");
     path.with_file_name(name)
 }
@@ -107,10 +107,10 @@ fn sanitize_message(s: &str, max_chars: usize) -> String {
 
 static LOGGER: OnceLock<Mutex<RotatingFileLogger>> = OnceLock::new();
 
-/// Initialize the global persistent log file at `<app_data_root>/logs/hsbuddy.log`.
+/// Initialize the global persistent log file at `<app_data_root>/logs/hearthlens.log`.
 pub fn init(log_dir: &Path) -> PathBuf {
     let _ = fs::create_dir_all(log_dir);
-    let log_path = log_dir.join("hsbuddy.log");
+    let log_path = log_dir.join("hearthlens.log");
     let _ = LOGGER.set(Mutex::new(RotatingFileLogger::new(
         log_path.clone(),
         MAX_LOG_BYTES,
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn diagnostics_redact_emails_and_battletags() {
-        let path = std::env::temp_dir().join(format!("hsbuddy-{}.log", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("hearthlens-{}.log", uuid::Uuid::new_v4()));
         let logger = RotatingFileLogger::new(path.clone(), 4096);
         logger.write_entry("ERROR", "Player#12345", "retry 测试玩家#1234 user+test@example.invalid");
         let entry = fs::read_to_string(&path).unwrap();
@@ -194,7 +194,7 @@ mod tests {
         summary.observe("value=secret@example.invalid");
         let summary_line = summary.format_summary();
 
-        let path = std::env::temp_dir().join(format!("hsbuddy-stderr-{}.log", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("hearthlens-stderr-{}.log", uuid::Uuid::new_v4()));
         let logger = RotatingFileLogger::new(path.clone(), 4096);
         logger.write_entry("WARN", "hearthpilot", &summary_line);
         let entry = fs::read_to_string(&path).unwrap();
@@ -208,8 +208,8 @@ mod tests {
 
     #[test]
     fn test_rotating_logger_writes_and_rotates() {
-        let dir = std::env::temp_dir().join(format!("hsbuddy-applog-{}", uuid::Uuid::new_v4()));
-        let path = dir.join("hsbuddy.log");
+        let dir = std::env::temp_dir().join(format!("hearthlens-applog-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("hearthlens.log");
         let logger = RotatingFileLogger::new(path.clone(), 120);
 
         logger.write_entry("INFO", "startup", "first entry hello world");

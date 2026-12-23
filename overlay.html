@@ -3,12 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>HSBuddy Overlay</title>
+    <title>HearthLens Overlay</title>
     <script>
       (function () {
         try {
-          var ov = localStorage.getItem("hsbuddy.overlayTheme") || "dark";
-          var main = localStorage.getItem("hsbuddy.themeMode") || "system";
+          var ov = localStorage.getItem("hearthlens.overlayTheme");
+          if (!ov) {
+            ov = localStorage.getItem("hsbuddy.overlayTheme");
+            if (ov) localStorage.setItem("hearthlens.overlayTheme", ov);
+          }
+          ov = ov || "dark";
+          var main = localStorage.getItem("hearthlens.themeMode");
+          if (!main) {
+            main = localStorage.getItem("hsbuddy.themeMode");
+            if (main) localStorage.setItem("hearthlens.themeMode", main);
+          }
+          main = main || "system";
           var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
           var mainResolved = main === "light" ? "light" : main === "dark" ? "dark" : prefersDark ? "dark" : "light";
           var resolved = ov === "light" ? "light" : ov === "dark" ? "dark" : mainResolved;

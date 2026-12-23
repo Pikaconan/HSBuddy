@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "HSBuddy",
+  "productName": "HearthLens",
   "version": "0.6.1",
-  "identifier": "com.hsbuddy.tracker",
+  "identifier": "com.hearthlens.tracker",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:15173",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "HSBuddy — 炉石传说记牌器",
+        "title": "HearthLens 炉镜 — 炉石传说记牌器",
         "url": "index.html",
         "width": 1160,
         "height": 760,
@@ -25,7 +25,7 @@
       },
       {
         "label": "overlay",
-        "title": "HSBuddy Overlay",
+        "title": "HearthLens Overlay",
         "url": "overlay.html",
         "width": 1280,
         "height": 720,

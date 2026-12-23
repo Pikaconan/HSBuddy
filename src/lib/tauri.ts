@@ -58,7 +58,7 @@ function newest(value: AppSettings) {
 function writeSettings(send: () => Promise<AppSettings>) {
   const result = settingsTail.then(send).then(newest);
   settingsTail = result.then(() => {}, () => {
-    window.dispatchEvent(new Event("hsbuddy-settings-error"));
+    window.dispatchEvent(new Event("hearthlens-settings-error"));
   });
   return result;
 }

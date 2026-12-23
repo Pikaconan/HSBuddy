@@ -11,10 +11,10 @@
   const isDashen = host === "ds.163.com" || host.endsWith(".ds.163.com");
   if (!isBlizzard && !isYingdi && !isDashen) return;
 
-  if (window.__HSBUDDY_NEWS_LOADED__) return;
-  window.__HSBUDDY_NEWS_LOADED__ = true;
+  if (window.__HEARTHLENS_NEWS_LOADED__) return;
+  window.__HEARTHLENS_NEWS_LOADED__ = true;
 
-  const INITIAL_CFG = __HSBUDDY_NEWS_CONFIG__;
+  const INITIAL_CFG = __HEARTHLENS_NEWS_CONFIG__;
   const CFG_STORAGE_KEY = "__hsb_news_dark_cfg_v2";
   let persistedCfg = null;
   try {
@@ -37,7 +37,7 @@
   };
 
   // ==================== 0. Smart Dark Mode for News Web Pages ====================
-  const DARK_STYLE_ID = "hsbuddy-news-dark-style";
+  const DARK_STYLE_ID = "hearthlens-news-dark-style";
   const DARK_STYLE_CSS = [
     // NOTE: Pre-filter background MUST be #ffffff so `invert(0.90)` maps it to sleek dark #1a1a1a.
     'html[data-hsb-news-dark="1"] {',
@@ -125,7 +125,7 @@
     }
   }
 
-  window.__HSBUDDY_NEWS__ = {
+  window.__HEARTHLENS_NEWS__ = {
     setConfig: function (next) {
       if (!next || !Number.isSafeInteger(next.seq) || next.seq <= cfg.seq) return;
       cfg.seq = next.seq;
@@ -168,7 +168,7 @@
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
-  // Serialized bridge queue so rapid `hsbuddy-news://` messages never cancel each other on WebView2
+  // Serialized bridge queue so rapid `hearthlens-news://` messages never cancel each other on WebView2
   const bridgeQueue = [];
   let bridgeDraining = false;
 
@@ -190,7 +190,7 @@
       const qs = Object.keys(params || {})
         .map((k) => encodeURIComponent(k) + "=" + encodeURIComponent(String(params[k])))
         .join("&");
-      const url = "hsbuddy-news://" + action + (qs ? "?" + qs : "");
+      const url = "hearthlens-news://" + action + (qs ? "?" + qs : "");
       bridgeQueue.push(url);
       drainBridgeQueue();
     } catch (_) {}

@@ -67,13 +67,13 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $ver = "${{ steps.meta.outputs.version }}"
 
-          $exeSrc = "src-tauri/target/release/hsbuddy.exe"
+          $exeSrc = "src-tauri/target/release/hearthlens.exe"
           if (-not (Test-Path -LiteralPath $exeSrc)) {
             throw "Built executable not found at $exeSrc"
           }
 
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
-          $exeDst = "release-assets/hsbuddy.exe"
+          $exeDst = "release-assets/hearthlens.exe"
           Copy-Item -LiteralPath $exeSrc -Destination $exeDst -Force
 
           $sizeMb = [Math]::Round((Get-Item -LiteralPath $exeDst).Length / 1MB, 2)
@@ -102,7 +102,7 @@ jobs:
           }
 
           if (-not $notes) {
-            $notes = "HSBuddy $tag 预览版发布（未在 CHANGELOG.md 中找到对应版本说明）。"
+            $notes = "HearthLens $tag 预览版发布（未在 CHANGELOG.md 中找到对应版本说明）。"
           }
 
           $footer = @(
@@ -110,7 +110,7 @@ jobs:
             "---"
             ""
             "### 下载说明（Windows x64 绿色单文件）"
-            "- **文件**：``hsbuddy.exe``（${sizeMb} MiB，下载后双击即可运行，无需安装）"
+            "- **文件**：``hearthlens.exe``（${sizeMb} MiB，下载后双击即可运行，无需安装）"
           ) -join "`n"
 
           ($notes + "`n" + $footer) | Set-Content -Encoding UTF8 -LiteralPath "release-notes.md"
@@ -120,9 +120,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: HSBuddy ${{ steps.meta.outputs.tag }}
+          name: HearthLens ${{ steps.meta.outputs.tag }}
           body_path: release-notes.md
           draft: false
           prerelease: ${{ steps.meta.outputs.prerelease }}
           files: |
-            release-assets/hsbuddy.exe
+            release-assets/hearthlens.exe

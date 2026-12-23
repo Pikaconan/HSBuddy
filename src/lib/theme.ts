@@ -1,7 +1,9 @@
 import type { OverlayThemeMode, ThemeMode } from "../types/tracker";
 
-const THEME_STORAGE_KEY = "hsbuddy.themeMode";
-const OVERLAY_THEME_STORAGE_KEY = "hsbuddy.overlayTheme";
+const THEME_STORAGE_KEY = "hearthlens.themeMode";
+const LEGACY_THEME_STORAGE_KEY = "hsbuddy.themeMode";
+const OVERLAY_THEME_STORAGE_KEY = "hearthlens.overlayTheme";
+const LEGACY_OVERLAY_THEME_STORAGE_KEY = "hsbuddy.overlayTheme";
 
 export type ResolvedTheme = "light" | "dark";
 
@@ -42,7 +44,18 @@ export function resolveOverlayTheme(
 
 export function readCachedThemeMode(): ThemeMode {
   try {
-    return normalizeThemeMode(window.localStorage.getItem(THEME_STORAGE_KEY));
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored !== null) {
+      return normalizeThemeMode(stored);
+    }
+    // One-time read of the legacy HSBuddy key, then write it back under the new key.
+    const legacy = window.localStorage.getItem(LEGACY_THEME_STORAGE_KEY);
+    if (legacy !== null) {
+      const mode = normalizeThemeMode(legacy);
+      window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+      return mode;
+    }
+    return "system";
   } catch {
     return "system";
   }
@@ -58,7 +71,18 @@ export function writeCachedThemeMode(mode: ThemeMode): void {
 
 export function readCachedOverlayThemeMode(): OverlayThemeMode {
   try {
-    return normalizeOverlayThemeMode(window.localStorage.getItem(OVERLAY_THEME_STORAGE_KEY));
+    const stored = window.localStorage.getItem(OVERLAY_THEME_STORAGE_KEY);
+    if (stored !== null) {
+      return normalizeOverlayThemeMode(stored);
+    }
+    // One-time read of the legacy HSBuddy key, then write it back under the new key.
+    const legacy = window.localStorage.getItem(LEGACY_OVERLAY_THEME_STORAGE_KEY);
+    if (legacy !== null) {
+      const mode = normalizeOverlayThemeMode(legacy);
+      window.localStorage.setItem(OVERLAY_THEME_STORAGE_KEY, mode);
+      return mode;
+    }
+    return "dark";
   } catch {
     return "dark";
   }

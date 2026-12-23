@@ -275,7 +275,7 @@ export const OverlayApp: React.FC = () => {
     const onNativeWheel = () => {
       lastNativeWheelAtRef.current = performance.now();
     };
-    window.addEventListener("hsbuddy-settings-error", onSaveError);
+    window.addEventListener("hearthlens-settings-error", onSaveError);
     window.addEventListener("wheel", onNativeWheel, { passive: true, capture: true });
     api.getRecorderStatus().then(setRecorderStatus).catch(console.error);
     api.getFpsMetrics().then(setFpsMetrics).catch(console.error);
@@ -297,7 +297,7 @@ export const OverlayApp: React.FC = () => {
           mulliganLiveAttemptRef.current = null;
           setMulliganRefreshNote({
             status: "cf_challenge",
-            text: "检测到驴子网触发 Cloudflare 人机验证：请切回 HSBuddy 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新。",
+            text: "检测到驴子网触发 Cloudflare 人机验证：请切回 HearthLens 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新。",
           });
         } else {
           // User completed Cloudflare verification in Meta Browser -> auto-retry Mulligan fetch
@@ -430,7 +430,7 @@ export const OverlayApp: React.FC = () => {
     return () => {
       game.close();
       prefs.close();
-      window.removeEventListener("hsbuddy-settings-error", onSaveError);
+      window.removeEventListener("hearthlens-settings-error", onSaveError);
       window.removeEventListener("wheel", onNativeWheel, true);
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };

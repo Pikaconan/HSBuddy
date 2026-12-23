@@ -284,8 +284,8 @@ impl Default for HearthPilotState {
             phase: "stopped".to_string(),
             dot_color: "amber".to_string(),
             title: "HearthPilot 助手".to_string(),
-            active_profile: "__hsbuddy_active__".to_string(),
-            active_profile_label: "跟随 HSBuddy 卡组".to_string(),
+            active_profile: "__hearthlens_active__".to_string(),
+            active_profile_label: "跟随 HearthLens 卡组".to_string(),
             profiles: Vec::new(),
             in_game: false,
             paused_reason: None,
@@ -1543,7 +1543,7 @@ mod tests {
 
     #[test]
     fn validate_bridge_dependencies_requires_all_core_modules() {
-        let tmp = std::env::temp_dir().join(format!("hsbuddy-hp-deps-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("hearthlens-hp-deps-{}", now_ms()));
         let _ = std::fs::create_dir_all(tmp.join("client"));
         let _ = std::fs::write(tmp.join("client/power_log_parser.py"), "");
 
@@ -1680,7 +1680,7 @@ mod tests {
 
     #[test]
     fn check_environment_reports_missing_files_cleanly() {
-        let tmp = std::env::temp_dir().join(format!("hsbuddy-hp-test-{}", now_ms()));
+        let tmp = std::env::temp_dir().join(format!("hearthlens-hp-test-{}", now_ms()));
         let _ = std::fs::create_dir_all(tmp.join("client"));
         let _ = std::fs::create_dir_all(tmp.join("exp"));
         let _ = std::fs::write(tmp.join("client/power_log_parser.py"), "");

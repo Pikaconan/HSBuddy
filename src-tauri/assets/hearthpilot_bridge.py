@@ -1,8 +1,8 @@
-"""Headless JSON bridge for integrating HearthPilot into HSBuddy without Tkinter.
+"""Headless JSON bridge for integrating HearthPilot into HearthLens without Tkinter.
 
 Imports HearthPilot's own read-only `client/` modules directly from the user's
 local HearthPilot installation, never imports `overlay.py` or `tkinter`, and
-streams structured overlay state snapshots to HSBuddy over stdout (UTF-8 JSON lines).
+streams structured overlay state snapshots to HearthLens over stdout (UTF-8 JSON lines).
 """
 
 import argparse
@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-AUTO_PROFILE_ID = "__hsbuddy_active__"
+AUTO_PROFILE_ID = "__hearthlens_active__"
 
 CLASS_NAMES_ZH = {
     "DEATHKNIGHT": "死亡骑士",
@@ -1161,7 +1161,7 @@ class HeadlessHearthPilotBridge:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="HSBuddy headless HearthPilot bridge")
+    parser = argparse.ArgumentParser(description="HearthLens headless HearthPilot bridge")
     parser.add_argument("--hp-root", required=True, type=Path)
     parser.add_argument("--logs-root", default="")
     parser.add_argument("--device", default="auto")

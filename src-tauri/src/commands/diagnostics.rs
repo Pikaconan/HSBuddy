@@ -27,7 +27,7 @@ pub(crate) async fn get_app_log_path(app: AppHandle) -> Result<String, String> {
     if let Some(p) = app_log::current_log_path() {
         return Ok(p.to_string_lossy().to_string());
     }
-    let fallback = app_data_root(&app).join("logs").join("hsbuddy.log");
+    let fallback = app_data_root(&app).join("logs").join("hearthlens.log");
     Ok(fallback.to_string_lossy().to_string())
 }
 
@@ -39,7 +39,7 @@ pub(crate) async fn open_logs_folder(app: AppHandle) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建日志目录: {}", e))?;
     #[cfg(target_os = "windows")]
     {
-        let log_file = dir.join("hsbuddy.log");
+        let log_file = dir.join("hearthlens.log");
         if log_file.exists() {
             let arg = format!("/select,{}", log_file.to_string_lossy());
             std::process::Command::new("explorer")

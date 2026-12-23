@@ -109,7 +109,7 @@ impl QualityPreset {
     }
 }
 
-/// Resolve the effective recordings directory (custom dir if non-empty, else `Videos/HSBuddy`).
+/// Resolve the effective recordings directory (custom dir if non-empty, else `Videos/HearthLens`).
 pub fn effective_recording_dir(custom_dir: &str) -> PathBuf {
     let trimmed = custom_dir.trim();
     if !trimmed.is_empty() {
@@ -118,7 +118,7 @@ pub fn effective_recording_dir(custom_dir: &str) -> PathBuf {
     dirs::video_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("HSBuddy")
+        .join("HearthLens")
 }
 
 /// Parse an HTTP `Range` header (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`) into inclusive `(start, end)`.
@@ -217,8 +217,8 @@ pub fn compress_with_ffmpeg(custom_ffmpeg: &str, input_path: &Path) -> Result<u6
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("replay");
-    let tmp_path = parent.join(format!("{}.hsbuddy_compress.mp4", stem));
-    let bak_path = parent.join(format!("{}.hsbuddy_orig.bak", stem));
+    let tmp_path = parent.join(format!("{}.hearthlens_compress.mp4", stem));
+    let bak_path = parent.join(format!("{}.hearthlens_orig.bak", stem));
 
     let _ = std::fs::remove_file(&tmp_path);
     let _ = std::fs::remove_file(&bak_path);
@@ -3358,7 +3358,7 @@ mod platform {
             ("hevc_dxgi_noprofile", VideoCodec::Hevc, false),
         ] {
             let path = std::env::temp_dir().join(format!(
-                "hsbuddy-smoke-{}-{}.mp4",
+                "hearthlens-smoke-{}-{}.mp4",
                 label,
                 uuid::Uuid::new_v4()
             ));
@@ -3537,7 +3537,7 @@ mod tests {
     #[test]
     fn test_start_timeout_signals_stop_blocks_concurrent_and_reaps_cleanly() {
         let out_path =
-            std::env::temp_dir().join(format!("hsbuddy-rec-b1-{}.mp4", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("hearthlens-rec-b1-{}.mp4", uuid::Uuid::new_v4()));
         let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed_stop = Arc::new(AtomicBool::new(false));
         let observed_send_err = Arc::new(AtomicBool::new(false));

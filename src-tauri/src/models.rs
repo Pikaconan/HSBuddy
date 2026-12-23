@@ -881,7 +881,7 @@ pub struct AppSettings {
     #[serde(default = "default_recording_max_count")]
     pub recording_max_count: u32,
     #[serde(default)]
-    pub recording_dir: String, // Empty => default Videos/HSBuddy
+    pub recording_dir: String, // Empty => default Videos/HearthLens
     #[serde(default)]
     pub ffmpeg_path: String, // Empty => auto-detect PATH on demand
     #[serde(default = "default_true")]

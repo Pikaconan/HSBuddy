@@ -103,9 +103,9 @@ pub enum ParsedMetaAction {
     },
 }
 
-/// Parse `hsbuddy-action://` messages sent from the isolated child WebView.
-pub fn parse_hsbuddy_action(url: &Url) -> Option<ParsedMetaAction> {
-    if url.scheme() != "hsbuddy-action" {
+/// Parse `hearthlens-action://` messages sent from the isolated child WebView.
+pub fn parse_hearthlens_action(url: &Url) -> Option<ParsedMetaAction> {
+    if url.scheme() != "hearthlens-action" {
         return None;
     }
     let action = url.host_str()?.to_ascii_lowercase();
@@ -1569,7 +1569,7 @@ pub async fn import_meta_deck(
     Ok(toast)
 }
 
-async fn handle_hsbuddy_action(app: AppHandle, parsed: ParsedMetaAction) {
+async fn handle_hearthlens_action(app: AppHandle, parsed: ParsedMetaAction) {
     match parsed {
         ParsedMetaAction::DeckAction { action, code, name } => {
             let res = if action == "copy" {
@@ -1761,7 +1761,7 @@ async fn resolve_deck_hsguru_via_webview(
     let code_json = serde_json::to_string(&deck.deck_code).map_err(|e| e.to_string())?;
     let cls_json = serde_json::to_string(&deck.hero_class).map_err(|e| e.to_string())?;
     let js = format!(
-        "(function(){{ if(window.__HSBUDDY_META__ && window.__HSBUDDY_META__.resolveDeck){{ window.__HSBUDDY_META__.resolveDeck({},{},{},{}); }} else {{ window.location.href='hsbuddy-action://deck-resolve-error?reqId='+encodeURIComponent({})+'&cf=1&msg='+encodeURIComponent('请先在「环境卡组」页面完成一次加载或 Cloudflare 验证'); }} }})();",
+        "(function(){{ if(window.__HEARTHLENS_META__ && window.__HEARTHLENS_META__.resolveDeck){{ window.__HEARTHLENS_META__.resolveDeck({},{},{},{}); }} else {{ window.location.href='hearthlens-action://deck-resolve-error?reqId='+encodeURIComponent({})+'&cf=1&msg='+encodeURIComponent('请先在「环境卡组」页面完成一次加载或 Cloudflare 验证'); }} }})();",
         req_json, code_json, deck.format, cls_json, req_json
     );
 
@@ -1842,7 +1842,7 @@ pub async fn fetch_card_stats_via_webview(
     let req_json = serde_json::to_string(&req_id).map_err(|e| e.to_string())?;
     let url_json = serde_json::to_string(target_url).map_err(|e| e.to_string())?;
     let js = format!(
-        "(function(){{ if(window.__HSBUDDY_META__ && window.__HSBUDDY_META__.fetchCardStats){{ window.__HSBUDDY_META__.fetchCardStats({},{}); }} else {{ window.location.href='hsbuddy-action://mulligan-error?reqId='+encodeURIComponent({})+'&cf=1&msg='+encodeURIComponent('请先在「环境卡组」页面完成一次加载或 Cloudflare 验证'); }} }})();",
+        "(function(){{ if(window.__HEARTHLENS_META__ && window.__HEARTHLENS_META__.fetchCardStats){{ window.__HEARTHLENS_META__.fetchCardStats({},{}); }} else {{ window.location.href='hearthlens-action://mulligan-error?reqId='+encodeURIComponent({})+'&cf=1&msg='+encodeURIComponent('请先在「环境卡组」页面完成一次加载或 Cloudflare 验证'); }} }})();",
         req_json, url_json, req_json
     );
 
@@ -2174,12 +2174,12 @@ pub async fn lookup_mulligan_guide_for_deck(
                 let (st_code, st_msg) = if cf_challenge_active {
                     (
                         "cf_challenge",
-                        "检测到驴子网触发 Cloudflare 人机验证：请切回 HSBuddy 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新（或点击重试）。",
+                        "检测到驴子网触发 Cloudflare 人机验证：请切回 HearthLens 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新（或点击重试）。",
                     )
                 } else {
                     (
                         "not_ready",
-                        "尚未通过驴子网 Cloudflare 验证：请切回 HSBuddy 主窗口 → 点击左侧「环境卡组」完成一次人机验证，返回游戏后即可获取留牌数据。",
+                        "尚未通过驴子网 Cloudflare 验证：请切回 HearthLens 主窗口 → 点击左侧「环境卡组」完成一次人机验证，返回游戏后即可获取留牌数据。",
                     )
                 };
                 refresh_state = st_code.to_string();
@@ -2389,7 +2389,7 @@ pub async fn lookup_mulligan_guide_for_deck(
                                 (
                                     "cf_challenge",
                                     Some(
-                                        "检测到驴子网触发 Cloudflare 人机验证：请切回 HSBuddy 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新（或点击重试）。".to_string(),
+                                        "检测到驴子网触发 Cloudflare 人机验证：请切回 HearthLens 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新（或点击重试）。".to_string(),
                                     ),
                                 )
                             } else {
@@ -2526,10 +2526,10 @@ pub async fn sync_meta_webview(
             }
         })
         .on_navigation(move |url| {
-            if let Some(action) = parse_hsbuddy_action(url) {
+            if let Some(action) = parse_hearthlens_action(url) {
                 let app_clone = app_for_nav.clone();
                 tauri::async_runtime::spawn(async move {
-                    handle_hsbuddy_action(app_clone, action).await;
+                    handle_hearthlens_action(app_clone, action).await;
                 });
                 return false;
             }
@@ -2634,7 +2634,7 @@ pub async fn eval_meta_action(app: &AppHandle, action: &str) -> Result<MetaBrows
             "back" => "window.history.back();".to_string(),
             "forward" => "window.history.forward();".to_string(),
             "reload" => "window.location.reload();".to_string(),
-            "extract" => "if (window.__HSBUDDY_META__) { window.__HSBUDDY_META__.extractNow(); }"
+            "extract" => "if (window.__HEARTHLENS_META__) { window.__HEARTHLENS_META__.extractNow(); }"
                 .to_string(),
             "sync_config" => {
                 sync_meta_config(&wv).map_err(|e| e.to_string())?;
@@ -2778,7 +2778,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_hsbuddy_action_and_strict_code_validation() {
+    fn test_parse_hearthlens_action_and_strict_code_validation() {
         let sample = DecodedDeck {
             format: 2,
             heroes: vec![637],
@@ -2790,13 +2790,13 @@ mod tests {
         };
         let valid_code = encode_deck_string(&sample);
         let url_str = format!(
-            "hsbuddy-action://import?code={}&name=%E5%85%83%E7%B4%A0%E6%B3%95%E5%B8%88",
+            "hearthlens-action://import?code={}&name=%E5%85%83%E7%B4%A0%E6%B3%95%E5%B8%88",
             valid_code
                 .replace('+', "%2B")
                 .replace('/', "%2F")
                 .replace('=', "%3D")
         );
-        let parsed = parse_hsbuddy_action(&Url::parse(&url_str).unwrap()).unwrap();
+        let parsed = parse_hearthlens_action(&Url::parse(&url_str).unwrap()).unwrap();
         match parsed {
             ParsedMetaAction::DeckAction { action, code, name } => {
                 assert_eq!(action, "import");
@@ -2808,13 +2808,13 @@ mod tests {
 
         // CF state action
         assert_eq!(
-            parse_hsbuddy_action(&Url::parse("hsbuddy-action://cf-state?active=1").unwrap()),
+            parse_hearthlens_action(&Url::parse("hearthlens-action://cf-state?active=1").unwrap()),
             Some(ParsedMetaAction::CfState { active: true })
         );
 
         // Malformed / invalid code MUST be rejected
-        let bad_url = Url::parse("hsbuddy-action://import?code=invalid_not_a_deck_code").unwrap();
-        match parse_hsbuddy_action(&bad_url).unwrap() {
+        let bad_url = Url::parse("hearthlens-action://import?code=invalid_not_a_deck_code").unwrap();
+        match parse_hearthlens_action(&bad_url).unwrap() {
             ParsedMetaAction::DeckAction { code, .. } => {
                 assert!(validate_and_extract_code(&code).is_err());
             }
@@ -2822,8 +2822,8 @@ mod tests {
         }
 
         // Unknown action rejected
-        let bad_action = Url::parse("hsbuddy-action://exec?code=AAEtest").unwrap();
-        assert!(parse_hsbuddy_action(&bad_action).is_none());
+        let bad_action = Url::parse("hearthlens-action://exec?code=AAEtest").unwrap();
+        assert!(parse_hearthlens_action(&bad_action).is_none());
     }
 
     #[test]
@@ -3066,18 +3066,18 @@ mod tests {
             Some("Elemental Mage")
         );
 
-        let resolved_url = Url::parse("hsbuddy-action://deck-resolved?d=abc123").unwrap();
+        let resolved_url = Url::parse("hearthlens-action://deck-resolved?d=abc123").unwrap();
         assert_eq!(
-            parse_hsbuddy_action(&resolved_url),
+            parse_hearthlens_action(&resolved_url),
             Some(ParsedMetaAction::DeckResolved {
                 data_b64: "abc123".to_string()
             })
         );
 
         let err_url =
-            Url::parse("hsbuddy-action://deck-resolve-error?reqId=r1&cf=1&msg=need+cf").unwrap();
+            Url::parse("hearthlens-action://deck-resolve-error?reqId=r1&cf=1&msg=need+cf").unwrap();
         assert_eq!(
-            parse_hsbuddy_action(&err_url),
+            parse_hearthlens_action(&err_url),
             Some(ParsedMetaAction::DeckResolveError {
                 req_id: "r1".to_string(),
                 cf: true,

@@ -688,7 +688,7 @@ export const SettingsPage: React.FC<Props> = ({
                   type="text"
                   value={recordingDirDraft}
                   onChange={(e) => setRecordingDirDraft(e.target.value)}
-                  placeholder="留空默认保存到系统「视频/HSBuddy」，或填写自定义目录如 D:\HSBuddyReplays"
+                  placeholder="留空默认保存到系统「视频/HearthLens」，或填写自定义目录如 D:\HearthLensReplays"
                   className="apple-input min-w-0 flex-1 rounded-lg bg-[var(--bg-elevated)] px-3 py-2 text-xs"
                 />
                 <button
@@ -1144,7 +1144,7 @@ export const SettingsPage: React.FC<Props> = ({
           <div className="min-w-0 space-y-1">
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
               <Activity className="h-4 w-4 text-[var(--accent)]" />
-              HSBuddy 运行诊断日志
+              HearthLens 运行诊断日志
             </div>
             <p className="text-[11px] text-[var(--text-secondary)]">
               自动记录后端错误、Panic 及前端未捕获/初始化异常（单文件上限 2MB 自动轮转，Release 版同样生效）

@@ -214,7 +214,8 @@ pub fn read_live_bnet_state_at(
 
 /// Safely patch `$.Client.SavedAccountNames` (and optionally the matched instance's `Services`
 /// region fields) in `Battle.net.config` while preserving all unknown fields verbatim.
-/// Creates a one-time `.hsbuddy.bak` backup before the first write and writes atomically via `.tmp`.
+/// Creates a one-time `.hearthlens.bak` backup before the first write and writes atomically via `.tmp`.
+/// An existing legacy `.hsbuddy.bak` backup is also honored and never overwritten.
 pub fn patch_and_write_config(
     config_path: &Path,
     email: &str,
@@ -238,15 +239,15 @@ pub fn patch_and_write_config(
         return Err("Battle.net.config 根节点不是有效的 JSON 对象，已拒绝写入".to_string());
     }
 
-    // One-time backup before first modification
-    let backup_path = config_path.with_file_name(format!(
-        "{}.hsbuddy.bak",
-        config_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Battle.net.config")
-    ));
-    if !backup_path.exists() {
+    // One-time backup before first modification (honor existing legacy HSBuddy backup too)
+    let config_file_name = config_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Battle.net.config");
+    let backup_path = config_path.with_file_name(format!("{}.hearthlens.bak", config_file_name));
+    let legacy_backup_path =
+        config_path.with_file_name(format!("{}.hsbuddy.bak", config_file_name));
+    if !backup_path.exists() && !legacy_backup_path.exists() {
         fs::copy(config_path, &backup_path)
             .map_err(|e| format!("创建 Battle.net.config 备份失败: {}", e))?;
     }
@@ -311,11 +312,8 @@ pub fn patch_and_write_config(
         .map_err(|e| format!("序列化校验失败: {}", e))?;
 
     let tmp_path = config_path.with_file_name(format!(
-        "{}.hsbuddy.tmp",
-        config_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("Battle.net.config")
+        "{}.hearthlens.tmp",
+        config_file_name
     ));
     fs::write(&tmp_path, serialized.as_bytes())
         .map_err(|e| format!("写入临时配置文件失败: {}", e))?;
@@ -930,7 +928,7 @@ mod tests {
     fn make_temp_test_dir(tag: &str) -> PathBuf {
         let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "hsbuddy_bnet_test_{}_{}_{}",
+            "hearthlens_bnet_test_{}_{}_{}",
             tag,
             std::process::id(),
             seq
@@ -1081,7 +1079,7 @@ mod tests {
     fn test_write_config_creates_backup_once_and_refuses_corrupt_json() {
         let dir = make_temp_test_dir("backup_and_corrupt");
         let cfg = dir.join("Battle.net.config");
-        let bak = dir.join("Battle.net.config.hsbuddy.bak");
+        let bak = dir.join("Battle.net.config.hearthlens.bak");
         let v1 = r#"{"Client":{"SavedAccountNames":"first@example.com"}}"#;
         fs::write(&cfg, v1).unwrap();
 
@@ -1100,6 +1098,30 @@ mod tests {
         let err = patch_and_write_config(&cfg, "fourth@example.com", None, None).unwrap_err();
         assert!(err.contains("JSON"), "Unexpected error: {}", err);
         assert_eq!(fs::read_to_string(&cfg).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_write_config_preserves_existing_legacy_backup() {
+        let dir = make_temp_test_dir("legacy_backup");
+        let cfg = dir.join("Battle.net.config");
+        let legacy_bak = dir.join("Battle.net.config.hsbuddy.bak");
+        let new_bak = dir.join("Battle.net.config.hearthlens.bak");
+        fs::write(&cfg, r#"{"Client":{"SavedAccountNames":"first@example.com"}}"#).unwrap();
+        fs::write(&legacy_bak, "ORIGINAL LEGACY BACKUP").unwrap();
+
+        patch_and_write_config(&cfg, "second@example.com", None, None).unwrap();
+
+        assert_eq!(fs::read_to_string(&legacy_bak).unwrap(), "ORIGINAL LEGACY BACKUP");
+        assert!(
+            !new_bak.exists(),
+            "Must not create a new backup when a legacy .hsbuddy.bak exists"
+        );
+
+        patch_and_write_config(&cfg, "third@example.com", None, None).unwrap();
+        assert_eq!(fs::read_to_string(&legacy_bak).unwrap(), "ORIGINAL LEGACY BACKUP");
+        assert!(!new_bak.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

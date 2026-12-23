@@ -119,7 +119,7 @@ pub enum ParsedNewsBridge {
 }
 
 pub fn parse_news_bridge_url(url: &Url) -> Option<ParsedNewsBridge> {
-    if url.scheme() != "hsbuddy-news" {
+    if url.scheme() != "hearthlens-news" {
         return None;
     }
     let action = url.host_str()?.to_ascii_lowercase();
@@ -213,7 +213,7 @@ fn build_news_config_json(app: &AppHandle) -> String {
 
 fn build_news_init_script(app: &AppHandle) -> String {
     let init_cfg = build_news_config_json(app);
-    NEWS_INJECT_JS.replace("__HSBUDDY_NEWS_CONFIG__", &init_cfg)
+    NEWS_INJECT_JS.replace("__HEARTHLENS_NEWS_CONFIG__", &init_cfg)
 }
 
 // ==================== HTML Entity Decoding & Pure Rust HTTP Parsers ====================
@@ -1145,9 +1145,9 @@ pub async fn eval_news_action(app: &AppHandle, action: &str) -> Result<NewsBrows
             "reload" => "window.location.reload();".to_string(),
             "sync_config" => {
                 let cfg_json = build_news_config_json(app);
-                let fallback_boot = NEWS_INJECT_JS.replace("__HSBUDDY_NEWS_CONFIG__", &cfg_json);
+                let fallback_boot = NEWS_INJECT_JS.replace("__HEARTHLENS_NEWS_CONFIG__", &cfg_json);
                 format!(
-                    "if (window.__HSBUDDY_NEWS__) {{ window.__HSBUDDY_NEWS__.setConfig({}); }} else {{ {} }}",
+                    "if (window.__HEARTHLENS_NEWS__) {{ window.__HEARTHLENS_NEWS__.setConfig({}); }} else {{ {} }}",
                     cfg_json, fallback_boot
                 )
             }
@@ -1397,7 +1397,7 @@ mod tests {
 
     #[test]
     fn test_parse_news_bridge_urls() {
-        let u = Url::parse("hsbuddy-news://open-external?u=https%3A%2F%2Fbilibili.com%2Fvideo%2F1")
+        let u = Url::parse("hearthlens-news://open-external?u=https%3A%2F%2Fbilibili.com%2Fvideo%2F1")
             .unwrap();
         assert_eq!(
             parse_news_bridge_url(&u),

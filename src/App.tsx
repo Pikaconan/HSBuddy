@@ -211,7 +211,7 @@ export const App: React.FC = () => {
     results.forEach((res, idx) => {
       if (res.status === "rejected") {
         const label = tasks[idx].label;
-        console.error(`[HSBuddy] Init failed (${label}):`, res.reason);
+        console.error(`[HearthLens] Init failed (${label}):`, res.reason);
         void api.writeFrontendLog("ERROR", "main-init", `${label}加载失败`);
         failed.push(`${label}：${String(res.reason)}`);
       }
@@ -224,7 +224,7 @@ export const App: React.FC = () => {
     const warnings = subscribeGame(events.onPendingWarning, api.getPendingWarning, setStorageWarning);
     void warnings.refresh().catch(console.error);
     const onSaveError = () => setSaveError(true);
-    window.addEventListener("hsbuddy-settings-error", onSaveError);
+    window.addEventListener("hearthlens-settings-error", onSaveError);
 
     const unlisteners: Array<Promise<() => void>> = [
       events.onDecksUpdated(refreshDecks),
@@ -262,7 +262,7 @@ export const App: React.FC = () => {
       gameSubscription.current?.close();
       settingsSubscription.current?.close();
       warnings.close();
-      window.removeEventListener("hsbuddy-settings-error", onSaveError);
+      window.removeEventListener("hearthlens-settings-error", onSaveError);
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
   }, [loadInitialData, refreshDecks, refreshMatches]);
@@ -347,7 +347,7 @@ export const App: React.FC = () => {
             <BrandLogo />
             <div className="min-w-0">
               <div className="text-sm font-bold tracking-tight text-[var(--text-primary)]">
-                HSBuddy
+                HearthLens
               </div>
               <div className="text-[11px] text-[var(--text-secondary)]">炉石传说记牌器</div>
             </div>

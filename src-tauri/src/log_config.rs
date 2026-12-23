@@ -106,8 +106,10 @@ pub fn ensure_log_config_at(path: &std::path::Path) -> Result<(), String> {
                 e
             )
         })?;
-        let backup_path = path.with_extension("config.hsbuddy.bak");
-        if !backup_path.exists() {
+        let backup_path = path.with_extension("config.hearthlens.bak");
+        let legacy_backup_path = path.with_extension("config.hsbuddy.bak");
+        // Preserve whichever original backup already exists (new or legacy HSBuddy name).
+        if !backup_path.exists() && !legacy_backup_path.exists() {
             fs::copy(path, &backup_path)
                 .map_err(|e| format!("备份现有 log.config 失败，已中止写入: {}", e))?;
         }
@@ -136,7 +138,7 @@ pub fn ensure_log_config_at(path: &std::path::Path) -> Result<(), String> {
         }
     }
 
-    let tmp_path = path.with_extension("config.hsbuddy.tmp");
+    let tmp_path = path.with_extension("config.hearthlens.tmp");
     fs::write(&tmp_path, &serialized).map_err(|e| format!("写入临时 log.config 失败: {}", e))?;
     // On Windows fs::rename fails when destination exists; copy-then-remove keeps write atomic-safe
     // while preserving the existing backup in case of failure.
@@ -180,7 +182,7 @@ mod tests {
 
     #[test]
     fn test_ensure_log_config_at_refuses_invalid_utf8_and_preserves_custom_sections() {
-        let dir = std::env::temp_dir().join(format!("hsbuddy-logcfg-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("hearthlens-logcfg-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("log.config");
 
@@ -198,7 +200,33 @@ mod tests {
         assert!(updated.contains("Foo=Bar"));
         assert!(updated.contains("[Power]"));
         assert!(updated.contains("Verbose=true"));
-        assert!(cfg.with_extension("config.hsbuddy.bak").exists());
+        assert!(cfg.with_extension("config.hearthlens.bak").exists());
+        assert!(!cfg.with_extension("config.hsbuddy.bak").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_ensure_log_config_at_preserves_existing_legacy_backup() {
+        let dir = std::env::temp_dir().join(format!("hearthlens-logcfg-legacy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("log.config");
+        let legacy_bak = cfg.with_extension("config.hsbuddy.bak");
+        fs::write(&cfg, "[CustomSection]\nFoo=Bar\n").unwrap();
+        fs::write(&legacy_bak, "ORIGINAL LEGACY BACKUP").unwrap();
+
+        ensure_log_config_at(&cfg).unwrap();
+
+        assert!(legacy_bak.exists());
+        assert_eq!(fs::read_to_string(&legacy_bak).unwrap(), "ORIGINAL LEGACY BACKUP");
+        assert!(
+            !cfg.with_extension("config.hearthlens.bak").exists(),
+            "Must not create a second backup when a legacy backup already exists"
+        );
+
+        // A second write must also leave the legacy backup untouched.
+        ensure_log_config_at(&cfg).unwrap();
+        assert_eq!(fs::read_to_string(&legacy_bak).unwrap(), "ORIGINAL LEGACY BACKUP");
 
         let _ = fs::remove_dir_all(&dir);
     }

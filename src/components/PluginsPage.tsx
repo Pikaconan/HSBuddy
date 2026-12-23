@@ -399,7 +399,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({
             扩展插件
           </h1>
           <p className="mt-1 text-xs text-[var(--text-secondary)]">
-            管理独立部署在本机的第三方增强插件。HSBuddy 仅通过只读协议对接，不打包重型运行时，关闭时零内存占用。
+            管理独立部署在本机的第三方增强插件。HearthLens 仅通过只读协议对接，不打包重型运行时，关闭时零内存占用。
           </p>
         </div>
       </div>
@@ -435,7 +435,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({
               </div>
               <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
                 接入开源项目 <span className="font-mono font-medium">AmazingAmbudance/HearthPilot</span>（AGPL-3.0），
-                在游戏内直接以 HSBuddy 透明浮窗原样展示回合打法推荐、起手留牌、发现抉择、斩杀提醒、对手卡组推断与实时胜率。
+                在游戏内直接以 HearthLens 透明浮窗原样展示回合打法推荐、起手留牌、发现抉择、斩杀提醒、对手卡组推断与实时胜率。
                 不包含自动打牌与内存读写；开启后随《炉石传说》自动启停，狂野/非标准模式自动静默暂停。
               </p>
             </div>
@@ -499,7 +499,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({
               ) : (
                 <ChevronRight className="h-4 w-4 text-[var(--text-secondary)]" />
               )}
-              安装指引（无需修改 HearthPilot 源码，HSBuddy 直接无头调用其后端）
+              安装指引（无需修改 HearthPilot 源码，HearthLens 直接无头调用其后端）
             </button>
             <div className="flex items-center gap-2">
               <button

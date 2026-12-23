@@ -12,7 +12,7 @@ pub(crate) fn format_recording_filename() -> String {
         .unwrap_or(0);
     let short_id = Uuid::new_v4().to_string();
     let suffix = &short_id[..6];
-    format!("HSBuddy_{}_{}.mp4", ts, suffix)
+    format!("HearthLens_{}_{}.mp4", ts, suffix)
 }
 
 /// Shared one-shot recording finalizer used by both normal match completion and `RunEvent::Exit`.

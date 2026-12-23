@@ -37,7 +37,7 @@ const bundle = await build({
 });
 
 export async function replay(trace, verifyOverlay, verifyMain) {
-  const browser = await chromium.launch({ channel: process.env.HSBUDDY_TEST_BROWSER || "chrome" });
+  const browser = await chromium.launch({ channel: process.env.HEARTHLENS_TEST_BROWSER || process.env.HSBUDDY_TEST_BROWSER || "chrome" });
   try {
     for (const label of ["main", "overlay"]) {
       const page = await browser.newPage();

@@ -1,12 +1,12 @@
 [package]
-name = "hsbuddy"
+name = "hearthlens"
 version = "0.6.1"
 description = "Hearthstone Deck Tracker built with Tauri v2, Rust, and React"
-authors = ["HSBuddy"]
+authors = ["HearthLens"]
 edition = "2021"
 
 [lib]
-name = "hsbuddy_lib"
+name = "hearthlens_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

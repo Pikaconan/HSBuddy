@@ -129,7 +129,7 @@ pub(crate) async fn hearthpilot_action(
             mgr.send_json(&serde_json::json!({ "cmd": cmd_name }))?;
         }
         "select_profile" => {
-            let profile = value.unwrap_or_else(|| "__hsbuddy_active__".to_string());
+            let profile = value.unwrap_or_else(|| "__hearthlens_active__".to_string());
             mgr.send_json(&serde_json::json!({ "cmd": "select_profile", "profile": profile }))?;
         }
         _ => return Err(format!("未知的 HearthPilot 操作: {action}")),

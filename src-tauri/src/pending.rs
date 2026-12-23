@@ -120,6 +120,11 @@ impl PendingQueue {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_counts(&self) -> (usize, usize) {
+        (self.data.matches.len(), self.data.recordings.len())
+    }
+
     fn checkpoint(&mut self) -> Result<(), &'static str> {
         let failed = save_persisted_pending_queue(&self.path, &self.data).is_err();
         if failed && !self.dirty {
@@ -348,7 +353,7 @@ mod tests {
 
     fn test_path() -> PathBuf {
         std::env::temp_dir()
-            .join(format!("hsbuddy-queue-{}", Uuid::new_v4()))
+            .join(format!("hearthlens-queue-{}", Uuid::new_v4()))
             .join("pending.json")
     }
 

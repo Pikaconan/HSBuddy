@@ -9,7 +9,7 @@ const bundle = await build({
 });
 
 test("replay handles seeks, missing files, retry, codec errors and replacement", async () => {
-  const browser = await chromium.launch({ channel: process.env.HSBUDDY_TEST_BROWSER || "chrome" });
+  const browser = await chromium.launch({ channel: process.env.HEARTHLENS_TEST_BROWSER || process.env.HSBUDDY_TEST_BROWSER || "chrome" });
   try {
     const page = await browser.newPage();
     const errors = [];

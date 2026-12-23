@@ -1,41 +1,41 @@
-/* HSBuddy In-Place Cleanup Enhancement for HSGuru (scoped to html.hsbuddy-enhanced)
+/* HearthLens In-Place Cleanup Enhancement for HSGuru (scoped to html.hearthlens-enhanced)
  * Preserves HSGuru's native color palette while removing ads/popups and refining scrollbars.
  */
 
 /* Sleek scrollbars */
-html.hsbuddy-enhanced ::-webkit-scrollbar {
+html.hearthlens-enhanced ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
 }
-html.hsbuddy-enhanced ::-webkit-scrollbar-track {
+html.hearthlens-enhanced ::-webkit-scrollbar-track {
   background: transparent;
 }
-html.hsbuddy-enhanced ::-webkit-scrollbar-thumb {
+html.hearthlens-enhanced ::-webkit-scrollbar-thumb {
   background: rgba(148, 163, 184, 0.35);
   border-radius: 9999px;
 }
-html.hsbuddy-enhanced ::-webkit-scrollbar-thumb:hover {
+html.hearthlens-enhanced ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.6);
 }
 
 /* Hide ads, sponsored banners, cookie popups, and redundant promo footers */
-html.hsbuddy-enhanced ins.adsbygoogle,
-html.hsbuddy-enhanced [id*="google_ads"],
-html.hsbuddy-enhanced [id*="ad-slot"],
-html.hsbuddy-enhanced [id*="ad_slot"],
-html.hsbuddy-enhanced [id*="nitropay"],
-html.hsbuddy-enhanced [class*="ad-container"],
-html.hsbuddy-enhanced [class*="ad-banner"],
-html.hsbuddy-enhanced [class*="ad-wrapper"],
-html.hsbuddy-enhanced [class*="nitro-ad"],
-html.hsbuddy-enhanced [class*="sponsor"],
-html.hsbuddy-enhanced [class*="patreon"],
-html.hsbuddy-enhanced [class*="kofi"],
-html.hsbuddy-enhanced [class*="cookie-banner"],
-html.hsbuddy-enhanced [class*="consent-banner"],
-html.hsbuddy-enhanced iframe[src*="doubleclick"],
-html.hsbuddy-enhanced iframe[src*="googlesyndication"],
-html.hsbuddy-enhanced iframe[src*="adnxs"],
-html.hsbuddy-enhanced footer {
+html.hearthlens-enhanced ins.adsbygoogle,
+html.hearthlens-enhanced [id*="google_ads"],
+html.hearthlens-enhanced [id*="ad-slot"],
+html.hearthlens-enhanced [id*="ad_slot"],
+html.hearthlens-enhanced [id*="nitropay"],
+html.hearthlens-enhanced [class*="ad-container"],
+html.hearthlens-enhanced [class*="ad-banner"],
+html.hearthlens-enhanced [class*="ad-wrapper"],
+html.hearthlens-enhanced [class*="nitro-ad"],
+html.hearthlens-enhanced [class*="sponsor"],
+html.hearthlens-enhanced [class*="patreon"],
+html.hearthlens-enhanced [class*="kofi"],
+html.hearthlens-enhanced [class*="cookie-banner"],
+html.hearthlens-enhanced [class*="consent-banner"],
+html.hearthlens-enhanced iframe[src*="doubleclick"],
+html.hearthlens-enhanced iframe[src*="googlesyndication"],
+html.hearthlens-enhanced iframe[src*="adnxs"],
+html.hearthlens-enhanced footer {
   display: none !important;
 }
