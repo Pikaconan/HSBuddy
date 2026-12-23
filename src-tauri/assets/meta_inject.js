@@ -25,7 +25,7 @@
   const INJECTED_CSS = __HEARTHLENS_INJECTED_CSS__;
   let rawCardDict = __HEARTHLENS_CARD_DICT__ || {};
 
-  const CFG_STORAGE_KEY = "__hsb_meta_cfg_v1";
+  const CFG_STORAGE_KEY = "__hearthlens_meta_cfg_v1";
   const cfg = { ...INITIAL_CFG };
 
   function cachedConfig() {

@@ -15,7 +15,7 @@
   window.__HEARTHLENS_NEWS_LOADED__ = true;
 
   const INITIAL_CFG = __HEARTHLENS_NEWS_CONFIG__;
-  const CFG_STORAGE_KEY = "__hsb_news_dark_cfg_v2";
+  const CFG_STORAGE_KEY = "__hearthlens_news_dark_cfg_v2";
   let persistedCfg = null;
   try {
     const raw = window.sessionStorage && window.sessionStorage.getItem(CFG_STORAGE_KEY);
@@ -40,35 +40,35 @@
   const DARK_STYLE_ID = "hearthlens-news-dark-style";
   const DARK_STYLE_CSS = [
     // NOTE: Pre-filter background MUST be #ffffff so `invert(0.90)` maps it to sleek dark #1a1a1a.
-    'html[data-hsb-news-dark="1"] {',
+    'html[data-hearthlens-news-dark="1"] {',
     "  background-color: #ffffff !important;",
     "  min-height: 100% !important;",
     "  filter: invert(0.90) hue-rotate(180deg) !important;",
     "  color-scheme: dark !important;",
     "}",
-    'html[data-hsb-news-dark="1"] img,',
-    'html[data-hsb-news-dark="1"] video,',
-    'html[data-hsb-news-dark="1"] picture,',
-    'html[data-hsb-news-dark="1"] canvas,',
-    'html[data-hsb-news-dark="1"] iframe,',
-    'html[data-hsb-news-dark="1"] svg image,',
-    'html[data-hsb-news-dark="1"] [style*="background-image: url"]:empty,',
-    'html[data-hsb-news-dark="1"] [style*="background-image:url"]:empty {',
+    'html[data-hearthlens-news-dark="1"] img,',
+    'html[data-hearthlens-news-dark="1"] video,',
+    'html[data-hearthlens-news-dark="1"] picture,',
+    'html[data-hearthlens-news-dark="1"] canvas,',
+    'html[data-hearthlens-news-dark="1"] iframe,',
+    'html[data-hearthlens-news-dark="1"] svg image,',
+    'html[data-hearthlens-news-dark="1"] [style*="background-image: url"]:empty,',
+    'html[data-hearthlens-news-dark="1"] [style*="background-image:url"]:empty {',
     "  filter: invert(1) hue-rotate(180deg) !important;",
     "}",
-    'html[data-hsb-news-dark="1"] picture img,',
-    'html[data-hsb-news-dark="1"] [style*="background-image: url"] img,',
-    'html[data-hsb-news-dark="1"] [style*="background-image:url"] img {',
+    'html[data-hearthlens-news-dark="1"] picture img,',
+    'html[data-hearthlens-news-dark="1"] [style*="background-image: url"] img,',
+    'html[data-hearthlens-news-dark="1"] [style*="background-image:url"] img {',
     "  filter: none !important;",
     "}",
-    'html[data-hsb-news-dark="1"] ::-webkit-scrollbar {',
+    'html[data-hearthlens-news-dark="1"] ::-webkit-scrollbar {',
     "  width: 8px;",
     "  height: 8px;",
     "}",
-    'html[data-hsb-news-dark="1"] ::-webkit-scrollbar-track {',
+    'html[data-hearthlens-news-dark="1"] ::-webkit-scrollbar-track {',
     "  background: #e8ebf0;",
     "}",
-    'html[data-hsb-news-dark="1"] ::-webkit-scrollbar-thumb {',
+    'html[data-hearthlens-news-dark="1"] ::-webkit-scrollbar-thumb {',
     "  background: #adb5c2;",
     "  border-radius: 9999px;",
     "}",
@@ -112,11 +112,11 @@
       ensureDarkStyle();
       const enable = Boolean(cfg.newsDarkWeb && isEffectiveAppDark());
       if (document.documentElement) {
-        const cur = document.documentElement.getAttribute("data-hsb-news-dark");
+        const cur = document.documentElement.getAttribute("data-hearthlens-news-dark");
         if (enable && cur !== "1") {
-          document.documentElement.setAttribute("data-hsb-news-dark", "1");
+          document.documentElement.setAttribute("data-hearthlens-news-dark", "1");
         } else if (!enable && cur !== null) {
-          document.documentElement.removeAttribute("data-hsb-news-dark");
+          document.documentElement.removeAttribute("data-hearthlens-news-dark");
         }
       }
     } catch (_) {
@@ -304,7 +304,7 @@
         });
         htmlMo.observe(document.documentElement, {
           attributes: true,
-          attributeFilter: ["data-hsb-news-dark"],
+          attributeFilter: ["data-hearthlens-news-dark"],
         });
       }
       if (document.head) {

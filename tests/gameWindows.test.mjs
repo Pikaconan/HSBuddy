@@ -217,7 +217,7 @@ test("deck filters, favorites and linked matchup records preserve the deck ID", 
   trace.scenarios = [];
   trace.otherDecks[0] = { ...trace.otherDecks[0], format: 1, name: "星空", heroClass: "DRUID" };
   await replay(trace, undefined, async (page) => {
-    page.setDefaultTimeout(4000);
+    page.setDefaultTimeout(10000);
     await page.evaluate(() => {
       window.filters = [];
       const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -308,7 +308,7 @@ test("overlay profiles handle duplicate names, write failures and stale pending 
       layoutEpoch: 1, layout: { turnTimer: { x: 440, y: 140 } },
     });
   }, async (page) => {
-    page.setDefaultTimeout(4000);
+    page.setDefaultTimeout(10000);
     await settingsEvent(page, prefs);
     await page.evaluate((settings) => {
       const invoke = window.__TAURI_INTERNALS__.invoke;

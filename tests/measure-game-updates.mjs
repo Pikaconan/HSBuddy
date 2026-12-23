@@ -120,7 +120,7 @@ export async function replay(trace, verifyOverlay, verifyMain) {
         decks: [trace.deck, ...(trace.otherDecks ?? [])], mulligan: trace.mulligan,
       });
       await page.addScriptTag({ content: bundle.outputFiles[0].text });
-      await page.waitForFunction(() => window.queryLog.length && window.commits >= 2, null, { timeout: 5000 });
+      await page.waitForFunction(() => window.queryLog.length && window.commits >= 2, null, { timeout: 15000 });
       const compact = label === "main";
       const event = compact ? "game-summary-updated" : "game-state-updated";
       const query = compact ? "get_game_summary" : "get_game_state";

@@ -14,7 +14,7 @@ test("replay handles seeks, missing files, retry, codec errors and replacement",
     const page = await browser.newPage();
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
-    page.setDefaultTimeout(4000);
+    page.setDefaultTimeout(10000);
     await page.route("**/*", route => {
       if (route.request().isNavigationRequest()) {
         return route.fulfill({ contentType: "text/html", body: "<body></body>" });

@@ -33,7 +33,7 @@ description: >-
 
 若本版本包含用户可见的新增功能、交互变更或目录/数据路径变化，**必须同步更新以下两份对外展示文档**（同时严守 `AGENTS.md` 红线）：
 1. `README.md`：更新核心功能说明、目录结构、数据目录与致谢；保持联系邮箱为纯文本 `pikaconan@qq.com`（不添加 `mailto:` 前缀）。
-2. `hearthlens.html`：同步更新落地页 Hero 简介、核心亮点/生态卡片与交互描述（推送后由 `pages.yml` 自动部署，并保留 `_site/hsbuddy.html` 兼容副本）；不添加「发送邮件」按钮，页脚不展示 QQ 群与邮箱。
+2. `hearthlens.html`：同步更新落地页 Hero 简介、核心亮点/生态卡片与交互描述（推送后由 `pages.yml` 自动部署）；不添加「发送邮件」按钮，页脚不展示 QQ 群与邮箱。
 
 ## 3. 发版前本地校验
 1. 注入脚本语法校验：`npm.cmd run check:inject`

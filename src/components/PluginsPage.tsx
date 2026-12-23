@@ -632,7 +632,7 @@ export const PluginsPage: React.FC<PluginsPageProps> = ({
                       value={pythonInput}
                       onChange={(e) => setPythonInput(e.target.value)}
                       onBlur={() => void handleSavePaths()}
-                      placeholder="例如：C:\Users\你\miniconda3\envs\hp\python.exe"
+                      placeholder="例如：D:\Miniconda3\envs\hp\python.exe"
                       className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
                     />
                     <button

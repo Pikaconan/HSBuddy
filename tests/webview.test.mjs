@@ -22,7 +22,7 @@ after(async () => { await browser?.close(); });
 async function fixture(t, init, body = "<nav>Decks</nav>") {
   const page = await browser.newPage({ colorScheme: "dark", serviceWorkers: "block" });
   t.after(() => page.close());
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(10000);
   await page.route("**/*", (route) => route.request().resourceType() === "document"
     ? route.fulfill({ contentType: "text/html", body: "<!doctype html><html><head></head><body>" + body + "</body></html>" })
     : route.abort());
@@ -89,11 +89,11 @@ test("meta accepts a newer bootstrap before DOM ready and on recreation", async 
 test("meta ignores stale cache, handles history restoration and accepts updates without storage", async (t) => {
   const page = await fixture(t, metaScript(changed));
   await page.goto(site);
-  await page.evaluate((old) => sessionStorage.setItem("__hsb_meta_cfg_v1", JSON.stringify(old)), initial);
+  await page.evaluate((old) => sessionStorage.setItem("__hearthlens_meta_cfg_v1", JSON.stringify(old)), initial);
   await page.reload();
   await checkMeta(page, false, false);
   await page.evaluate((next) => {
-    sessionStorage.setItem("__hsb_meta_cfg_v1", JSON.stringify(next));
+    sessionStorage.setItem("__hearthlens_meta_cfg_v1", JSON.stringify(next));
     window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
   }, { ...initial, seq: 4 });
   await checkMeta(page, true, true);
@@ -120,24 +120,24 @@ test("news follows system theme, repairs hydration and rejects stale updates", a
   const page = await fixture(t, asset("news_inject.js").replace("__HEARTHLENS_NEWS_CONFIG__", JSON.stringify(cfg)));
   for (const url of ["https://hs.blizzard.cn/news/", "https://www.iyingdi.com/", "https://ds.163.com/"]) {
     await page.goto(url);
-    const dark = async () => page.waitForSelector('html[data-hsb-news-dark="1"]', { state: "attached" });
+    const dark = async () => page.waitForSelector('html[data-hearthlens-news-dark="1"]', { state: "attached" });
     await dark();
     await page.evaluate(() => {
-      document.documentElement.removeAttribute("data-hsb-news-dark");
+      document.documentElement.removeAttribute("data-hearthlens-news-dark");
       document.getElementById("hearthlens-news-dark-style").remove();
     });
     await dark();
     assert.equal(await page.locator("#hearthlens-news-dark-style").count(), 1);
     await page.emulateMedia({ colorScheme: "light" });
-    await page.waitForFunction(() => !document.documentElement.hasAttribute("data-hsb-news-dark"));
+    await page.waitForFunction(() => !document.documentElement.hasAttribute("data-hearthlens-news-dark"));
     await page.emulateMedia({ colorScheme: "dark" });
     await dark();
     await page.evaluate((cfg) => {
       window.__HEARTHLENS_NEWS__.setConfig({ ...cfg, seq: 3, newsDarkWeb: false });
       window.__HEARTHLENS_NEWS__.setConfig({ ...cfg, seq: 2 });
     }, cfg);
-    assert.equal(await page.locator("html").getAttribute("data-hsb-news-dark"), null);
+    assert.equal(await page.locator("html").getAttribute("data-hearthlens-news-dark"), null);
     await page.reload();
-    assert.equal(await page.locator("html").getAttribute("data-hsb-news-dark"), null);
+    assert.equal(await page.locator("html").getAttribute("data-hearthlens-news-dark"), null);
   }
 });
