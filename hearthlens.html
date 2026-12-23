@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>HearthLens（炉镜）— 为炉石传说打造的现代轻量化记牌器</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJiIiB4MT0iMCIgeTE9IjAiIHgyPSI2NCIgeTI9IjY0IiBncmFkaWVudFVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHN0b3Agc3RvcC1jb2xvcj0iIzJhM2E1MiIvPjxzdG9wIG9mZnNldD0iLjUyIiBzdG9wLWNvbG9yPSIjMTcyMjM1Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMGExMDFkIi8+PC9saW5lYXJHcmFkaWVudD48bGluZWFyR3JhZGllbnQgaWQ9InIiIHgxPSIxNyIgeTE9IjE3IiB4Mj0iNDciIHkyPSI0NyIgZ3JhZGllbnRVbml0cz0idXNlclNwYWNlT25Vc2UiPjxzdG9wIHN0b3AtY29sb3I9IiNmMmY5ZmYiLz48c3RvcCBvZmZzZXQ9Ii41IiBzdG9wLWNvbG9yPSIjNzg5N2I5Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZTVmM2ZmIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9InVybCgjYikiLz48cmVjdCB4PSIxNi4yIiB5PSI5LjQiIHdpZHRoPSIzMS42IiBoZWlnaHQ9IjQ1LjIiIHJ4PSI1LjQiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2NmZTRmYSIgc3Ryb2tlLW9wYWNpdHk9Ii40NSIgc3Ryb2tlLXdpZHRoPSIxLjgiLz48Y2lyY2xlIGN4PSIzMiIgY3k9IjMyIiByPSIxNS45IiBmaWxsPSJub25lIiBzdHJva2U9InVybCgjcikiIHN0cm9rZS13aWR0aD0iMy42Ii8+PGNpcmNsZSBjeD0iMzIiIGN5PSIzMiIgcj0iMTQiIGZpbGw9IiMwZDE4MjkiLz48cG9seWdvbiBwb2ludHM9IjMyLDIxIDI0LjQsMzIuMyAzMiwzMi4zIiBmaWxsPSIjZGZmNmZmIi8+PHBvbHlnb24gcG9pbnRzPSIzMiwyMSAzOS42LDMyLjMgMzIsMzIuMyIgZmlsbD0iIzdkZDNmYyIvPjxwb2x5Z29uIHBvaW50cz0iMjQuNCwzMi4zIDMyLDQzLjQgMzIsMzIuMyIgZmlsbD0iIzM4YmRmOCIvPjxwb2x5Z29uIHBvaW50cz0iMzkuNiwzMi4zIDMyLDQzLjQgMzIsMzIuMyIgZmlsbD0iIzI1NjNlYiIvPjxwYXRoIGQ9Ik0yNC42IDMyLjNIMzkuNCIgc3Ryb2tlPSIjZjBmYmZmIiBzdHJva2Utd2lkdGg9Ii45Ii8+PC9zdmc+" />
   <style>
     :root {
       --bg: #f5f5f7;
@@ -24,8 +25,6 @@
       --pill-text: #0066cc;
       --hero-grad: radial-gradient(80% 60% at 50% 0%, rgba(0, 113, 227, 0.11), transparent 70%),
                    radial-gradient(60% 50% at 85% 20%, rgba(245, 158, 11, 0.09), transparent 65%);
-      --logo-bg: #1d1d1f;
-      --logo-fg: #f5f5f7;
     }
 
     html[data-theme="dark"] {
@@ -47,8 +46,6 @@
       --pill-text: #64b5ff;
       --hero-grad: radial-gradient(80% 60% at 50% 0%, rgba(41, 151, 255, 0.16), transparent 70%),
                    radial-gradient(60% 50% at 85% 20%, rgba(245, 158, 11, 0.10), transparent 65%);
-      --logo-bg: #f5f5f7;
-      --logo-fg: #1d1d1f;
     }
 
     * {
@@ -123,13 +120,23 @@
       width: 28px;
       height: 28px;
       border-radius: 8px;
-      background: var(--logo-bg);
-      color: var(--logo-fg);
+      background: linear-gradient(145deg, #2a3a52 0%, #172235 52%, #0a101d 100%);
       display: flex;
       align-items: center;
       justify-content: center;
-      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
-      transition: background-color 0.25s ease, color 0.25s ease;
+      overflow: hidden;
+      box-shadow: 0 4px 12px rgba(8, 15, 28, 0.24), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+      transition: box-shadow 0.25s ease;
+    }
+
+    html[data-theme="dark"] .brand-icon {
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.18);
+    }
+
+    .brand-icon svg {
+      width: 100%;
+      height: 100%;
+      display: block;
     }
 
     .nav-links {
@@ -808,10 +815,81 @@
     <div class="nav-inner">
       <a href="#hero" class="brand">
         <span class="brand-icon" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-            <rect x="4" y="4.5" width="11.5" height="15" rx="2.6" stroke="currentColor" stroke-width="1.8" opacity="0.45" transform="rotate(-7 9.75 12)"/>
-            <rect x="8.5" y="4.5" width="11.5" height="15" rx="2.6" fill="currentColor"/>
-            <path d="M14.25 8.8L16.35 12L14.25 15.2L12.15 12L14.25 8.8Z" fill="var(--logo-bg)"/>
+          <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="hl-nav-cardStroke" x1="17" y1="10" x2="48" y2="54" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#d7e9ff" stop-opacity="0.55"/>
+                <stop offset="0.5" stop-color="#9db9d8" stop-opacity="0.22"/>
+                <stop offset="1" stop-color="#7ea2c9" stop-opacity="0.38"/>
+              </linearGradient>
+              <linearGradient id="hl-nav-cardFill" x1="32" y1="9" x2="32" y2="55" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#9dc4f0" stop-opacity="0.12"/>
+                <stop offset="0.55" stop-color="#0f1a2c" stop-opacity="0.05"/>
+                <stop offset="1" stop-color="#050a13" stop-opacity="0.25"/>
+              </linearGradient>
+              <linearGradient id="hl-nav-lensRing" x1="17" y1="17" x2="47" y2="47" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#f2f9ff" stop-opacity="0.95"/>
+                <stop offset="0.24" stop-color="#b9d3ee" stop-opacity="0.78"/>
+                <stop offset="0.5" stop-color="#7897b9" stop-opacity="0.55"/>
+                <stop offset="0.72" stop-color="#a9c8e8" stop-opacity="0.72"/>
+                <stop offset="1" stop-color="#e5f3ff" stop-opacity="0.9"/>
+              </linearGradient>
+              <radialGradient id="hl-nav-lensInner" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(32 32) rotate(90) scale(15)">
+                <stop stop-color="#0c1626" stop-opacity="0.96"/>
+                <stop offset="0.62" stop-color="#101c30" stop-opacity="0.9"/>
+                <stop offset="1" stop-color="#1a2c47" stop-opacity="0.86"/>
+              </radialGradient>
+              <linearGradient id="hl-nav-lensSheen" x1="22" y1="18" x2="38" y2="27" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#ffffff" stop-opacity="0.62"/>
+                <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+              </linearGradient>
+              <radialGradient id="hl-nav-glow" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(32 32.5) rotate(90) scale(17.5)">
+                <stop stop-color="#38bdf8" stop-opacity="0.5"/>
+                <stop offset="0.55" stop-color="#2563eb" stop-opacity="0.2"/>
+                <stop offset="1" stop-color="#1d4ed8" stop-opacity="0"/>
+              </radialGradient>
+              <linearGradient id="hl-nav-facetTL" x1="32" y1="21" x2="24" y2="33" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#dff6ff"/>
+                <stop offset="0.55" stop-color="#8fdcff"/>
+                <stop offset="1" stop-color="#38bdf8"/>
+              </linearGradient>
+              <linearGradient id="hl-nav-facetTR" x1="32" y1="21" x2="40" y2="33" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#c3ecff"/>
+                <stop offset="0.55" stop-color="#5bc7fb"/>
+                <stop offset="1" stop-color="#2b8fe6"/>
+              </linearGradient>
+              <linearGradient id="hl-nav-facetBL" x1="24" y1="32" x2="32" y2="43" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#7dd3fc"/>
+                <stop offset="0.55" stop-color="#38bdf8"/>
+                <stop offset="1" stop-color="#1d6fe0"/>
+              </linearGradient>
+              <linearGradient id="hl-nav-facetBR" x1="40" y1="32" x2="32" y2="43" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#60c8ff"/>
+                <stop offset="0.55" stop-color="#2f9bf0"/>
+                <stop offset="1" stop-color="#2563eb"/>
+              </linearGradient>
+              <linearGradient id="hl-nav-refraction" x1="24" y1="32.3" x2="40" y2="32.3" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#ffffff" stop-opacity="0.2"/>
+                <stop offset="0.5" stop-color="#f0fbff" stop-opacity="0.95"/>
+                <stop offset="1" stop-color="#bae6fd" stop-opacity="0.35"/>
+              </linearGradient>
+            </defs>
+            <rect x="16.2" y="9.4" width="31.6" height="45.2" rx="5.4" fill="url(#hl-nav-cardFill)" stroke="url(#hl-nav-cardStroke)" stroke-width="1.7"/>
+            <rect x="18.3" y="11.5" width="27.4" height="41" rx="3.8" stroke="#cfe4fa" stroke-opacity="0.14" stroke-width="0.8"/>
+            <circle cx="32" cy="32.5" r="17.5" fill="url(#hl-nav-glow)"/>
+            <circle cx="32" cy="32" r="15.9" stroke="url(#hl-nav-lensRing)" stroke-width="3.6"/>
+            <circle cx="32" cy="32" r="14.1" fill="url(#hl-nav-lensInner)" stroke="#0a1220" stroke-opacity="0.65" stroke-width="0.7"/>
+            <circle cx="32" cy="32" r="17.7" stroke="#eaf5ff" stroke-opacity="0.28" stroke-width="0.6"/>
+            <path d="M21.8 21.6A14.9 14.9 0 0 1 39.8 20.2" stroke="url(#hl-nav-lensSheen)" stroke-width="1.15" stroke-linecap="round"/>
+            <path d="M44.6 40.8A14.9 14.9 0 0 1 27.4 44.6" stroke="#dff2ff" stroke-opacity="0.26" stroke-width="0.8" stroke-linecap="round"/>
+            <polygon points="32,21.1 24.4,32.3 32,32.3" fill="url(#hl-nav-facetTL)"/>
+            <polygon points="32,21.1 39.6,32.3 32,32.3" fill="url(#hl-nav-facetTR)"/>
+            <polygon points="24.4,32.3 32,43.4 32,32.3" fill="url(#hl-nav-facetBL)"/>
+            <polygon points="39.6,32.3 32,43.4 32,32.3" fill="url(#hl-nav-facetBR)"/>
+            <path d="M32 21.1V43.4M24.4 32.3H39.6" stroke="#e8f8ff" stroke-opacity="0.38" stroke-width="0.35"/>
+            <polygon points="32,21.1 24.4,32.3 32,43.4 39.6,32.3" stroke="#eaf8ff" stroke-opacity="0.55" stroke-width="0.45" stroke-linejoin="round"/>
+            <path d="M24.6 32.3H39.4" stroke="url(#hl-nav-refraction)" stroke-width="0.85" stroke-linecap="round"/>
+            <path d="M29.6 23.6L31.2 26.2" stroke="#ffffff" stroke-opacity="0.7" stroke-width="0.55" stroke-linecap="round"/>
           </svg>
         </span>
         <span>HearthLens 炉镜</span>
@@ -929,16 +1007,16 @@
 
         <div class="card col-6">
           <div class="card-badge">04 · 标准机制计数器 × 动态回合计时</div>
-          <h3>竖向双列整合，克苏恩、兆示与减费精准同步。</h3>
+          <h3>30+ 项动态计数器，按需显隐并支持回溯还原。</h3>
           <p>
-            将换牌（75s）与动态回合倒计时（45/55/75s 及烧绳警示）与机制计数器融为一体，按「我方 / 敌方」紧凑分列向下排布。
-            原生支持<strong>克苏恩 4 项技能及效果说明</strong>、<strong>兆示（含双倍/三倍战吼）</strong>、<strong>死亡之翼减费实时校准</strong>、<strong>灌注</strong>、<strong>延系提醒</strong>、<strong>亚煞极随从法力</strong>与<strong>疲劳伤害</strong>。
+            将换牌（75s）与动态回合倒计时（45/55/75s 及烧绳警示）与 <strong>30+ 项动态对局计数器</strong>融为一体，按「我方 / 敌方」紧凑分列向下排布，支持按需显隐、延迟弃牌回滚与「回溯」快照完整还原；计数器区域支持限高滚动（兼容锁定穿透滚轮与防双轮）。
+            原生覆盖<strong>古神恩佐斯</strong>、<strong>死亡骑士体系</strong>、<strong>通用机制与奇闻/光环</strong>、<strong>2025 迅猛龙年</strong>与<strong>2026 圣甲虫年</strong>，以及克苏恩 4 项技能、兆示（含双倍/三倍战吼）、死亡之翼减费、灌注、延系、亚煞极与疲劳伤害提示。
           </p>
           <div class="feature-pills">
-            <span class="pill">克苏恩 4 技能</span>
-            <span class="pill">兆示 &amp; 死亡之翼减费</span>
-            <span class="pill">灌注 / 延系 / 亚煞极</span>
-            <span class="pill">疲劳伤害预警</span>
+            <span class="pill">30+ 项机制计数</span>
+            <span class="pill">古神恩佐斯 · 死骑体系</span>
+            <span class="pill">迅猛龙年 · 圣甲虫年</span>
+            <span class="pill">回溯还原 &amp; 限高滚动</span>
           </div>
         </div>
 
