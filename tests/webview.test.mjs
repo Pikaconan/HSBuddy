@@ -1,143 +1,133 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { after, before, test } from "node:test";
-import { chromium } from "playwright-core";
+import test from "node:test";
+import {
+  DEFAULT_META_API_BASE_URL,
+  DEFAULT_META_SLICES,
+  buildMetaSlicePath,
+  findSliceForFilters,
+  formatLabel,
+  isCacheDayFresh,
+  isValidSliceKey,
+  logicalDayKey,
+  pickSliceFor,
+  rankLabel,
+  resolveMetaApiBaseUrl,
+  resolveMetaSlices,
+  slicesForKind,
+  validateMetaApiBaseUrl,
+} from "../src/lib/metaCloud.ts";
 
-const asset = (file) => readFileSync(new URL("../src-tauri/assets/" + file, import.meta.url), "utf8");
-const metaScript = (cfg) => asset("meta_inject.js")
-  .replace("__HEARTHLENS_INITIAL_CONFIG__", JSON.stringify(cfg))
-  .replace("__HEARTHLENS_INJECTED_CSS__", JSON.stringify(asset("meta_inject.css")))
-  .replace("__HEARTHLENS_CARD_DICT__", "{}");
-const initial = { seq: 1, enhancedStyle: true, translateZh: true };
-const changed = { seq: 3, enhancedStyle: false, translateZh: false };
-const site = "https://www.hsguru.com/";
-let browser;
-
-before(async () => {
-  browser = await chromium.launch({ channel: process.env.HEARTHLENS_TEST_BROWSER || process.env.HSBUDDY_TEST_BROWSER || "chrome" });
-});
-after(async () => { await browser?.close(); });
-
-// Only synthetic HTML is served. No requests reach the sites or a user profile.
-async function fixture(t, init, body = "<nav>Decks</nav>") {
-  const page = await browser.newPage({ colorScheme: "dark", serviceWorkers: "block" });
-  t.after(() => page.close());
-  page.setDefaultTimeout(10000);
-  await page.route("**/*", (route) => route.request().resourceType() === "document"
-    ? route.fulfill({ contentType: "text/html", body: "<!doctype html><html><head></head><body>" + body + "</body></html>" })
-    : route.abort());
-  // Tauri normally consumes the custom protocol without navigating the page.
-  const content = init.replaceAll("window.location.href =", "window.lastHostMessage =");
-  await page.addInitScript({ content });
-  return page;
-}
-
-const configure = (page, cfg) => page.evaluate((next) => window.__HEARTHLENS_META__.setConfig(next), cfg);
-async function checkMeta(page, enhanced, translated) {
-  assert.deepEqual(await page.evaluate(() => [
-    document.documentElement.classList.contains("hearthlens-enhanced"),
-    document.querySelector("nav").textContent,
-    document.querySelectorAll("#hearthlens-meta-style").length,
-  ]), [enhanced, translated ? "卡组榜" : "Decks", 1]);
-}
-
-test("meta keeps the latest settings across reload, back and forward", async (t) => {
-  const page = await fixture(t, metaScript(initial));
-  await page.goto(site);
-  await checkMeta(page, true, true);
-  await configure(page, changed);
-  await checkMeta(page, false, false);
-  await page.reload();
-  await checkMeta(page, false, false);
-  await page.goto(site + "decks");
-  await configure(page, { ...changed, seq: 4, translateZh: true });
-  await page.goBack();
-  await checkMeta(page, false, true);
-  await page.goForward();
-  await checkMeta(page, false, true);
+test("meta logical day switches at 08:00 UTC+8", () => {
+  const before = Date.parse("2026-12-24T07:59:59+08:00") / 1000;
+  const atBoundary = Date.parse("2026-12-24T08:00:00+08:00") / 1000;
+  const after = Date.parse("2026-12-24T23:59:59+08:00") / 1000;
+  assert.equal(logicalDayKey(before), "2026-12-23");
+  assert.equal(logicalDayKey(atBoundary), "2026-12-24");
+  assert.equal(logicalDayKey(after), "2026-12-24");
+  assert.equal(isCacheDayFresh("2026-12-23", before), true);
+  assert.equal(isCacheDayFresh("2026-12-23", atBoundary), false);
+  assert.equal(isCacheDayFresh("2026-12-24", atBoundary), true);
 });
 
-test("meta rejects late settings, restores removed CSS and resyncs after navigation", async (t) => {
-  const page = await fixture(t, metaScript(initial));
-  await page.goto(site);
-  await configure(page, changed);
-  await configure(page, { ...initial, seq: 2 });
-  await checkMeta(page, false, false);
-  // d0nkey uses separate sessionStorage. Emulate the native finished-load update.
-  await page.goto("https://www.d0nkey.top/decks");
-  await configure(page, { ...changed, seq: 5, enhancedStyle: true });
-  await checkMeta(page, true, false);
-  await page.evaluate(() => {
-    document.getElementById("hearthlens-meta-style").remove();
-    document.documentElement.classList.remove("hearthlens-enhanced");
-  });
-  await page.waitForFunction(() => document.getElementById("hearthlens-meta-style"));
-  await checkMeta(page, true, false);
+test("official meta cloud default domain and dev env override resolution", () => {
+  assert.equal(
+    DEFAULT_META_API_BASE_URL,
+    "https://hearthlens-data.952716224.workers.dev"
+  );
+  assert.equal(resolveMetaApiBaseUrl(), DEFAULT_META_API_BASE_URL);
+  assert.equal(
+    resolveMetaApiBaseUrl("https://env-override.example.com/"),
+    "https://env-override.example.com"
+  );
+  assert.throws(() => resolveMetaApiBaseUrl("http://evil.example"));
 });
 
-test("meta accepts a newer bootstrap before DOM ready and on recreation", async (t) => {
-  const page = await fixture(t, metaScript(initial) + "\n" + metaScript(changed));
-  await page.goto(site);
-  await checkMeta(page, false, false);
-  await configure(page, { ...initial, seq: 6 });
-  await page.close();
-  const rebuilt = await fixture(t, metaScript({ ...changed, seq: 7 }));
-  await rebuilt.goto(site);
-  await checkMeta(rebuilt, false, false);
-});
+test("meta cloud base URL validation enforces https and local dev exceptions", () => {
+  assert.equal(validateMetaApiBaseUrl(""), "");
+  assert.equal(
+    validateMetaApiBaseUrl("https://hearthlens-data.example.workers.dev///"),
+    "https://hearthlens-data.example.workers.dev"
+  );
+  assert.equal(
+    validateMetaApiBaseUrl("https://meta.example.com/api/"),
+    "https://meta.example.com/api"
+  );
+  assert.equal(validateMetaApiBaseUrl("http://127.0.0.1:8787/"), "http://127.0.0.1:8787");
+  assert.equal(validateMetaApiBaseUrl("http://localhost:8787"), "http://localhost:8787");
 
-test("meta ignores stale cache, handles history restoration and accepts updates without storage", async (t) => {
-  const page = await fixture(t, metaScript(changed));
-  await page.goto(site);
-  await page.evaluate((old) => sessionStorage.setItem("__hearthlens_meta_cfg_v1", JSON.stringify(old)), initial);
-  await page.reload();
-  await checkMeta(page, false, false);
-  await page.evaluate((next) => {
-    sessionStorage.setItem("__hearthlens_meta_cfg_v1", JSON.stringify(next));
-    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
-  }, { ...initial, seq: 4 });
-  await checkMeta(page, true, true);
-  await page.evaluate(() => {
-    Object.defineProperty(window, "sessionStorage", { get() { throw new Error("disabled"); } });
-    document.documentElement.classList.remove("hearthlens-enhanced");
-  });
-  await page.waitForFunction(() => document.documentElement.classList.contains("hearthlens-enhanced"));
-  await configure(page, { ...changed, seq: 5 });
-  await checkMeta(page, false, false);
-});
-
-test("meta stays passive on a verification page and outside the supported origins", async (t) => {
-  const page = await fixture(t, metaScript(initial), '<div id="challenge-form">Fixture</div>');
-  for (const url of [site, "https://example.invalid/", site + "cdn-cgi/fixture"]) {
-    await page.goto(url);
-    assert.equal(await page.evaluate(() => Boolean(window.__HEARTHLENS_META__ ||
-      document.getElementById("hearthlens-meta-style"))), false);
+  for (const bad of [
+    "file:///C:/Windows/notepad.exe",
+    "javascript:alert(1)",
+    "http://example.com",
+    "http://127.0.0.1.evil.example",
+    "https://user:pass@example.com",
+    "https://example.com/?a=1",
+    "https://example.com/#frag",
+    " https://example.com",
+    "https://example.com/a b",
+    "https://example.com/%2e%2e/evil",
+    "https://fixture.invalid/prefix/../other",
+    "https://fixture.invalid/prefix/./other",
+    "https:fixture.invalid",
+    "https://fixture.invalid\\evil",
+    "not-a-url",
+  ]) {
+    assert.throws(() => validateMetaApiBaseUrl(bad), /./, `must reject ${JSON.stringify(bad)}`);
   }
 });
 
-test("news follows system theme, repairs hydration and rejects stale updates", async (t) => {
-  const cfg = { seq: 1, themeMode: "system", appIsDark: null, newsDarkWeb: true };
-  const page = await fixture(t, asset("news_inject.js").replace("__HEARTHLENS_NEWS_CONFIG__", JSON.stringify(cfg)));
-  for (const url of ["https://hs.blizzard.cn/news/", "https://www.iyingdi.com/", "https://ds.163.com/"]) {
-    await page.goto(url);
-    const dark = async () => page.waitForSelector('html[data-hearthlens-news-dark="1"]', { state: "attached" });
-    await dark();
-    await page.evaluate(() => {
-      document.documentElement.removeAttribute("data-hearthlens-news-dark");
-      document.getElementById("hearthlens-news-dark-style").remove();
-    });
-    await dark();
-    assert.equal(await page.locator("#hearthlens-news-dark-style").count(), 1);
-    await page.emulateMedia({ colorScheme: "light" });
-    await page.waitForFunction(() => !document.documentElement.hasAttribute("data-hearthlens-news-dark"));
-    await page.emulateMedia({ colorScheme: "dark" });
-    await dark();
-    await page.evaluate((cfg) => {
-      window.__HEARTHLENS_NEWS__.setConfig({ ...cfg, seq: 3, newsDarkWeb: false });
-      window.__HEARTHLENS_NEWS__.setConfig({ ...cfg, seq: 2 });
-    }, cfg);
-    assert.equal(await page.locator("html").getAttribute("data-hearthlens-news-dark"), null);
-    await page.reload();
-    assert.equal(await page.locator("html").getAttribute("data-hearthlens-news-dark"), null);
-  }
+test("meta slice catalog defaults cover the six core cloud slices", () => {
+  assert.equal(DEFAULT_META_SLICES.length, 6);
+  const keys = DEFAULT_META_SLICES.map((s) => s.key);
+  assert.deepEqual(keys, [
+    "standard_d5l_3d_decks",
+    "standard_d5l_3d_meta",
+    "standard_top1k_3d_decks",
+    "standard_top1k_3d_meta",
+    "wild_d5l_3d_decks",
+    "wild_d5l_3d_meta",
+  ]);
+  const resolved = resolveMetaSlices(null);
+  assert.equal(resolved.length, 6);
+  assert.equal(slicesForKind(resolved, "decks").length, 3);
+  assert.equal(slicesForKind(resolved, "meta").length, 3);
+  assert.equal(formatLabel(2), "标准");
+  assert.equal(formatLabel(1), "狂野");
+  assert.equal(rankLabel("d5l"), "钻五至传说");
+  assert.equal(rankLabel("top1k"), "传说前 1000");
+  assert.equal(buildMetaSlicePath("standard_d5l_3d_decks"), "/v1/snapshots/standard_d5l_3d_decks.json");
+  assert.equal(isValidSliceKey("../evil"), false);
+  assert.throws(() => buildMetaSlicePath("../evil"));
+});
+
+test("meta slice selection only exposes slices present in the manifest", () => {
+  const future = [
+    ...DEFAULT_META_SLICES,
+    {
+      key: "standard_top1k_7d_decks",
+      kind: "decks",
+      format: 2,
+      rank: "top1k",
+      period: "7d",
+      count: 30,
+      updatedAt: 123,
+      etag: "x",
+      path: "/v1/snapshots/standard_top1k_7d_decks.json",
+    },
+  ];
+  const resolved = resolveMetaSlices(future);
+  const decks = slicesForKind(resolved, "decks");
+  assert.equal(decks.length, 4);
+  const picked = findSliceForFilters(resolved, "decks", 2, "top1k", "7d");
+  assert.equal(picked?.key, "standard_top1k_7d_decks");
+  assert.equal(findSliceForFilters(resolved, "decks", 2, "top1k", "30d"), null);
+  const fallback = pickSliceFor(resolved, "decks", null, 1);
+  assert.equal(fallback?.key, "wild_d5l_3d_decks");
+
+  // Invalid/poisoned manifest slices are dropped and never become buttons.
+  const dirty = resolveMetaSlices([
+    { key: "../evil", kind: "decks", format: 2, rank: "x", period: "3d", path: "/x" },
+    { key: "ok_meta", kind: "meta", format: 2, rank: "d5l", period: "3d", path: "/v1/snapshots/ok_meta.json" },
+  ]);
+  assert.deepEqual(dirty.map((s) => s.key), ["ok_meta"]);
 });

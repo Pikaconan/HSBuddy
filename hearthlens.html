@@ -921,7 +921,7 @@
       </h1>
       <p>
         HearthLens（炉镜）是一款面向 Windows 平台《炉石传说》的现代开源记牌器。
-        零内存读取、不注入进程，集双向透明记牌、起手留牌建议、全量卡牌图鉴、标准机制计数器、GPU 零拷贝录屏、三源最新资讯、驴子网环境卡组、战网双号切换与可选扩展插件于一身。
+        零内存读取、不注入进程，集双向透明记牌、起手留牌建议、全量卡牌图鉴、标准机制计数器、GPU 零拷贝录屏、驴子网环境卡组、战网双号切换与可选扩展插件于一身。
       </p>
       <div class="hero-cta">
         <a href="https://github.com/Pikaconan/HearthLens/releases" target="_blank" rel="noopener noreferrer" class="btn-primary">下载 Windows 客户端</a>
@@ -956,7 +956,7 @@
         <div class="section-tag">核心亮点</div>
         <h2 class="section-title">为实战打磨的每一处细节。</h2>
         <p class="section-desc">
-          从牌库、坟场、对手已知牌库与起手留牌建议，到标准机制计数、GPU 零拷贝录屏、三源资讯与战网双号切换，一切都以克制优雅的方式呈现。
+          从牌库、坟场、对手已知牌库与起手留牌建议，到标准机制计数、GPU 零拷贝录屏、驴子网环境卡组与战网双号切换，一切都以克制优雅的方式呈现。
         </p>
       </div>
 
@@ -991,17 +991,17 @@
         </div>
 
         <div class="card col-6">
-          <div class="card-badge">03 · 起手留牌建议（HSGuru 实时联动）</div>
+          <div class="card-badge">03 · 起手留牌建议（本地缓存 0ms）</div>
           <h3>换牌阶段 0ms 弹出，分段数据随心切换。</h3>
           <p>
-            对局选牌（Mulligan）阶段自动弹出紧凑型「起手留牌建议」浮窗，直观呈现每张手牌的<strong>起手胜率影响</strong>与<strong>主动留牌影响</strong>（含样本局数），并在后台静默拉取当前对阵职业细分数据；
-            样本稀疏时智能回退原型/全职业统计，卡组库与浮窗均支持一键切换 7 档天梯分段。
+            对局选牌（Mulligan）阶段自动弹出紧凑型「起手留牌建议」浮窗，直接读取本地 SQLite 已缓存数据，直观呈现每张手牌的<strong>起手胜率影响</strong>与<strong>主动留牌影响</strong>（含样本局数）；
+            样本稀疏时智能回退原型/全职业统计，卡组库与浮窗均支持一键切换 7 档天梯分段。云端留牌同步接入中，已缓存数据仍可 0ms 离线查看。
           </p>
           <div class="feature-pills">
             <span class="pill">对局 0ms 缓存秒显</span>
-            <span class="pill">7 档分段实时筛选</span>
+            <span class="pill">7 档分段本地筛选</span>
             <span class="pill">样本量智能兜底</span>
-            <span class="pill">对阵职业细分</span>
+            <span class="pill">本地缓存离线可查</span>
           </div>
         </div>
 
@@ -1262,7 +1262,7 @@
     <div class="container">
       <div class="section-header">
         <div class="section-tag">生态与工具</div>
-        <h2 class="section-title">抄牌、看资讯、切账号与复盘，一站闭环。</h2>
+        <h2 class="section-title">抄牌、看环境卡组、切账号与复盘，一站闭环。</h2>
         <p class="section-desc">
           所有对局数据、录像、卡组与配置 100% 保存在本地，绿色单文件零注册表写入，兼顾赛前备战、赛中辅助与赛后复盘。
         </p>
@@ -1278,18 +1278,18 @@
         </div>
 
         <div class="card col-4">
-          <div class="card-badge">HSGuru 原生中文环境排行</div>
-          <h3>真实胜率直达，卡组库悬停预览。</h3>
+          <div class="card-badge">纯 HTTP 云端环境排行 · 0 内嵌 WebView2</div>
+          <h3>云端轻量直连，逻辑日缓存与离线回退。</h3>
           <p>
-            直接还原驴子网各分段热门卡组与环境排行，支持最低样本过滤与一键复制入库；卡组库内悬停即可预览卡牌立绘效果，并支持代码一键复制与对局中防误切保护。
+            纯 HTTP 直连 Cloudflare Worker + KV 只读 JSON，彻底移除内嵌 WebView2 子进程与广告子帧；支持按 manifest 动态匹配分片、逻辑日持久化缓存、ETag 条件刷新与离线回退，提供全中文卡组榜、环境梯队、最低样本过滤、一键复制入库与卡组库悬停预览。
           </p>
         </div>
 
         <div class="card col-4">
-          <div class="card-badge">三源最新资讯 · 零内存列表</div>
-          <h3>官网、营地与网易大神长文聚合。</h3>
+          <div class="card-badge">关于炉境 · 开源与隐私承诺</div>
+          <h3>动态版本、脱敏诊断与受控外链。</h3>
           <p>
-            纯 HTTP 直连炉石国服官网公告、旅法师营地炉石板块与网易大神「长文推荐」，仅看列表 0 额外浏览器占用；点开文章按需复用共享阅读器，深色模式下自动同步三站深色阅读，离开或对局 2 分钟自动释放内存。
+            独立「关于炉境」页面集中展示动态版本号、纯官方日志与本地离线隐私承诺，支持 QQ 群号与邮箱一键复制、脱敏诊断摘要复制及白名单受控外链，坚持零账号登录、零隐私上报。
           </p>
         </div>
 

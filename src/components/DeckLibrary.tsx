@@ -86,7 +86,6 @@ interface Props {
   deckStats: DeckStatSummary[];
   onSettingsChanged: (s: AppSettings) => void;
   onAnalyze: (deck: Deck) => void;
-  onOpenMeta?: () => void;
   activeDeckId?: string | null;
   inGame?: boolean;
   clipboardPreview?: DecodedDeckPreview | null;
@@ -102,7 +101,6 @@ export const DeckLibrary: React.FC<Props> = ({
   deckStats,
   onSettingsChanged,
   onAnalyze,
-  onOpenMeta,
   activeDeckId,
   inGame = false,
   clipboardPreview,
@@ -354,7 +352,7 @@ export const DeckLibrary: React.FC<Props> = ({
           : "已绑定";
       setMulliganNotice({
         tone: "info",
-        text: `已关联驴子网（${tag}），点击「同步留牌」即可获取数据`,
+        text: `已关联驴子网（${tag}）；云端留牌同步接入中，已缓存数据仍可正常查看。`,
       });
       onDecksChanged();
       refreshMulliganGuides(selectedDeck.id);
@@ -394,7 +392,11 @@ export const DeckLibrary: React.FC<Props> = ({
       onDecksChanged();
       refreshMulliganGuides(selectedDeck.id, mulliganRank);
     } catch (e) {
-      setMulliganNotice({ tone: "error", text: String(e) });
+      const text = String(e);
+      setMulliganNotice({
+        tone: text.includes("云端留牌同步接入中") ? "info" : "error",
+        text,
+      });
     } finally {
       setSyncingMulligan(false);
     }
@@ -885,7 +887,7 @@ export const DeckLibrary: React.FC<Props> = ({
                   </div>
                 ) : (selectedDeck.hsguruDeckId || selectedDeck.hsguruArchetype) ? (
                   <div className="text-[10px] text-[var(--text-tertiary)]">
-                    「{getMulliganRankLabel(mulliganRank)}」暂未缓存，点击「同步留牌」即可获取
+                    「{getMulliganRankLabel(mulliganRank)}」暂未缓存；云端留牌同步接入中，已缓存数据仍可正常查看
                   </div>
                 ) : null}
 
@@ -923,23 +925,12 @@ export const DeckLibrary: React.FC<Props> = ({
                     className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11px] ${
                       mulliganNotice.tone === "error"
                         ? "border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300"
-                        : "border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : mulliganNotice.tone === "info"
+                          ? "border border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                          : "border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                     }`}
                   >
                     <span className="leading-snug flex-1">{mulliganNotice.text}</span>
-                    {mulliganNotice.tone === "error" &&
-                      onOpenMeta &&
-                      (mulliganNotice.text.includes("Cloudflare") ||
-                        mulliganNotice.text.includes("验证") ||
-                        mulliganNotice.text.includes("环境卡组")) && (
-                        <button
-                          type="button"
-                          onClick={onOpenMeta}
-                          className="shrink-0 rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 transition"
-                        >
-                          前往环境卡组
-                        </button>
-                      )}
                     <button
                       type="button"
                       onClick={() => setMulliganNotice(null)}

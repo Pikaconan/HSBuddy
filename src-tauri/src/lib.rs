@@ -16,9 +16,7 @@ pub mod hearthpilot;
 pub mod log_config;
 pub mod log_watcher;
 pub mod meta_browser;
-pub mod meta_script;
 pub mod models;
-pub mod news_browser;
 mod overlay_profiles;
 pub mod overlay_win32;
 pub mod parser;
@@ -318,12 +316,6 @@ pub fn run() {
                     if let Ok(mut hp) = app.state::<AppState>().hearthpilot.lock() {
                         hp.stop(None);
                     }
-                    if let Some(wv) = app.get_webview(meta_browser::META_WEBVIEW_LABEL) {
-                        let _ = wv.close();
-                    }
-                    if let Some(wv) = app.get_webview(news_browser::NEWS_WEBVIEW_LABEL) {
-                        let _ = wv.close();
-                    }
                     if let Some(overlay) = app.get_webview_window("overlay") {
                         let _ = overlay.destroy();
                     }
@@ -379,23 +371,12 @@ pub fn run() {
             commands::cards::get_card_detail,
             commands::diagnostics::get_log_config_status,
             commands::diagnostics::apply_log_config,
-            commands::meta::meta_browser_sync,
-            commands::meta::get_meta_decks,
-            commands::meta::get_meta_tiers,
+            commands::meta::get_meta_cloud_manifest,
+            commands::meta::refresh_meta_cloud_manifest,
+            commands::meta::get_meta_cloud_slice,
+            commands::meta::refresh_meta_cloud_slice,
             commands::meta::meta_copy_deck,
             commands::meta::meta_import_deck,
-            commands::meta::meta_browser_navigate,
-            commands::meta::meta_browser_eval_action,
-            commands::meta::meta_browser_destroy,
-            commands::meta::meta_browser_open_external,
-            commands::meta::meta_browser_status,
-            commands::news::get_news_feed,
-            commands::news::news_browser_sync,
-            commands::news::news_browser_navigate,
-            commands::news::news_browser_eval_action,
-            commands::news::news_browser_destroy,
-            commands::news::news_browser_open_external,
-            commands::news::news_browser_status,
             commands::meta::link_deck_hsguru,
             commands::meta::sync_deck_mulligan,
             commands::meta::set_mulligan_rank,
@@ -427,6 +408,7 @@ pub fn run() {
             commands::plugins::hearthpilot_action,
             commands::plugins::pick_local_path_cmd,
             commands::plugins::open_plugin_url_cmd,
+            commands::plugins::open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HearthLens Tauri application");

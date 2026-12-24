@@ -47,7 +47,6 @@ export const OverlayApp: React.FC = () => {
   const [mulliganRev, setMulliganRev] = useState(0);
   const [mulliganRankMenuOpen, setMulliganRankMenuOpen] = useState(false);
   const [mulliganRefreshNote, setMulliganRefreshNote] = useState<RefreshNote | null>(null);
-  const mulliganLiveAttemptRef = useRef<string | null>(null);
   const mulliganLookupSeqRef = useRef(0);
 
   // Sync overlay theme (defaults to graphite dark; supports independent light or follow-main)
@@ -292,49 +291,6 @@ export const OverlayApp: React.FC = () => {
         setMulliganRefreshNote(null);
         setMulliganRev((v) => v + 1);
       }),
-      events.onMetaCfState((cfActive) => {
-        if (cfActive) {
-          mulliganLiveAttemptRef.current = null;
-          setMulliganRefreshNote({
-            status: "cf_challenge",
-            text: "检测到驴子网触发 Cloudflare 人机验证：请切回 HearthLens 主窗口 → 打开「环境卡组」手动完成验证后，返回游戏即可自动刷新。",
-          });
-        } else {
-          // User completed Cloudflare verification in Meta Browser -> auto-retry Mulligan fetch
-          mulliganLiveAttemptRef.current = null;
-          setMulliganRefreshNote((prev) =>
-            prev && (prev.status === "cf_challenge" || prev.status === "not_ready") ? null : prev
-          );
-          setMulliganRev((v) => v + 1);
-        }
-      }),
-      events.onMulliganRefreshStatus((ev) => {
-        if (ev.status === "success") {
-          setMulliganRefreshNote(null);
-          setMulliganLookup((prev) =>
-            prev ? { ...prev, refreshingMatchup: false, refreshState: "idle", refreshMessage: null } : prev
-          );
-          setMulliganRev((v) => v + 1);
-        } else {
-          // Terminal cf_challenge / not_ready / error state: clear spinner & allow controlled retry
-          mulliganLiveAttemptRef.current = null;
-          setMulliganLookup((prev) =>
-            prev
-              ? { ...prev, refreshingMatchup: false, refreshState: ev.status, refreshMessage: ev.error ?? null }
-              : prev
-          );
-          setMulliganRefreshNote({
-            status: ev.status,
-            text:
-              ev.error ||
-              (ev.status === "cf_challenge"
-                ? "检测到驴子网触发 Cloudflare 人机验证：请切回主窗口 → 打开「环境卡组」完成验证后点此重试"
-                : ev.status === "not_ready"
-                  ? "请先在主窗口打开一次「环境卡组」并完成 Cloudflare 验证，再点此重试"
-                  : "留牌刷新失败，可稍后重试"),
-          });
-        }
-      }),
       events.onCursorPos((cursor) => {
         if (activeDragRef.current) {
           setHovered(null);
@@ -534,7 +490,6 @@ export const OverlayApp: React.FC = () => {
         setMulliganLookup(null);
         setMulliganRefreshNote(null);
         setMulliganRankMenuOpen(false);
-        mulliganLiveAttemptRef.current = null;
       }
       return;
     }
@@ -544,8 +499,6 @@ export const OverlayApp: React.FC = () => {
     const oppClass = state.opponentClass ? state.opponentClass.toUpperCase() : "ALL";
     const formatOverride =
       state.gameFormat === "WILD" ? 1 : state.gameFormat === "STANDARD" ? 2 : null;
-    const reqKey = `${state.activeDeckId}|${formatOverride ?? "auto"}|${mulliganRank}|${coinMode}|${oppClass}`;
-    const shouldAllowLiveFetch = mulliganLiveAttemptRef.current !== reqKey;
     const seq = ++mulliganLookupSeqRef.current;
 
     let active = true;
@@ -555,28 +508,16 @@ export const OverlayApp: React.FC = () => {
         rankBracket: mulliganRank,
         coinMode,
         opponentClass: oppClass,
-        allowLiveFetch: shouldAllowLiveFetch,
       })
       .then((res) => {
         if (!active || seq !== mulliganLookupSeqRef.current) return;
-        // Only mark this reqKey as attempted when a background fetch actually launched
-        if (shouldAllowLiveFetch && res.refreshingMatchup) {
-          mulliganLiveAttemptRef.current = reqKey;
-          setMulliganRefreshNote(null);
-        } else if (
-          res.refreshState === "cf_challenge" ||
-          res.refreshState === "not_ready" ||
-          res.refreshState === "error"
-        ) {
-          mulliganLiveAttemptRef.current = null;
+        if (res.refreshState === "disabled" || res.refreshState === "error") {
           setMulliganRefreshNote({
             status: res.refreshState,
-            text:
-              res.refreshMessage ||
-              (res.refreshState === "cf_challenge"
-                ? "检测到驴子网触发 Cloudflare 人机验证：请切回主窗口打开「环境卡组」完成验证"
-                : "请先在主窗口打开一次「环境卡组」并完成 Cloudflare 验证"),
+            text: res.refreshMessage || "云端留牌同步接入中；已缓存数据仍可正常查看。",
           });
+        } else {
+          setMulliganRefreshNote(null);
         }
         setMulliganLookup(res);
       })
@@ -841,7 +782,6 @@ export const OverlayApp: React.FC = () => {
           handleSelectMulliganRank={handleSelectMulliganRank}
           onToggleMenu={() => setMulliganRankMenuOpen((v) => !v)}
           onRetry={() => {
-            mulliganLiveAttemptRef.current = null;
             setMulliganRefreshNote(null);
             setMulliganRev((v) => v + 1);
           }}

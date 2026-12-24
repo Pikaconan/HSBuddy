@@ -588,13 +588,10 @@ export interface AppSettings {
   showRelatedCards?: boolean;
   showMulliganGuide?: boolean;
   mulliganRank?: MulliganRankBracket;
-  metaLastUrl?: string;
-  metaEnhancedStyle?: boolean;
-  metaTranslateZh?: boolean;
+  metaApiBaseUrl?: string;
   bnetExePath?: string;
   bnetSyncRegion?: boolean;
   bnetMaskEmail?: boolean;
-  newsDarkWeb?: boolean;
   hearthpilotEnabled?: boolean;
   hearthpilotRoot?: string;
   hearthpilotPythonPath?: string;
@@ -610,15 +607,55 @@ export interface MetaActionToast {
   deckName?: string | null;
 }
 
-export interface MetaBrowserStatus {
-  active: boolean;
-  visible: boolean;
-  currentUrl: string;
-  enhancedStyle: boolean;
-  translateZh: boolean;
-  enNameCount: number;
-  cfChallenge?: boolean;
-  extractedCount?: number;
+export interface MetaCloudSlice {
+  key: string;
+  kind: "decks" | "meta" | string;
+  format: number; // 1: Wild, 2: Standard
+  rank: string;
+  period: string;
+  count?: number;
+  updatedAt?: number;
+  etag?: string | null;
+  path: string;
+}
+
+export interface MetaCloudManifest {
+  schemaVersion: number;
+  source: string;
+  dayKey: string;
+  updatedAt: number;
+  slices: MetaCloudSlice[];
+}
+
+export interface MetaManifestResponse {
+  configured: boolean;
+  baseUrl: string;
+  defaultApiBaseUrl: string;
+  logicalDayKey: string;
+  manifest?: MetaCloudManifest | null;
+  fromCache: boolean;
+  stale: boolean;
+  error?: string | null;
+}
+
+export interface MetaSliceResponse {
+  sliceKey: string;
+  kind: "decks" | "meta" | string;
+  format: number;
+  rank: string;
+  period: string;
+  configured: boolean;
+  baseUrl: string;
+  logicalDayKey: string;
+  dayKey?: string | null;
+  updatedAt?: number | null;
+  sourceUrl?: string | null;
+  fromCache: boolean;
+  notModified: boolean;
+  stale: boolean;
+  error?: string | null;
+  decks?: MetaDecksSnapshot | null;
+  tiers?: MetaTierSnapshot | null;
 }
 
 export interface MetaDeckItem {
@@ -634,6 +671,7 @@ export interface MetaDeckItem {
   dustCost: number;
   deckUrl?: string | null;
   hsguruDeckId?: string | null;
+  hsguruArchetype?: string | null;
   totalCards: number;
   manaCurve: number[];
   cards: ResolvedDeckCard[];
@@ -642,7 +680,6 @@ export interface MetaDeckItem {
 
 export interface MetaDecksSnapshot {
   sourceUrl: string;
-  cfChallenge: boolean;
   updatedAt: number;
   decks: MetaDeckItem[];
 }
@@ -663,7 +700,6 @@ export interface MetaArchetypeItem {
 export interface MetaTierSnapshot {
   sourceUrl: string;
   format: number;
-  cfChallenge: boolean;
   updatedAt: number;
   archetypes: MetaArchetypeItem[];
 }
@@ -710,39 +746,8 @@ export interface MulliganLookupResult {
   exactMatch: boolean;
   refreshingMatchup: boolean;
   linkedSourceKey?: string | null;
-  refreshState?: "idle" | "refreshing" | "cf_challenge" | "not_ready" | "error" | string;
+  refreshState?: "idle" | "disabled" | string;
   refreshMessage?: string | null;
-}
-
-export type NewsSourceId = "blizzard" | "iyingdi" | "dashen";
-
-export interface NewsItem {
-  id: string;
-  source: NewsSourceId | string;
-  title: string;
-  summary: string;
-  url: string;
-  coverImage?: string | null;
-  author?: string | null;
-  publishedText?: string | null;
-  publishedAt?: number | null;
-  tags: string[];
-  metrics?: string | null;
-}
-
-export interface NewsFeedSnapshot {
-  source: NewsSourceId | string;
-  sourceUrl: string;
-  fetchMode: "http" | "webview" | "cache" | string;
-  updatedAt: number;
-  items: NewsItem[];
-}
-
-export interface NewsBrowserStatus {
-  active: boolean;
-  visible: boolean;
-  currentUrl: string;
-  pageTitle: string;
 }
 
 export interface BnetRegionInfo {

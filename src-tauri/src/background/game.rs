@@ -10,7 +10,7 @@ use crate::models::Deck;
 use crate::parser::{parse_log_timestamp_secs, parse_power_line, PowerEvent};
 use crate::pending::{flush_pending_matches, submit_match};
 use crate::recording_session::finalize_active_recording;
-use crate::{app_log, news_browser, AppState};
+use crate::{app_log, AppState};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use uuid::Uuid;
@@ -120,9 +120,7 @@ pub(super) fn spawn(app: AppHandle) {
                 }
             }
 
-            let in_game = capture.tick(&state, &app).await;
-            // Auto-release idle news_browser WebView after 2 minutes when hidden or in-game
-            news_browser::tick_idle_release(&app, in_game);
+            let _in_game = capture.tick(&state, &app).await;
 
             tokio::time::sleep(Duration::from_millis(120)).await;
         }

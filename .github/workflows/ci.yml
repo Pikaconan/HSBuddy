@@ -24,7 +24,6 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
       - run: npm.cmd ci
-      - run: npm.cmd run check:inject
       - run: npm.cmd test
       - run: npm.cmd run build
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml

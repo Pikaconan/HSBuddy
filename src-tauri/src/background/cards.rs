@@ -1,5 +1,5 @@
 use crate::card_db::CardDb;
-use crate::{meta_browser, AppState};
+use crate::AppState;
 use tauri::{AppHandle, Emitter, Manager};
 
 pub(super) fn spawn(app_db: AppHandle) {
@@ -34,13 +34,8 @@ pub(super) fn spawn(app_db: AppHandle) {
             // IMPORTANT: fetch HTTP outside the card_db write lock so UI commands never block!
             if !has_en_cache {
                 if let Ok(en_raw) = CardDb::fetch_en_us_cards_json().await {
-                    let built = {
-                        let mut db_guard = state.card_db.write().await;
-                        db_guard.build_en_to_zh_from_en_json(&en_raw).is_ok()
-                    };
-                    if built {
-                        meta_browser::push_card_dict_if_open(&app_db).await;
-                    }
+                    let mut db_guard = state.card_db.write().await;
+                    let _ = db_guard.build_en_to_zh_from_en_json(&en_raw);
                 }
             }
         } else {
@@ -58,7 +53,6 @@ pub(super) fn spawn(app_db: AppHandle) {
                     let _ = app_db.emit("card-db-updated", &status);
                     let _ = app_db.emit("decks-updated", ());
                     state.publish_game(&app_db, &*state.card_db.read().await);
-                    meta_browser::push_card_dict_if_open(&app_db).await;
                 }
             }
         }

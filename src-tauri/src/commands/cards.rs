@@ -3,7 +3,7 @@ use crate::card_browser::{
 };
 use crate::card_db::CardDb;
 use crate::models::{CardDbStatus, CardInfo, DiscoverPoolPreview};
-use crate::{card_browser, discover_pool, meta_browser, related_cards, AppState};
+use crate::{card_browser, discover_pool, related_cards, AppState};
 use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
@@ -36,7 +36,6 @@ pub(crate) async fn sync_card_db(
     let _ = app.emit("card-db-updated", &status);
     let _ = app.emit("decks-updated", ());
     state.publish_game(&app, &*state.card_db.read().await);
-    meta_browser::push_card_dict_if_open(&app).await;
     Ok(status)
 }
 

@@ -2,7 +2,7 @@ use crate::models::{
     AppSettings, BnetAccount, ClassMatchupStat, DailyReportItem, DailyReportOverview, Deck,
     DeckCardEntry, DeckStatSummary, DurationSummary, FormatStatSummary, HourlyStatItem,
     MatchDeckOption, MatchPageResult, MatchQueryFilter, MatchRecord, MatchStatsOverview, MatchupBreakdown,
-    MulliganCardStat, MulliganGuide, NewsFeedSnapshot, NewsItem, RecordingInfo, RecordingListItem,
+    MulliganCardStat, MulliganGuide, RecordingInfo, RecordingListItem,
     SessionSummary, TurnMarker,
 };
 use chrono::{Duration as ChronoDuration, Local, TimeZone, Timelike};
@@ -2187,57 +2187,6 @@ impl Storage {
         Ok(())
     }
 
-    pub fn save_news_feed(&self, snap: &NewsFeedSnapshot) -> Result<(), String> {
-        let items_json = serde_json::to_string(&snap.items).map_err(|e| e.to_string())?;
-        self.conn
-            .execute(
-                "INSERT INTO news_cache (source, source_url, fetch_mode, items_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(source) DO UPDATE SET
-                    source_url = excluded.source_url,
-                    fetch_mode = excluded.fetch_mode,
-                    items_json = excluded.items_json,
-                    updated_at = excluded.updated_at",
-                params![
-                    snap.source.trim().to_ascii_lowercase(),
-                    snap.source_url,
-                    snap.fetch_mode,
-                    items_json,
-                    snap.updated_at,
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn get_news_feed(&self, source: &str) -> Result<Option<NewsFeedSnapshot>, String> {
-        let key = source.trim().to_ascii_lowercase();
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT source, source_url, fetch_mode, items_json, updated_at
-                 FROM news_cache WHERE source = ?1",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt
-            .query_map(params![key], |row| {
-                let items_str: String = row.get(3)?;
-                let items: Vec<NewsItem> = serde_json::from_str(&items_str).unwrap_or_default();
-                Ok(NewsFeedSnapshot {
-                    source: row.get(0)?,
-                    source_url: row.get(1)?,
-                    fetch_mode: row.get(2)?,
-                    updated_at: row.get(4)?,
-                    items,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-        if let Some(row) = rows.next() {
-            Ok(Some(row.map_err(|e| e.to_string())?))
-        } else {
-            Ok(None)
-        }
-    }
 }
 
 #[cfg(test)]

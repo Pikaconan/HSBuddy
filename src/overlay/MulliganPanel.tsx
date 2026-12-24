@@ -1,6 +1,5 @@
 import { useMemo } from "react";
-import { BarChart3, Check, ChevronDown, Globe, RefreshCw } from "lucide-react";
-import { api } from "../lib/tauri";
+import { BarChart3, Check, ChevronDown, Clock, RefreshCw } from "lucide-react";
 import {
   MULLIGAN_RANK_OPTIONS,
   formatGamesCount,
@@ -21,7 +20,7 @@ import { DraggablePanel, type PanelControls } from "./DraggablePanel";
 import { type OverlayTargets } from "./targets";
 
 export interface RefreshNote {
-  status: "cf_challenge" | "not_ready" | "error";
+  status: "disabled" | "error";
   text: string;
 }
 
@@ -57,9 +56,9 @@ export function MulliganPanel({
   const effectiveMulliganNote = useMemo(() => {
     if (mulliganRefreshNote) return mulliganRefreshNote;
     const rs = mulliganLookup?.refreshState;
-    if (rs === "cf_challenge" || rs === "not_ready" || rs === "error") {
+    if (rs === "disabled" || rs === "error") {
       return {
-        status: rs as "cf_challenge" | "not_ready" | "error",
+        status: rs,
         text: mulliganLookup?.refreshMessage || "",
       };
     }
@@ -151,51 +150,37 @@ export function MulliganPanel({
                 同步中
               </span>
             ) : effectiveMulliganNote ? (
-              <button
-                ref={registerInteractiveTarget("mulligan-retry-btn")}
-                type="button"
-                onClick={onRetry}
-                title={effectiveMulliganNote.text}
-                className="inline-flex items-center gap-1 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200 hover:bg-amber-500/30 transition cursor-pointer"
-              >
-                <RefreshCw className="h-2.5 w-2.5" />
-                {effectiveMulliganNote.status === "cf_challenge"
-                  ? "需人机验证·重试"
-                  : effectiveMulliganNote.status === "not_ready"
-                    ? "未验证·重试"
-                    : "刷新失败·重试"}
-              </button>
+              effectiveMulliganNote.status === "disabled" ? (
+                <span
+                  title={effectiveMulliganNote.text}
+                  className="inline-flex items-center gap-1 shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[9px] text-slate-300"
+                >
+                  <Clock className="h-2.5 w-2.5" />
+                  云端同步接入中
+                </span>
+              ) : (
+                <button
+                  ref={registerInteractiveTarget("mulligan-retry-btn")}
+                  type="button"
+                  onClick={onRetry}
+                  title={effectiveMulliganNote.text}
+                  className="inline-flex items-center gap-1 shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200 hover:bg-amber-500/30 transition cursor-pointer"
+                >
+                  <RefreshCw className="h-2.5 w-2.5" />
+                  刷新失败·重试
+                </button>
+              )
             ) : null}
           </div>
         </div>
 
         {inMulliganDecision ? (
           <div className="p-2 space-y-1.5">
-            {effectiveMulliganNote &&
-              (effectiveMulliganNote.status === "cf_challenge" ||
-                effectiveMulliganNote.status === "not_ready") && (
-                <div className="rounded-xl border border-amber-400/35 bg-amber-500/12 px-2.5 py-2 text-[10px] leading-relaxed text-amber-100 space-y-1">
-                  <div className="font-bold text-amber-200">
-                    {effectiveMulliganNote.status === "cf_challenge"
-                      ? "需要手动通过 Cloudflare 人机验证"
-                      : "需先在「环境卡组」完成一次验证"}
-                  </div>
-                  <div className="text-amber-100/90 space-y-0.5">
-                    <div>1. 点击下方按钮前往主窗口「环境卡组」</div>
-                    <div>2. 在页面中完成 Cloudflare 人机验证</div>
-                    <div>3. 完成后切回游戏自动刷新（或点右上角「重试」）</div>
-                  </div>
-                  <button
-                    ref={registerInteractiveTarget("mulligan-open-meta-btn")}
-                    type="button"
-                    onClick={() => void api.openMainTab("meta")}
-                    className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-400/25 border border-amber-300/45 px-2.5 py-1.5 text-[10px] font-bold text-amber-100 hover:bg-amber-400/35 transition cursor-pointer"
-                  >
-                    <Globe className="h-3 w-3 shrink-0" />
-                    一键前往「环境卡组」过验证
-                  </button>
-                </div>
-              )}
+            {effectiveMulliganNote && effectiveMulliganNote.status === "disabled" && (
+              <div className="rounded-xl border border-white/15 bg-white/8 px-2.5 py-2 text-[10px] leading-relaxed text-slate-300">
+                {effectiveMulliganNote.text}
+              </div>
+            )}
             {openingHandCards.length === 0 ? (
               <div className="py-3 text-center text-[11px] text-slate-400">
                 等待读取起手手牌...
@@ -204,11 +189,9 @@ export function MulliganPanel({
               <div className="py-2.5 text-center text-[11px] text-sky-200">
                 {mulliganLookup?.refreshingMatchup
                   ? `正在拉取「${getMulliganRankLabel(mulliganRank)}」留牌数据...`
-                  : effectiveMulliganNote &&
-                      (effectiveMulliganNote.status === "cf_challenge" ||
-                        effectiveMulliganNote.status === "not_ready")
-                    ? `当前「${getMulliganRankLabel(mulliganRank)}」尚无本地缓存，按上方步骤完成验证即可加载`
-                    : `「${getMulliganRankLabel(mulliganRank)}」暂未缓存，可切换其他段位或在卡组库同步`}
+                  : effectiveMulliganNote && effectiveMulliganNote.status === "disabled"
+                    ? `当前「${getMulliganRankLabel(mulliganRank)}」尚无本地缓存，已缓存段位仍可正常查看`
+                    : `「${getMulliganRankLabel(mulliganRank)}」暂未缓存，可切换其他段位或手动绑定驴子网 ID`}
               </div>
             ) : (
               openingHandCards.map((c) => {

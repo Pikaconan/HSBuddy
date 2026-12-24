@@ -1,5 +1,5 @@
 ---
-description: HearthLens project guardrails, Windows/Tauri packaging invariants, Hearthstone Power.log rules, and embedded WebView2 pitfalls.
+description: HearthLens project guardrails, Windows/Tauri packaging invariants, Hearthstone Power.log rules, and meta cloud cache rules.
 ---
 
 # HearthLens（炉镜）项目协作规则
@@ -17,7 +17,7 @@ description: HearthLens project guardrails, Windows/Tauri packaging invariants, 
 
 ## 2. Windows 构建与打包约定
 - **仅打绿色单文件**：当前预览阶段只构建便携式 `hearthlens.exe`（保持 `src-tauri/tauri.conf.json` 中 `bundle.active: false`、`targets: []`，保留 `icon`），不生成 MSI / NSIS 安装包。
-- **Release 资产**：GitHub Release 仅上传 `hearthlens.exe`，不额外附带 `SHA256SUMS.txt` 或手写 SHA-256 校验段（GitHub 原生展示资产 SHA-256）。
+- **Release 资产**：GitHub Release 仅上传带版本号的绿色单文件 `HearthLens-vX.Y.Z.exe`（本地构建输出仍为 `src-tauri/target/release/hearthlens.exe`），不额外附带 `SHA256SUMS.txt` 或手写 SHA-256 校验段（GitHub 原生展示资产 SHA-256）。
 - **工具链**：Windows PowerShell 中调用前端脚本使用 `npm.cmd`；验证 Rust 单元测试始终带 `--locked`（与 CI 一致），修改 `Cargo.toml` 版本号时必须同步更新 `Cargo.lock`。
 
 ## 3. 炉石 `Power.log` 与对局状态机不变量
@@ -27,7 +27,9 @@ description: HearthLens project guardrails, Windows/Tauri packaging invariants, 
 - **对战开始时卡牌**：检测到的敌方「对战开始时」卡牌归入 `opponent_known_deck` 并联动出牌扣除，不泄露在 `opponent_hand` 中。
 - **场攻指示器**：不进行嘲讽判断与标签展示；敌方回合排除本回合刚入场的睡眠随从，并随敌方随从每次攻击（含风怒逐次攻击）动态扣减。
 
-## 4. 嵌入式 WebView2（环境卡组 / 最新资讯）避坑准则
-- **`sync_config` 必须带兜底引导**：Tauri v2 子 WebView 的 `initialization_script` 并非在所有导航/首载时机都可靠先执行，且跨页不会自动刷新配置；`sync_config` 必须采用 `if (window.__HEARTHLENS_*__) { setConfig(...); } else { fallback_boot }` 模式，并配合单调递增 `seq` 防止 `sessionStorage` 旧缓存反盖新配置。
-- **Windows 随系统深色判断**：`set_theme(None)` 下 Tauri/Win32 `window.theme()` 可能误返浅色；`themeMode == "system"` 时后端应向网页传 `appIsDark: null`，交由同环境 WebView2 的 `window.matchMedia('(prefers-color-scheme: dark)')` 判定，与主界面保持一致。
-- **网页反相深色 CSS 约束**：使用 `filter: invert(0.90) hue-rotate(180deg)` 时，`html` 反相前背景必须为 `#ffffff`（而非深色）；背景图二次反相仅作用于 `:empty` 封面节点，避免把包裹正文的容器反相回浅色；需通过 `MutationObserver` 防止 Vue/Nuxt/React Hydration 移除深色属性或 `<style>`。
+## 4. 环境卡组纯 HTTP 云端架构
+- **禁止回退内嵌子 WebView2**：环境卡组必须保持纯 HTTP 直连 HearthLens-Data（Cloudflare Worker + KV）只读 JSON 契约（`/v1/manifest.json` 与 `/v1/snapshots/{sliceKey}.json`），不得重新引入内嵌子 WebView 构建、注入脚本、自定义协议动作或 Cloudflare 验证状态机。
+- **默认数据源与 URL 校验**：正式默认数据源固化 `DEFAULT_META_API_BASE_URL = https://hearthlens-data.952716224.workers.dev`，仅允许 `HEARTHLENS_META_API_URL` 环境变量覆盖（开发调试用）；旧 `settings.meta_api_base_url` 字段保留反序列化兼容但不再生效，避免 UI 入口隐藏后锁死旧地址。URL 仅允许 `https://`（本地开发例外 `http://127.0.0.1` / `http://localhost`），拒绝凭据、查询串/片段、空白控制字符与路径穿越；`sliceKey` 与 manifest `path` 必须经过白名单字符与防穿越校验。
+- **缓存与逻辑日**：缓存目录为 `%LocalAppData%\com.hearthlens.tracker\cache\meta_cloud\`；逻辑日按 UTC+8 每日 08:00 切日；当日缓存优先 0ms 返回，手动刷新发送 `If-None-Match` 并正确处理 `304`；网络失败绝不清空已有缓存，必须回退本地并给出清晰提示。
+- **老设置兼容**：`AppSettings` 移除旧 `meta_last_url` / `meta_enhanced_style` / `meta_translate_zh` 后不得使用 `deny_unknown_fields`，旧库 JSON 中残留的 `metaLastUrl` / `metaEnhancedStyle` / `metaTranslateZh` 等键须静默忽略。
+- **外链白名单**：前端外链统一走受控 `open_external_url` 命令，仅放行已知 HTTPS 目标（GitHub 仓库子路径、HearthstoneJSON、HSGuru 只读页面、HearthPilot），禁止 `window.open` 裸跳转。

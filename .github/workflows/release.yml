@@ -73,7 +73,7 @@ jobs:
           }
 
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
-          $exeDst = "release-assets/hearthlens.exe"
+          $exeDst = "release-assets/HearthLens-$tag.exe"
           Copy-Item -LiteralPath $exeSrc -Destination $exeDst -Force
 
           $sizeMb = [Math]::Round((Get-Item -LiteralPath $exeDst).Length / 1MB, 2)
@@ -110,7 +110,7 @@ jobs:
             "---"
             ""
             "### 下载说明（Windows x64 绿色单文件）"
-            "- **文件**：``hearthlens.exe``（${sizeMb} MiB，下载后双击即可运行，无需安装）"
+            "- **文件**：``HearthLens-${tag}.exe``（${sizeMb} MiB，下载后双击即可运行，无需安装）"
           ) -join "`n"
 
           ($notes + "`n" + $footer) | Set-Content -Encoding UTF8 -LiteralPath "release-notes.md"
@@ -125,4 +125,4 @@ jobs:
           draft: false
           prerelease: ${{ steps.meta.outputs.prerelease }}
           files: |
-            release-assets/hearthlens.exe
+            release-assets/HearthLens-*.exe

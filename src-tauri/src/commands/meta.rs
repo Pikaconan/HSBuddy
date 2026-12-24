@@ -1,42 +1,36 @@
 use crate::models::{
-    AppSettings, Deck, MetaActionToast, MetaBrowserStatus, MetaDecksSnapshot, MetaTierSnapshot,
-    MulliganGuide, MulliganLookupResult,
+    AppSettings, Deck, MetaActionToast, MetaManifestResponse, MetaSliceResponse, MulliganGuide,
+    MulliganLookupResult,
 };
 use crate::{meta_browser, models, AppState};
 use tauri::{AppHandle, Emitter, State};
 
 #[tauri::command]
-pub(crate) async fn meta_browser_sync(
-    visible: bool,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    ensure_loaded: Option<bool>,
+pub(crate) async fn get_meta_cloud_manifest(app: AppHandle) -> Result<MetaManifestResponse, String> {
+    Ok(meta_browser::get_meta_cloud_manifest(&app).await)
+}
+
+#[tauri::command]
+pub(crate) async fn refresh_meta_cloud_manifest(
     app: AppHandle,
-) -> Result<MetaBrowserStatus, String> {
-    meta_browser::sync_meta_webview(
-        &app,
-        visible,
-        x,
-        y,
-        width,
-        height,
-        ensure_loaded.unwrap_or(false),
-    )
-    .await
+) -> Result<MetaManifestResponse, String> {
+    Ok(meta_browser::refresh_meta_cloud_manifest(&app).await)
 }
 
 #[tauri::command]
-pub(crate) async fn get_meta_decks(
-    state: State<'_, AppState>,
-) -> Result<MetaDecksSnapshot, String> {
-    Ok(state.meta_decks.lock().unwrap().clone())
+pub(crate) async fn get_meta_cloud_slice(
+    slice_key: String,
+    app: AppHandle,
+) -> Result<MetaSliceResponse, String> {
+    Ok(meta_browser::get_meta_cloud_slice(&app, &slice_key).await)
 }
 
 #[tauri::command]
-pub(crate) async fn get_meta_tiers(state: State<'_, AppState>) -> Result<MetaTierSnapshot, String> {
-    Ok(state.meta_tiers.lock().unwrap().clone())
+pub(crate) async fn refresh_meta_cloud_slice(
+    slice_key: String,
+    app: AppHandle,
+) -> Result<MetaSliceResponse, String> {
+    Ok(meta_browser::refresh_meta_cloud_slice(&app, &slice_key).await)
 }
 
 #[tauri::command]
@@ -56,37 +50,6 @@ pub(crate) async fn meta_import_deck(
     app: AppHandle,
 ) -> Result<MetaActionToast, String> {
     meta_browser::import_meta_deck(&app, &deck_code, name, set_active.unwrap_or(false)).await
-}
-
-#[tauri::command]
-pub(crate) async fn meta_browser_navigate(
-    url: String,
-    app: AppHandle,
-) -> Result<MetaBrowserStatus, String> {
-    meta_browser::navigate_meta_webview(&app, &url).await
-}
-
-#[tauri::command]
-pub(crate) async fn meta_browser_eval_action(
-    action: String,
-    app: AppHandle,
-) -> Result<MetaBrowserStatus, String> {
-    meta_browser::eval_meta_action(&app, &action).await
-}
-
-#[tauri::command]
-pub(crate) async fn meta_browser_destroy(app: AppHandle) -> Result<MetaBrowserStatus, String> {
-    meta_browser::destroy_meta_webview(&app).await
-}
-
-#[tauri::command]
-pub(crate) async fn meta_browser_open_external(app: AppHandle) -> Result<(), String> {
-    meta_browser::open_meta_external(&app).await
-}
-
-#[tauri::command]
-pub(crate) async fn meta_browser_status(app: AppHandle) -> Result<MetaBrowserStatus, String> {
-    meta_browser::get_status(&app).await
 }
 
 #[tauri::command]
@@ -142,7 +105,6 @@ pub(crate) async fn lookup_mulligan_guide(
     rank_bracket: Option<String>,
     coin_mode: Option<String>,
     opponent_class: Option<String>,
-    allow_live_fetch: Option<bool>,
     app: AppHandle,
 ) -> Result<MulliganLookupResult, String> {
     meta_browser::lookup_mulligan_guide_for_deck(
@@ -152,7 +114,6 @@ pub(crate) async fn lookup_mulligan_guide(
         rank_bracket,
         coin_mode.as_deref().unwrap_or("all"),
         opponent_class.as_deref().unwrap_or("ALL"),
-        allow_live_fetch.unwrap_or(false),
     )
     .await
 }
@@ -188,7 +149,6 @@ pub(crate) async fn list_deck_mulligan_guides(
             )?);
         }
     }
-    // Older cached guides predate the filter used during import.
     for guide in &mut out {
         guide.cards.retain(|row| {
             let info = cards.get_by_dbf(row.dbf_id);

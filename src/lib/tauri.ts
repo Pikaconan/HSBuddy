@@ -29,15 +29,11 @@ import type {
   MatchRecord,
   MatchStatsOverview,
   MetaActionToast,
-  MetaBrowserStatus,
-  MetaDecksSnapshot,
-  MetaTierSnapshot,
+  MetaManifestResponse,
+  MetaSliceResponse,
   MouseWheelEvent,
   MulliganGuide,
   MulliganLookupResult,
-  NewsBrowserStatus,
-  NewsFeedSnapshot,
-  NewsSourceId,
   RecorderStatus,
   RecordingInfo,
   RecordingListItem,
@@ -46,7 +42,7 @@ import type {
 } from "../types/tracker";
 
 // All windows use the revision committed by SQLite. Within a window keep
-// writes in gesture order, even when a command awaits an embedded webview.
+// writes in gesture order, even when a command awaits backend work.
 let latestSettings: AppSettings | undefined;
 let settingsTail = Promise.resolve();
 
@@ -148,24 +144,12 @@ export const api = {
   getLogConfigStatus: () => invoke<LogConfigStatus>("get_log_config_status"),
   applyLogConfig: () => invoke<LogConfigStatus>("apply_log_config"),
 
-  metaBrowserSync: (
-    visible: boolean,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    ensureLoaded = false
-  ) =>
-    invoke<MetaBrowserStatus>("meta_browser_sync", {
-      visible,
-      x,
-      y,
-      width,
-      height,
-      ensureLoaded,
-    }),
-  getMetaDecks: () => invoke<MetaDecksSnapshot>("get_meta_decks"),
-  getMetaTiers: () => invoke<MetaTierSnapshot>("get_meta_tiers"),
+  getMetaCloudManifest: () => invoke<MetaManifestResponse>("get_meta_cloud_manifest"),
+  refreshMetaCloudManifest: () => invoke<MetaManifestResponse>("refresh_meta_cloud_manifest"),
+  getMetaCloudSlice: (sliceKey: string) =>
+    invoke<MetaSliceResponse>("get_meta_cloud_slice", { sliceKey }),
+  refreshMetaCloudSlice: (sliceKey: string) =>
+    invoke<MetaSliceResponse>("refresh_meta_cloud_slice", { sliceKey }),
   metaCopyDeck: (deckCode: string, name?: string | null) =>
     invoke<MetaActionToast>("meta_copy_deck", { deckCode, name: name ?? null }),
   metaImportDeck: (deckCode: string, name?: string | null, setActive = false) =>
@@ -174,14 +158,6 @@ export const api = {
       name: name ?? null,
       setActive,
     }),
-  metaBrowserNavigate: (url: string) =>
-    invoke<MetaBrowserStatus>("meta_browser_navigate", { url }),
-  metaBrowserEvalAction: (
-    action: "back" | "forward" | "reload" | "extract" | "sync_config" | "sync_dict"
-  ) => invoke<MetaBrowserStatus>("meta_browser_eval_action", { action }),
-  metaBrowserDestroy: () => invoke<MetaBrowserStatus>("meta_browser_destroy"),
-  metaBrowserOpenExternal: () => invoke<void>("meta_browser_open_external"),
-  metaBrowserStatus: () => invoke<MetaBrowserStatus>("meta_browser_status"),
   linkDeckHsguru: (deckId: string, rawInput: string) =>
     invoke<Deck>("link_deck_hsguru", { deckId, rawInput }),
   syncDeckMulligan: (deckId: string, includeCoinSplits = true, rankBracket?: string | null) =>
@@ -199,7 +175,6 @@ export const api = {
       rankBracket?: string | null;
       coinMode?: "all" | "first" | "coin";
       opponentClass?: string;
-      allowLiveFetch?: boolean;
     }
   ) =>
     invoke<MulliganLookupResult>("lookup_mulligan_guide", {
@@ -208,7 +183,6 @@ export const api = {
       rankBracket: options?.rankBracket ?? null,
       coinMode: options?.coinMode ?? "all",
       opponentClass: options?.opponentClass ?? "ALL",
-      allowLiveFetch: options?.allowLiveFetch ?? false,
     }),
   listDeckMulliganGuides: (deckId: string, rankBracket?: string | null) =>
     invoke<MulliganGuide[]>("list_deck_mulligan_guides", {
@@ -257,33 +231,6 @@ export const api = {
     }),
   launchBnetClient: () => invoke<void>("launch_bnet_client"),
 
-  getNewsFeed: (source: NewsSourceId, forceRefresh = false) =>
-    invoke<NewsFeedSnapshot>("get_news_feed", { source, forceRefresh }),
-  newsBrowserSync: (
-    visible: boolean,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-    url?: string | null
-  ) =>
-    invoke<NewsBrowserStatus>("news_browser_sync", {
-      visible,
-      x,
-      y,
-      width,
-      height,
-      url: url ?? null,
-    }),
-  newsBrowserNavigate: (url: string) =>
-    invoke<NewsBrowserStatus>("news_browser_navigate", { url }),
-  newsBrowserEvalAction: (action: "back" | "forward" | "reload" | "sync_config") =>
-    invoke<NewsBrowserStatus>("news_browser_eval_action", { action }),
-  newsBrowserDestroy: () => invoke<NewsBrowserStatus>("news_browser_destroy"),
-  newsBrowserOpenExternal: (url?: string | null) =>
-    invoke<void>("news_browser_open_external", { url: url ?? null }),
-  newsBrowserStatus: () => invoke<NewsBrowserStatus>("news_browser_status"),
-
   getRecorderStatus: () => invoke<RecorderStatus>("get_recorder_status"),
   getFpsMetrics: () => invoke<FpsMetrics>("get_fps_metrics"),
   getRecordingStorageSummary: () =>
@@ -325,6 +272,7 @@ export const api = {
       initialDir: initialDir ?? null,
     }),
   openPluginUrl: (url: string) => invoke<void>("open_plugin_url_cmd", { url }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 };
 
 export function installFrontendErrorLogging(windowTag: string): void {
@@ -370,40 +318,10 @@ export const events = {
     listen<FpsMetrics>("fps-metrics-updated", (e) => cb(e.payload)),
   onMetaActionToast: (cb: (toast: MetaActionToast) => void): Promise<UnlistenFn> =>
     listen<MetaActionToast>("meta-action-toast", (e) => cb(e.payload)),
-  onMetaUrlChanged: (cb: (url: string) => void): Promise<UnlistenFn> =>
-    listen<string>("meta-url-changed", (e) => cb(e.payload)),
-  onMetaDecksUpdated: (cb: (snap: MetaDecksSnapshot) => void): Promise<UnlistenFn> =>
-    listen<MetaDecksSnapshot>("meta-decks-updated", (e) => cb(e.payload)),
-  onMetaTiersUpdated: (cb: (snap: MetaTierSnapshot) => void): Promise<UnlistenFn> =>
-    listen<MetaTierSnapshot>("meta-tiers-updated", (e) => cb(e.payload)),
-  onMetaCfState: (cb: (active: boolean) => void): Promise<UnlistenFn> =>
-    listen<boolean>("meta-cf-state", (e) => cb(e.payload)),
   onMulliganGuideUpdated: (cb: (guide: MulliganGuide) => void): Promise<UnlistenFn> =>
     listen<MulliganGuide>("mulligan-guide-updated", (e) => cb(e.payload)),
-  onMulliganRefreshStatus: (
-    cb: (payload: {
-      deckId: string;
-      rankBracket: string;
-      coinMode: string;
-      opponentClass: string;
-      status: "success" | "cf_challenge" | "not_ready" | "error";
-      error?: string | null;
-    }) => void
-  ): Promise<UnlistenFn> =>
-    listen<{
-      deckId: string;
-      rankBracket: string;
-      coinMode: string;
-      opponentClass: string;
-      status: "success" | "cf_challenge" | "not_ready" | "error";
-      error?: string | null;
-    }>("mulligan-refresh-status", (e) => cb(e.payload)),
   onBnetAccountsUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen("bnet-accounts-updated", () => cb()),
-  onNewsFeedUpdated: (cb: (snap: NewsFeedSnapshot) => void): Promise<UnlistenFn> =>
-    listen<NewsFeedSnapshot>("news-feed-updated", (e) => cb(e.payload)),
-  onNewsStatusUpdated: (cb: (status: NewsBrowserStatus) => void): Promise<UnlistenFn> =>
-    listen<NewsBrowserStatus>("news-status-updated", (e) => cb(e.payload)),
   onNavigateMainTab: (cb: (tab: string) => void): Promise<UnlistenFn> =>
     listen<string>("navigate-main-tab", (e) => cb(e.payload), { target: "main" }),
   onHearthPilotState: (cb: (state: HearthPilotState) => void): Promise<UnlistenFn> =>

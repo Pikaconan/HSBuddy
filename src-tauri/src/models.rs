@@ -822,10 +822,6 @@ fn default_recording_max_count() -> u32 {
     10
 }
 
-pub fn default_meta_last_url() -> String {
-    "https://www.hsguru.com/decks?format=2".to_string()
-}
-
 pub fn default_mulligan_rank() -> String {
     "diamond_to_legend".to_string()
 }
@@ -906,14 +902,8 @@ pub struct AppSettings {
     pub show_mulligan_guide: bool,
     #[serde(default = "default_mulligan_rank")]
     pub mulligan_rank: String,
-    #[serde(default = "default_meta_last_url")]
-    pub meta_last_url: String,
-    #[serde(default = "default_true")]
-    pub meta_enhanced_style: bool,
-    #[serde(default = "default_true")]
-    pub meta_translate_zh: bool,
-    #[serde(default = "default_true")]
-    pub news_dark_web: bool,
+    #[serde(default)]
+    pub meta_api_base_url: String,
     #[serde(default)]
     pub bnet_exe_path: String,
     #[serde(default = "default_true")]
@@ -968,10 +958,7 @@ impl Default for AppSettings {
             show_related_cards: true,
             show_mulligan_guide: true,
             mulligan_rank: default_mulligan_rank(),
-            meta_last_url: default_meta_last_url(),
-            meta_enhanced_style: true,
-            meta_translate_zh: true,
-            news_dark_web: true,
+            meta_api_base_url: String::new(),
             bnet_exe_path: String::new(),
             bnet_sync_region: true,
             bnet_mask_email: true,
@@ -994,21 +981,6 @@ pub struct MetaActionToast {
     pub deck_id: Option<String>,
     #[serde(default)]
     pub deck_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MetaBrowserStatus {
-    pub active: bool,
-    pub visible: bool,
-    pub current_url: String,
-    pub enhanced_style: bool,
-    pub translate_zh: bool,
-    pub en_name_count: usize,
-    #[serde(default)]
-    pub cf_challenge: bool,
-    #[serde(default)]
-    pub extracted_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1040,7 +1012,6 @@ pub struct MetaDeckItem {
 #[serde(rename_all = "camelCase")]
 pub struct MetaDecksSnapshot {
     pub source_url: String,
-    pub cf_challenge: bool,
     pub updated_at: i64,
     pub decks: Vec<MetaDeckItem>,
 }
@@ -1065,9 +1036,82 @@ pub struct MetaArchetypeItem {
 pub struct MetaTierSnapshot {
     pub source_url: String,
     pub format: u32,
-    pub cf_challenge: bool,
     pub updated_at: i64,
     pub archetypes: Vec<MetaArchetypeItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaCloudSlice {
+    pub key: String,
+    pub kind: String, // "decks" | "meta"
+    pub format: u32,
+    #[serde(default)]
+    pub rank: String,
+    #[serde(default)]
+    pub period: String,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaCloudManifest {
+    #[serde(default = "default_meta_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub day_key: String,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub slices: Vec<MetaCloudSlice>,
+}
+
+fn default_meta_schema_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaManifestResponse {
+    pub configured: bool,
+    pub base_url: String,
+    pub default_api_base_url: String,
+    pub logical_day_key: String,
+    pub manifest: Option<MetaCloudManifest>,
+    pub from_cache: bool,
+    pub stale: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaSliceResponse {
+    pub slice_key: String,
+    pub kind: String,
+    pub format: u32,
+    pub rank: String,
+    pub period: String,
+    pub configured: bool,
+    pub base_url: String,
+    pub logical_day_key: String,
+    pub day_key: Option<String>,
+    pub updated_at: Option<i64>,
+    pub source_url: Option<String>,
+    pub from_cache: bool,
+    pub not_modified: bool,
+    pub stale: bool,
+    pub error: Option<String>,
+    pub decks: Option<MetaDecksSnapshot>,
+    pub tiers: Option<MetaTierSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1109,10 +1153,10 @@ pub struct MulliganLookupResult {
     pub guide: Option<MulliganGuide>,
     /// True when the returned guide exactly matches requested `(coin_mode, opponent_class)`.
     pub exact_match: bool,
-    /// True when a background refresh for the exact opponent matchup has been kicked off.
+    /// Kept for API compatibility; always false while cloud mulligan sync is degraded.
     pub refreshing_matchup: bool,
     pub linked_source_key: Option<String>,
-    /// "idle" | "refreshing" | "cf_challenge" | "not_ready" | "error"
+    /// "idle" | "disabled" | "error"
     #[serde(default)]
     pub refresh_state: String,
     #[serde(default)]
@@ -1231,49 +1275,6 @@ pub struct DecodedDeckPreview {
     pub resolved_cards: Vec<ResolvedDeckCard>,
     pub total_cards: u32,
     pub suggested_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewsItem {
-    pub id: String,
-    pub source: String, // "blizzard" | "iyingdi" | "dashen"
-    pub title: String,
-    #[serde(default)]
-    pub summary: String,
-    pub url: String,
-    #[serde(default)]
-    pub cover_image: Option<String>,
-    #[serde(default)]
-    pub author: Option<String>,
-    #[serde(default)]
-    pub published_text: Option<String>,
-    #[serde(default)]
-    pub published_at: Option<i64>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub metrics: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewsFeedSnapshot {
-    pub source: String,
-    pub source_url: String,
-    pub fetch_mode: String, // "http" | "webview" | "cache"
-    pub updated_at: i64,
-    #[serde(default)]
-    pub items: Vec<NewsItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewsBrowserStatus {
-    pub active: bool,
-    pub visible: bool,
-    pub current_url: String,
-    pub page_title: String,
 }
 
 pub fn hero_dbf_to_class(dbf_id: u32) -> &'static str {

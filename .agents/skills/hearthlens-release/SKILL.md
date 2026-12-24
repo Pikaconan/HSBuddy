@@ -36,10 +36,9 @@ description: >-
 2. `hearthlens.html`：同步更新落地页 Hero 简介、核心亮点/生态卡片与交互描述（推送后由 `pages.yml` 自动部署）；不添加「发送邮件」按钮，页脚不展示 QQ 群与邮箱。
 
 ## 3. 发版前本地校验
-1. 注入脚本语法校验：`npm.cmd run check:inject`
-2. 前端类型检查、构建与纯 Node 单测：`npm.cmd run build` 及 `tests/*.test.mjs`
-3. 干跑验证 `CHANGELOG.md` 截取结果非空且内容准确（使用与 `.github/workflows/release.yml` 一致的 PowerShell 正则）。
-4. Rust 锁定依赖单元测试：`cargo test --offline --locked --manifest-path src-tauri/Cargo.toml`（确认全部通过且 0 warning）。
+1. 前端类型检查、构建与纯 Node 单测：`npm.cmd run build` 及 `tests/*.test.mjs`
+2. 干跑验证 `CHANGELOG.md` 截取结果非空且内容准确（使用与 `.github/workflows/release.yml` 一致的 PowerShell 正则）。
+3. Rust 锁定依赖单元测试：`cargo test --offline --locked --manifest-path src-tauri/Cargo.toml`（确认全部通过且 0 warning）。
 
 ## 4. 提交、打标签并触发自动发布
 仅在用户明确要求发版/推送时执行，分步运行：

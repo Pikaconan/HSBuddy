@@ -1,5 +1,5 @@
 use crate::models::AppSettings;
-use crate::{meta_browser, news_browser, AppState};
+use crate::AppState;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[tauri::command]
@@ -72,41 +72,18 @@ pub(crate) async fn patch_settings(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<AppSettings, String> {
-    let (
-        merged,
-        theme_changed,
-        lock_changed,
-        meta_sync_needed,
-        news_sync_needed,
-        hp_disabled,
-    ) = {
+    let (merged, theme_changed, lock_changed, hp_disabled) = {
         let mut guard = state.settings.lock().unwrap();
         let next = apply_settings_patch(&guard, &patch)?;
         let theme_changed = next.theme_mode != guard.theme_mode;
         let lock_changed = next.overlay_locked != guard.overlay_locked;
-        let meta_sync_needed = theme_changed
-            || next.locale != guard.locale
-            || next.meta_enhanced_style != guard.meta_enhanced_style
-            || next.meta_translate_zh != guard.meta_translate_zh;
-        let news_sync_needed = theme_changed
-            || patch
-                .as_object()
-                .map(|o| o.contains_key("newsDarkWeb") || o.contains_key("themeMode"))
-                .unwrap_or(false);
         let hp_disabled = guard.hearthpilot_enabled && !next.hearthpilot_enabled;
         let next = state
             .storage
             .lock()
             .unwrap()
             .commit_settings(&mut guard, next)?;
-        (
-            next,
-            theme_changed,
-            lock_changed,
-            meta_sync_needed,
-            news_sync_needed,
-            hp_disabled,
-        )
+        (next, theme_changed, lock_changed, hp_disabled)
     };
 
     if hp_disabled {
@@ -120,12 +97,6 @@ pub(crate) async fn patch_settings(
         if let Some(overlay) = app.get_webview_window("overlay") {
             let _ = overlay.set_ignore_cursor_events(merged.overlay_locked);
         }
-    }
-    if meta_sync_needed {
-        let _ = meta_browser::eval_meta_action(&app, "sync_config").await;
-    }
-    if news_sync_needed {
-        let _ = news_browser::eval_news_action(&app, "sync_config").await;
     }
     let _ = app.emit("overlay-settings-updated", &merged);
     Ok(merged)
@@ -180,8 +151,6 @@ pub(crate) async fn save_settings(
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_ignore_cursor_events(merged.overlay_locked);
     }
-    let _ = meta_browser::eval_meta_action(&app, "sync_config").await;
-    let _ = news_browser::eval_news_action(&app, "sync_config").await;
     let _ = app.emit("overlay-settings-updated", &merged);
     Ok(merged)
 }
@@ -190,6 +159,40 @@ pub(crate) async fn save_settings(
 mod tests {
     use super::*;
     use crate::models::PanelPosition;
+
+    #[test]
+    fn legacy_news_settings_keys_are_silently_ignored() {
+        let mut raw = serde_json::to_value(AppSettings::default()).unwrap();
+        raw["newsDarkWeb"] = serde_json::json!(false);
+        raw["newsReaderDarkMode"] = serde_json::json!(true);
+        raw["newsAutoRefresh"] = serde_json::json!(true);
+        raw["metaLastUrl"] = serde_json::json!("https://www.hsguru.com/decks?format=2");
+        raw["metaEnhancedStyle"] = serde_json::json!(false);
+        raw["metaTranslateZh"] = serde_json::json!(false);
+        raw["metaApiBaseUrl"] = serde_json::json!("https://old-temp.example.com");
+        raw["themeMode"] = serde_json::json!("dark");
+        let parsed: AppSettings = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.theme_mode, "dark");
+        assert_eq!(parsed.locale, "zhCN");
+        assert_eq!(parsed.meta_api_base_url, "https://old-temp.example.com");
+
+        let patched = apply_settings_patch(
+            &parsed,
+            &serde_json::json!({
+                "themeMode": "light",
+                "newsDarkWeb": true,
+                "newsReaderDarkMode": false,
+                "metaLastUrl": "https://www.hsguru.com/meta",
+                "metaEnhancedStyle": true,
+                "metaTranslateZh": true,
+                "metaApiBaseUrl": "https://old-temp.example.com"
+            }),
+        )
+        .unwrap();
+        assert_eq!(patched.theme_mode, "light");
+        assert_eq!(patched.locale, "zhCN");
+        assert_eq!(patched.meta_api_base_url, "https://old-temp.example.com");
+    }
 
     #[test]
     fn layout_patch_cannot_overwrite_a_new_profile_with_an_old_drag() {

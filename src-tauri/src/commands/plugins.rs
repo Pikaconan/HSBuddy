@@ -152,3 +152,8 @@ pub(crate) async fn pick_local_path_cmd(
 pub(crate) async fn open_plugin_url_cmd(url: String) -> Result<(), String> {
     open_plugin_url(&url)
 }
+
+#[tauri::command]
+pub(crate) async fn open_external_url(url: String) -> Result<(), String> {
+    crate::external_url::open_web_url(&url)
+}

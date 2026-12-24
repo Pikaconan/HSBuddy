@@ -10,11 +10,11 @@ import {
   Download,
   Film,
   Globe,
+  Info,
   Layers,
   Lock,
   Monitor,
   Moon,
-  Newspaper,
   Plug,
   RefreshCw,
   Settings,
@@ -49,12 +49,12 @@ import { CardBrowser } from "./components/CardBrowser";
 import { DeckLibrary } from "./components/DeckLibrary";
 import { MatchStats } from "./components/MatchStats";
 import { MetaBrowser } from "./components/MetaBrowser";
-import { NewsBrowser, resetPersistedNewsReader } from "./components/NewsBrowser";
 import { PluginsPage } from "./components/PluginsPage";
 import { SettingsPage } from "./components/SettingsPage";
+import { AboutPage } from "./components/AboutPage";
 import { formatTime } from "./components/ReplayVideoModal";
 
-type TabId = "decks" | "cards" | "meta" | "news" | "stats" | "accounts" | "plugins" | "settings";
+type TabId = "decks" | "cards" | "meta" | "stats" | "accounts" | "plugins" | "settings" | "about";
 
 class TabErrorBoundary extends React.Component<
   { children: React.ReactNode; resetKey: string },
@@ -235,21 +235,16 @@ export const App: React.FC = () => {
       events.onCardDbUpdated(setCardDb),
       events.onHearthstoneRunningChanged(setHearthstoneRunning),
       events.onRecorderStatus(setRecorderStatus),
-      events.onNewsStatusUpdated((st) => {
-        if (!st.active) {
-          resetPersistedNewsReader();
-        }
-      }),
       events.onNavigateMainTab((nextTab) => {
         if (
           nextTab === "decks" ||
           nextTab === "cards" ||
           nextTab === "meta" ||
-          nextTab === "news" ||
           nextTab === "stats" ||
           nextTab === "accounts" ||
           nextTab === "plugins" ||
-          nextTab === "settings"
+          nextTab === "settings" ||
+          nextTab === "about"
         ) {
           setStatsDeck(null);
           setFocusDeckId(null);
@@ -320,22 +315,12 @@ export const App: React.FC = () => {
     { id: "decks", label: "卡组库", icon: <Layers className="h-4 w-4" /> },
     { id: "cards", label: "卡牌图鉴", icon: <BookOpen className="h-4 w-4" /> },
     { id: "meta", label: "环境卡组", icon: <Globe className="h-4 w-4" /> },
-    { id: "news", label: "最新资讯", icon: <Newspaper className="h-4 w-4" /> },
     { id: "stats", label: "战绩统计", icon: <BarChart3 className="h-4 w-4" /> },
     { id: "accounts", label: "战网账号", icon: <Users className="h-4 w-4" /> },
     { id: "plugins", label: "扩展插件", icon: <Plug className="h-4 w-4" /> },
     { id: "settings", label: "系统设置", icon: <Settings className="h-4 w-4" /> },
+    { id: "about", label: "关于炉境", icon: <Info className="h-4 w-4" /> },
   ];
-
-  // Ensure the native child WebViews are strictly hidden whenever not on their respective tabs
-  useEffect(() => {
-    if (tab !== "meta") {
-      api.metaBrowserSync(false, 0, 0, 0, 0).catch(() => {});
-    }
-    if (tab !== "news") {
-      api.newsBrowserSync(false, 0, 0, 0, 0, null).catch(() => {});
-    }
-  }, [tab]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg)] text-[var(--text-primary)] transition-colors duration-200">
@@ -466,13 +451,7 @@ export const App: React.FC = () => {
       </aside>
 
       {/* Main Content */}
-      <main
-        className={`flex-1 ${
-          tab === "meta" || tab === "news"
-            ? "flex flex-col overflow-hidden"
-            : "overflow-y-auto p-6"
-        }`}
-      >
+      <main className="flex-1 overflow-y-auto p-6">
         {storageWarning && (
           <div role="alert" className="mb-3 rounded-xl bg-amber-500/15 px-4 py-2 text-xs text-amber-700 dark:text-amber-300">
             {storageWarning}
@@ -485,7 +464,7 @@ export const App: React.FC = () => {
           </div>
         )}
         {/* Startup partial-failure feedback banner (C12) */}
-        {tab !== "meta" && tab !== "news" && initErrors.length > 0 && (
+        {initErrors.length > 0 && (
           <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs">
             <div className="min-w-0 text-amber-600 dark:text-amber-300">
               <span className="font-semibold">部分模块初始化失败：</span>
@@ -511,9 +490,7 @@ export const App: React.FC = () => {
         )}
 
         {/* Auto-suggested deck banner (only offered outside active game so mid-game tracking never changes) */}
-        {tab !== "meta" &&
-          tab !== "news" &&
-          !gameState?.inGame &&
+        {!gameState?.inGame &&
           gameState?.suggestedDeckId &&
           gameState.suggestedDeckId !== gameState.activeDeckId && (
             <div className="mb-4 flex items-center justify-between rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-xs">
@@ -547,7 +524,6 @@ export const App: React.FC = () => {
               onSettingsChanged={setSettings}
               deckStats={stats?.byDeck ?? []}
               onAnalyze={({ id, name }) => { setStatsDeck({ id, name }); setTab("stats"); }}
-              onOpenMeta={() => { setStatsDeck(null); setFocusDeckId(null); setTab("meta"); }}
             />
           )}
           {tab === "cards" && (
@@ -570,9 +546,6 @@ export const App: React.FC = () => {
               onSettingsChanged={setSettings}
               onDecksChanged={refreshDecks}
             />
-          )}
-          {tab === "news" && (
-            <NewsBrowser settings={settings} onSettingsChanged={setSettings} />
           )}
           {tab === "stats" && (
             <MatchStats
@@ -611,6 +584,9 @@ export const App: React.FC = () => {
               onCardDbChanged={setCardDb}
               onStorageSummaryRefresh={refreshRecordingSummary}
             />
+          )}
+          {tab === "about" && (
+            <AboutPage logConfig={logConfig} cardDb={cardDb} />
           )}
         </TabErrorBoundary>
       </main>
