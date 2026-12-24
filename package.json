@@ -1,12 +1,11 @@
 {
   "name": "hearthlens",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "test": "node --test --test-concurrency=1 \"tests/*.test.mjs\"",
-    "check:inject": "node --check src-tauri/assets/meta_inject.js && node --check src-tauri/assets/news_inject.js",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
