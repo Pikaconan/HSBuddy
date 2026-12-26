@@ -6,6 +6,12 @@ import { Lock, RotateCcw } from "lucide-react";
 import { api, events } from "../lib/tauri";
 import { normalizeMulliganRank } from "../lib/mulligan";
 import {
+  isDiscoverPinnableTarget,
+  resolveEscapeAction,
+  resolvePinToggleAction,
+} from "../lib/pinnedDiscoverPreview";
+import { findDeckStatById, isSameDeckStat } from "../lib/deckRecord";
+import {
   applyOverlayTheme,
   normalizeOverlayThemeMode,
   normalizeThemeMode,
@@ -14,6 +20,7 @@ import {
 import {
   type AppSettings,
   type CardInfo,
+  type DeckStatSummary,
   type DiscoverPoolPreview,
   type FpsMetrics,
   type GameStateSnapshot,
@@ -43,12 +50,47 @@ export const OverlayApp: React.FC = () => {
   const [hovered, setHovered] = useState<HoverItem | null>(null);
   const [cachedRenderSrc, setCachedRenderSrc] = useState<Record<string, string>>({});
   const [relatedCards, setRelatedCards] = useState<CardInfo[]>([]);
-  const [hoveredDiscoverInfo, setHoveredDiscoverInfo] = useState<DiscoverPoolPreview | null>(null);
+  const [hoveredDiscover, setHoveredDiscover] = useState<{
+    targetKey: string;
+    pool: DiscoverPoolPreview;
+  } | null>(null);
+  const [pinnedPreview, setPinnedPreview] = useState<{
+    targetKey: string;
+    item: HoverItem;
+    pool: DiscoverPoolPreview;
+  } | null>(null);
+  const [pinnedHoveredCandidate, setPinnedHoveredCandidate] = useState<CardInfo | null>(null);
+  const [activeDeckStats, setActiveDeckStats] = useState<DeckStatSummary | null>(null);
   const [mulliganLookup, setMulliganLookup] = useState<MulliganLookupResult | null>(null);
   const [mulliganRev, setMulliganRev] = useState(0);
   const [mulliganRankMenuOpen, setMulliganRankMenuOpen] = useState(false);
   const [mulliganRefreshNote, setMulliganRefreshNote] = useState<RefreshNote | null>(null);
   const mulliganLookupSeqRef = useRef(0);
+  const deckStatsReqSeqRef = useRef(0);
+  const activeDeckIdRef = useRef<string | null>(null);
+  activeDeckIdRef.current = state?.activeDeckId ?? null;
+
+  const refreshActiveDeckStats = useCallback((deckIdOverride?: string | null) => {
+    const targetDeckId =
+      deckIdOverride !== undefined ? deckIdOverride : activeDeckIdRef.current;
+    const seq = ++deckStatsReqSeqRef.current;
+    if (!targetDeckId) {
+      setActiveDeckStats((prev) => (prev === null ? prev : null));
+      return;
+    }
+    api
+      .getMatchStats(null)
+      .then((overview) => {
+        if (seq !== deckStatsReqSeqRef.current) return;
+        const matched = findDeckStatById(overview?.byDeck, targetDeckId);
+        setActiveDeckStats((prev) => (isSameDeckStat(prev, matched) ? prev : matched));
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshActiveDeckStats(state?.activeDeckId ?? null);
+  }, [state?.activeDeckId, state?.inGame, refreshActiveDeckStats]);
 
   // Sync overlay theme (defaults to graphite dark; supports independent light or follow-main)
   useEffect(() => {
@@ -65,10 +107,60 @@ export const OverlayApp: React.FC = () => {
   const interactiveTargetsRef = useRef<Map<string, HTMLElement>>(new Map());
   const scrollContainersRef = useRef<Map<string, HTMLElement>>(new Map());
   const interactiveHotspotRef = useRef(false);
+  const lastCursorPosRef = useRef<{ inside: boolean; x: number; y: number } | null>(null);
   const activeDragRef = useRef(false);
   const lastNativeWheelAtRef = useRef(0);
   const relatedCacheRef = useRef<Map<string, CardInfo[]>>(new Map());
   const discoverCacheRef = useRef<Map<string, DiscoverPoolPreview | null>>(new Map());
+  const hoveredDiscoverRef = useRef<{ targetKey: string; pool: DiscoverPoolPreview } | null>(null);
+  const pinnedPreviewRef = useRef<{
+    targetKey: string;
+    item: HoverItem;
+    pool: DiscoverPoolPreview;
+  } | null>(null);
+  const discoverContextRef = useRef<{
+    showDiscoverPool: boolean;
+    playerClass?: string;
+    opponentClass?: string;
+    gameFormat?: string;
+    activeDeckId?: string | null;
+    cardDbVersion: number;
+  }>({
+    showDiscoverPool: true,
+    cardDbVersion: 0,
+  });
+
+  const syncInteractiveHotspot = useCallback(() => {
+    if (activeDragRef.current) return;
+    const cursor = lastCursorPosRef.current;
+    if (!cursor || !cursor.inside) {
+      if (interactiveHotspotRef.current) {
+        interactiveHotspotRef.current = false;
+        api.setOverlayInteractive(false).catch(() => {});
+      }
+      return;
+    }
+
+    let overInteractive = false;
+    for (const el of interactiveTargetsRef.current.values()) {
+      const r = el.getBoundingClientRect();
+      if (
+        r.width > 0 &&
+        r.height > 0 &&
+        cursor.x >= r.left - 2 &&
+        cursor.x <= r.right + 2 &&
+        cursor.y >= r.top - 2 &&
+        cursor.y <= r.bottom + 2
+      ) {
+        overInteractive = true;
+        break;
+      }
+    }
+    if (overInteractive !== interactiveHotspotRef.current) {
+      interactiveHotspotRef.current = overInteractive;
+      api.setOverlayInteractive(overInteractive).catch(() => {});
+    }
+  }, []);
 
   const handleDragStateChange = useCallback((dragging: boolean) => {
     activeDragRef.current = dragging;
@@ -106,18 +198,26 @@ export const OverlayApp: React.FC = () => {
     []
   );
 
-  const hoveredCardId = useMemo(() => {
+  const activePreviewCardId = useMemo(() => {
+    if (pinnedPreview) {
+      if (pinnedHoveredCandidate) return pinnedHoveredCandidate.cardId;
+      if (pinnedPreview.item.kind === "card") return pinnedPreview.item.cardId;
+      if (pinnedPreview.item.kind === "oppHand") {
+        return pinnedPreview.item.hand.revealedCardId || pinnedPreview.item.hand.creatorCardId || null;
+      }
+      return null;
+    }
     if (!hovered) return null;
     if (hovered.kind === "card") return hovered.cardId;
     if (hovered.kind === "oppHand") {
       return hovered.hand.revealedCardId || hovered.hand.creatorCardId || null;
     }
     return null;
-  }, [hovered]);
+  }, [pinnedPreview, pinnedHoveredCandidate, hovered]);
 
-  // Cache local card render art for hovered card
+  // Cache local card render art for hovered card or pinned preview / hovered candidate
   useEffect(() => {
-    const cid = hoveredCardId;
+    const cid = activePreviewCardId;
     if (!cid || cid.startsWith("ENT_") || cachedRenderSrc[cid]) return;
     let active = true;
     api
@@ -131,7 +231,7 @@ export const OverlayApp: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [hoveredCardId, cachedRenderSrc]);
+  }, [activePreviewCardId, cachedRenderSrc]);
 
   // Fetch related / sideboard cards on hover (with in-memory cache)
   useEffect(() => {
@@ -187,15 +287,41 @@ export const OverlayApp: React.FC = () => {
 
   useEffect(() => {
     discoverCacheRef.current.clear();
+    setPinnedPreview(null);
+    setPinnedHoveredCandidate(null);
   }, [state?.activeDeckId, state?.gameFormat, cardDbVersion]);
+
+  useEffect(() => {
+    if (settings?.showDiscoverPool === false) {
+      setPinnedPreview(null);
+      setPinnedHoveredCandidate(null);
+    }
+  }, [settings?.showDiscoverPool]);
+
+  const hoveredDiscoverInfo =
+    hovered?.targetKey && hoveredDiscover?.targetKey === hovered.targetKey
+      ? hoveredDiscover.pool
+      : null;
+
+  hoveredDiscoverRef.current = hoveredDiscover;
+  pinnedPreviewRef.current = pinnedPreview;
+  discoverContextRef.current = {
+    showDiscoverPool: settings?.showDiscoverPool ?? true,
+    playerClass: state?.playerClass,
+    opponentClass: state?.opponentClass,
+    gameFormat: state?.gameFormat,
+    activeDeckId: state?.activeDeckId,
+    cardDbVersion,
+  };
 
   // On-demand Discover pool preview when hovering:
   // 1) Local player's pre-play hand/deck card (to decide whether to play it)
   // 2) Opponent's unrevealed hand card generated by a Discover/random creator (to play around it)
   useEffect(() => {
     const showDiscover = settings?.showDiscoverPool ?? true;
-    if (!showDiscover || !hovered) {
-      setHoveredDiscoverInfo(null);
+    const targetKey = hovered?.targetKey ?? null;
+    if (!showDiscover || !hovered || !targetKey) {
+      setHoveredDiscover(null);
       return;
     }
 
@@ -214,12 +340,17 @@ export const OverlayApp: React.FC = () => {
     }
 
     if (!cid || cid.startsWith("ENT_")) {
-      setHoveredDiscoverInfo(null);
+      setHoveredDiscover(null);
       return;
     }
     const cacheKey = `${cid}|${heroClass ?? ""}|${state?.gameFormat ?? ""}|${state?.activeDeckId ?? ""}|v${cardDbVersion}`;
     if (discoverCacheRef.current.has(cacheKey)) {
-      setHoveredDiscoverInfo(discoverCacheRef.current.get(cacheKey) ?? null);
+      const cachedPool = discoverCacheRef.current.get(cacheKey) ?? null;
+      setHoveredDiscover((prev) => {
+        if (!cachedPool) return null;
+        if (prev?.targetKey === targetKey && prev.pool === cachedPool) return prev;
+        return { targetKey, pool: cachedPool };
+      });
       return;
     }
     const reqGen = ++discoverReqGenRef.current;
@@ -231,12 +362,14 @@ export const OverlayApp: React.FC = () => {
         // Only cache non-empty results so pre-download / transient empty lookups re-query cleanly
         if (pool) {
           discoverCacheRef.current.set(cacheKey, pool);
+          setHoveredDiscover({ targetKey, pool });
+        } else {
+          setHoveredDiscover(null);
         }
-        setHoveredDiscoverInfo(pool);
       })
       .catch(() => {
         if (reqGen === discoverReqGenRef.current && active) {
-          setHoveredDiscoverInfo(null);
+          setHoveredDiscover(null);
         }
       });
     return () => {
@@ -254,6 +387,27 @@ export const OverlayApp: React.FC = () => {
 
   const hitTargetsRef = useRef<Map<string, { el: HTMLElement; meta: HoverMeta }>>(new Map());
   const [saveError, setSaveError] = useState(false);
+
+  // Expose any currently hovered Discover-capable card as an interactive hotspot so double-click
+  // works reliably even when overlay_position_locked === true (full click-through mode), and
+  // immediately re-sync click-through when the pool arrives or pinned preview closes.
+  useEffect(() => {
+    const targetKey = hovered?.targetKey ?? null;
+    if (targetKey && isDiscoverPinnableTarget(hovered, hoveredDiscoverInfo)) {
+      const el = hitTargetsRef.current.get(targetKey)?.el ?? null;
+      if (el) {
+        interactiveTargetsRef.current.set("pinnable-discover-target", el);
+      } else {
+        interactiveTargetsRef.current.delete("pinnable-discover-target");
+      }
+    } else {
+      interactiveTargetsRef.current.delete("pinnable-discover-target");
+    }
+    syncInteractiveHotspot();
+    return () => {
+      interactiveTargetsRef.current.delete("pinnable-discover-target");
+    };
+  }, [hovered, hoveredDiscoverInfo, pinnedPreview, syncInteractiveHotspot]);
 
   const registerTarget = useCallback(
     (key: string, meta: HoverMeta) => (el: HTMLElement | null) => {
@@ -275,8 +429,120 @@ export const OverlayApp: React.FC = () => {
     const onNativeWheel = () => {
       lastNativeWheelAtRef.current = performance.now();
     };
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+    const onDblClick = (e: MouseEvent) => {
+      if (!discoverContextRef.current.showDiscoverPool) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest("[data-pinned-discover='true']")) {
+        return;
+      }
+
+      let matched: { key: string; el: HTMLElement; meta: HoverMeta } | null = null;
+      if (targetEl instanceof Node) {
+        for (const [key, entry] of hitTargetsRef.current.entries()) {
+          if (entry.el.contains(targetEl)) {
+            matched = { key, el: entry.el, meta: entry.meta };
+            break;
+          }
+        }
+      }
+      if (!matched) {
+        for (const [key, entry] of hitTargetsRef.current.entries()) {
+          const rect = entry.el.getBoundingClientRect();
+          if (
+            rect.width > 0 &&
+            rect.height > 0 &&
+            e.clientX >= rect.left &&
+            e.clientX <= rect.right &&
+            e.clientY >= rect.top &&
+            e.clientY <= rect.bottom
+          ) {
+            let clipped = false;
+            for (const container of scrollContainersRef.current.values()) {
+              if (container.contains(entry.el)) {
+                const cr = container.getBoundingClientRect();
+                if (
+                  e.clientX < cr.left ||
+                  e.clientX > cr.right ||
+                  e.clientY < cr.top ||
+                  e.clientY > cr.bottom
+                ) {
+                  clipped = true;
+                }
+                break;
+              }
+            }
+            if (!clipped) {
+              matched = { key, el: entry.el, meta: entry.meta };
+              break;
+            }
+          }
+        }
+      }
+      if (!matched) return;
+
+      let pool: DiscoverPoolPreview | null =
+        hoveredDiscoverRef.current?.targetKey === matched.key
+          ? hoveredDiscoverRef.current.pool
+          : null;
+      if (!pool) {
+        const ctx = discoverContextRef.current;
+        let cid: string | null = null;
+        let heroClass: string | undefined;
+        if (
+          matched.meta.kind === "card" &&
+          (matched.meta.discoverOwner === "player" || matched.meta.isHandCard)
+        ) {
+          cid = matched.meta.cardId;
+          heroClass = ctx.playerClass;
+        } else if (
+          matched.meta.kind === "oppHand" &&
+          !matched.meta.hand.revealedCardId &&
+          matched.meta.hand.creatorCardId
+        ) {
+          cid = matched.meta.hand.creatorCardId;
+          heroClass = ctx.opponentClass;
+        }
+        if (cid && !cid.startsWith("ENT_")) {
+          const cacheKey = `${cid}|${heroClass ?? ""}|${ctx.gameFormat ?? ""}|${ctx.activeDeckId ?? ""}|v${ctx.cardDbVersion}`;
+          pool = discoverCacheRef.current.get(cacheKey) ?? null;
+        }
+      }
+
+      if (!isDiscoverPinnableTarget(matched.meta, pool) || !pool) return;
+
+      e.preventDefault();
+      const action = resolvePinToggleAction(pinnedPreviewRef.current?.targetKey, matched.key);
+      if (action === "unpin") {
+        setPinnedPreview(null);
+        setPinnedHoveredCandidate(null);
+        return;
+      }
+      const r = matched.el.getBoundingClientRect();
+      const rectSnapshot = {
+        left: r.left,
+        right: r.right,
+        top: r.top,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+        x: r.x,
+        y: r.y,
+        toJSON: () => ({}),
+      } as DOMRect;
+      setPinnedPreview({
+        targetKey: matched.key,
+        item: { ...matched.meta, rect: rectSnapshot, targetKey: matched.key },
+        pool,
+      });
+      setPinnedHoveredCandidate(null);
+    };
     window.addEventListener("hearthlens-settings-error", onSaveError);
     window.addEventListener("wheel", onNativeWheel, { passive: true, capture: true });
+    window.addEventListener("contextmenu", onContextMenu, { capture: true });
+    window.addEventListener("dblclick", onDblClick, { capture: true });
     api.getRecorderStatus().then(setRecorderStatus).catch(console.error);
     api.getFpsMetrics().then(setFpsMetrics).catch(console.error);
     api.getHearthPilotState().then(setHpState).catch(() => {});
@@ -288,43 +554,44 @@ export const OverlayApp: React.FC = () => {
       events.onCardDbUpdated(() => {
         setCardDbVersion((v) => v + 1);
       }),
+      events.onMatchesUpdated(() => {
+        refreshActiveDeckStats();
+      }),
       events.onCursorPos((cursor) => {
+        lastCursorPosRef.current = cursor;
         if (activeDragRef.current) {
           setHovered(null);
           return;
         }
         if (!cursor.inside) {
           setHovered(null);
-          if (interactiveHotspotRef.current) {
-            interactiveHotspotRef.current = false;
-            api.setOverlayInteractive(false).catch(() => {});
-          }
+          syncInteractiveHotspot();
           return;
         }
 
         // Toggle click-through off ONLY while cursor is directly over any registered interactive hotspot
-        let overInteractive = false;
-        for (const el of interactiveTargetsRef.current.values()) {
-          const r = el.getBoundingClientRect();
+        syncInteractiveHotspot();
+
+        // When cursor is inside the pinned discover preview, do not let background cards underneath
+        // overwrite the hovered target or steal the pinnable hotspot.
+        const pinnedEl = interactiveTargetsRef.current.get("pinned-discover-preview");
+        if (pinnedEl) {
+          const pr = pinnedEl.getBoundingClientRect();
           if (
-            r.width > 0 &&
-            r.height > 0 &&
-            cursor.x >= r.left - 2 &&
-            cursor.x <= r.right + 2 &&
-            cursor.y >= r.top - 2 &&
-            cursor.y <= r.bottom + 2
+            pr.width > 0 &&
+            pr.height > 0 &&
+            cursor.x >= pr.left &&
+            cursor.x <= pr.right &&
+            cursor.y >= pr.top &&
+            cursor.y <= pr.bottom
           ) {
-            overInteractive = true;
-            break;
+            setHovered(null);
+            return;
           }
-        }
-        if (overInteractive !== interactiveHotspotRef.current) {
-          interactiveHotspotRef.current = overInteractive;
-          api.setOverlayInteractive(overInteractive).catch(() => {});
         }
 
         let found: HoverItem | null = null;
-        for (const { el, meta } of hitTargetsRef.current.values()) {
+        for (const [key, { el, meta }] of hitTargetsRef.current.entries()) {
           const rect = el.getBoundingClientRect();
           if (
             rect.width > 0 &&
@@ -351,7 +618,7 @@ export const OverlayApp: React.FC = () => {
               }
             }
             if (!clipped) {
-              found = { ...meta, rect };
+              found = { ...meta, rect, targetKey: key };
               break;
             }
           }
@@ -385,9 +652,11 @@ export const OverlayApp: React.FC = () => {
       prefs.close();
       window.removeEventListener("hearthlens-settings-error", onSaveError);
       window.removeEventListener("wheel", onNativeWheel, true);
+      window.removeEventListener("contextmenu", onContextMenu, true);
+      window.removeEventListener("dblclick", onDblClick, true);
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
-  }, []);
+  }, [syncInteractiveHotspot, refreshActiveDeckStats]);
 
   // Keep optimistic coordinates separate from authoritative settings. A theme
   // event or an earlier drag acknowledgement cannot replace a newer edit.
@@ -670,18 +939,34 @@ export const OverlayApp: React.FC = () => {
   }, [settings, flushLayout]);
 
   useEffect(() => {
-    if (locked) return;
+    if (locked && !pinnedPreview) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key !== "Escape") return;
+      const action = resolveEscapeAction({
+        hasPinnedPreview: Boolean(pinnedPreview),
+        overlayLocked: locked,
+      });
+      if (action === "unpin_preview") {
+        e.preventDefault();
+        setPinnedPreview(null);
+        setPinnedHoveredCandidate(null);
+      } else if (action === "lock_overlay") {
         handleLockNow();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [locked, handleLockNow]);
+  }, [locked, pinnedPreview, handleLockNow]);
 
   const showGameplayPanels =
     !locked || Boolean(state?.inGame) || state?.scene === "GAMEPLAY";
+
+  useEffect(() => {
+    if (!showGameplayPanels || !state?.inGame) {
+      setPinnedPreview(null);
+      setPinnedHoveredCandidate(null);
+    }
+  }, [showGameplayPanels, state?.inGame]);
   const handleLiveDragEnd = useCallback(() => {
     void flushLayout().catch(() => {});
   }, [flushLayout]);
@@ -759,7 +1044,7 @@ export const OverlayApp: React.FC = () => {
         fpsMetrics={fpsMetrics}
         showGameplayPanels={showGameplayPanels}
       />
-      <PlayerPanel {...trackingPanels} />
+      <PlayerPanel {...trackingPanels} activeDeckStats={activeDeckStats} />
       <OpponentPanel {...trackingPanels} />
       {showGameplayPanels && (
         <BoardPanels
@@ -805,15 +1090,35 @@ export const OverlayApp: React.FC = () => {
           registerInteractiveTarget={registerInteractiveTarget}
         />
       )}
-      {hovered && (
+      {pinnedPreview ? (
         <HoverPreview
-          hovered={hovered}
+          hovered={pinnedPreview.item}
           locale={settings?.locale ?? "zhCN"}
           cachedRenderSrc={cachedRenderSrc}
-          relatedCards={relatedCards}
-          hoveredDiscoverInfo={hoveredDiscoverInfo}
-          showRelatedCards={settings?.showRelatedCards ?? true}
+          relatedCards={[]}
+          hoveredDiscoverInfo={pinnedPreview.pool}
+          showRelatedCards={false}
+          pinned
+          hoveredCandidate={pinnedHoveredCandidate}
+          onCandidateHover={setPinnedHoveredCandidate}
+          onUnpin={() => {
+            setPinnedPreview(null);
+            setPinnedHoveredCandidate(null);
+          }}
+          registerInteractiveTarget={registerInteractiveTarget}
+          registerScrollContainer={registerScrollContainer}
         />
+      ) : (
+        hovered && (
+          <HoverPreview
+            hovered={hovered}
+            locale={settings?.locale ?? "zhCN"}
+            cachedRenderSrc={cachedRenderSrc}
+            relatedCards={relatedCards}
+            hoveredDiscoverInfo={hoveredDiscoverInfo}
+            showRelatedCards={settings?.showRelatedCards ?? true}
+          />
+        )
       )}
     </div>
   );

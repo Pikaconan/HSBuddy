@@ -1,5 +1,8 @@
 //! Read-only deck reconciliation, known positions, duplicates and sideboards.
-use super::{is_coin_card, GameState};
+use super::{
+    is_chainbreaker_hogger_card_id, is_chainbreaker_hogger_dbf, is_chainbreaker_hogger_info,
+    is_coin_card, GameState,
+};
 use crate::card_db::CardDb;
 use crate::models::{DeckStatusSummary, DuplicateCardEntry, ResolvedDeckCard, SideboardGroup};
 use std::collections::{HashMap, HashSet};
@@ -42,7 +45,10 @@ impl GameState {
             // plus reconciled non-generated cards observed outside DECK after a reconnect snapshot.
             let mut deducted_entities: HashSet<i32> = HashSet::new();
             for (&eid, ent) in &self.entities {
-                if ent.effective_initial_controller() != local_pid || ent.has_any_creator() {
+                if ent.effective_initial_controller() != local_pid
+                    || ent.has_any_creator()
+                    || self.is_hogger_created_entity(local_pid, eid)
+                {
                     continue;
                 }
                 if matches!(
@@ -121,21 +127,26 @@ impl GameState {
         }
 
         // Add any shuffled / generated / transformed cards currently in local player's DECK
-        for ent in self.entities.values() {
+        for (&eid, ent) in &self.entities {
             let transformed_in_deck = ent.transformed
                 && !ent.original_card_id.is_empty()
                 && !ent.card_id.is_empty()
                 && ent.card_id != ent.original_card_id;
+            let is_hogger_copy = self.is_hogger_created_entity(local_pid, eid);
             if ent.controller == local_pid
                 && ent.zone == "DECK"
                 && !ent.card_id.is_empty()
                 && (ent.has_any_creator()
+                    || is_hogger_copy
                     || !ent.initial_in_deck
                     || transformed_in_deck
                     || self.active_deck.is_none())
             {
                 let info = card_db.get_by_id(&ent.card_id);
-                let is_gen = ent.has_any_creator() || !ent.initial_in_deck || transformed_in_deck;
+                let is_gen = ent.has_any_creator()
+                    || is_hogger_copy
+                    || !ent.initial_in_deck
+                    || transformed_in_deck;
                 let item = player_deck_map
                     .entry((ent.card_id.clone(), is_gen))
                     .or_insert_with(|| {
@@ -151,6 +162,139 @@ impl GameState {
                     });
                 item.count += 1;
                 item.remaining += 1;
+            }
+        }
+
+        // Form B (hidden CardID=""): synthesize unrevealed Chainbreaker Hogger (JAIL_384 / DBF 126002)
+        // legendary copies from the main deck (excluding sideboards and Hogger itself), deducting any
+        // Hogger copies already revealed in DECK (Form A) or already drawn/played/left DECK, and
+        // capping total synthesized copies by the live count of hidden Hogger entities in DECK.
+        if let Some(deck) = &self.active_deck {
+            if self.hogger_triggered_players.contains(&local_pid) {
+                let mut hogger_eids: HashSet<i32> = self
+                    .hogger_created_entities
+                    .get(&local_pid)
+                    .cloned()
+                    .unwrap_or_default();
+                for (&eid, ent) in &self.entities {
+                    if (ent.effective_initial_controller() == local_pid
+                        || ent.controller == local_pid)
+                        && !matches!(
+                            ent.card_type.as_str(),
+                            "ENCHANTMENT" | "HERO_POWER" | "GAME" | "PLAYER"
+                        )
+                        && !Self::is_entity_chainbreaker_hogger(ent, card_db)
+                        && self.is_entity_created_by_hogger(ent, card_db)
+                    {
+                        hogger_eids.insert(eid);
+                    }
+                }
+
+                let mut hidden_hogger_in_deck_count = 0usize;
+                let mut revealed_hogger_counts: HashMap<String, usize> = HashMap::new();
+                for eid in hogger_eids {
+                    if let Some(ent) = self.entities.get(&eid) {
+                        if ent.controller == local_pid && ent.zone == "DECK" {
+                            if ent.card_id.is_empty() {
+                                hidden_hogger_in_deck_count += 1;
+                            } else {
+                                // Already added via Form A above; deduct so Form B never double-counts.
+                                let cid = if !ent.original_card_id.is_empty() {
+                                    ent.original_card_id.clone()
+                                } else {
+                                    ent.card_id.clone()
+                                };
+                                *revealed_hogger_counts.entry(cid).or_insert(0) += 1;
+                            }
+                        } else {
+                            // Left local player's DECK (drawn/played/graveyard/removed/stolen).
+                            let revealed_cid = if !ent.original_card_id.is_empty() {
+                                Some(ent.original_card_id.clone())
+                            } else if !ent.card_id.is_empty() {
+                                Some(ent.card_id.clone())
+                            } else if !ent.remembered_card_id.is_empty() {
+                                Some(ent.remembered_card_id.clone())
+                            } else {
+                                self.hogger_revealed_copies.get(&eid).cloned()
+                            };
+                            if let Some(cid) = revealed_cid {
+                                *revealed_hogger_counts.entry(cid).or_insert(0) += 1;
+                            }
+                        }
+                    } else if let Some(cid) = self.hogger_revealed_copies.get(&eid) {
+                        // Pre-reconnect drawn/played copy absent from current entities dump.
+                        *revealed_hogger_counts.entry(cid.clone()).or_insert(0) += 1;
+                    }
+                }
+
+                if hidden_hogger_in_deck_count > 0 {
+                    let mut candidate_by_cid: HashMap<String, (u32, usize)> = HashMap::new();
+                    for entry in &deck.cards {
+                        if entry.sideboard_owner.is_some() || entry.count == 0 {
+                            continue;
+                        }
+                        if is_chainbreaker_hogger_dbf(entry.dbf_id, card_db) {
+                            continue;
+                        }
+                        let Some(info) = card_db.get_by_dbf(entry.dbf_id) else {
+                            continue;
+                        };
+                        if is_chainbreaker_hogger_info(info)
+                            || !info.rarity.eq_ignore_ascii_case("LEGENDARY")
+                        {
+                            continue;
+                        }
+                        let slot = candidate_by_cid
+                            .entry(info.card_id.clone())
+                            .or_insert((entry.dbf_id, 0));
+                        slot.1 += entry.count as usize;
+                    }
+
+                    let mut candidates: Vec<(String, u32, usize, i32, String)> = candidate_by_cid
+                        .into_iter()
+                        .map(|(cid, (dbf_id, count))| {
+                            let info = card_db.get_by_id(&cid).or_else(|| card_db.get_by_dbf(dbf_id));
+                            let cost = info.map(|c| c.cost).unwrap_or(0);
+                            let name = info.map(|c| c.name.clone()).unwrap_or_else(|| cid.clone());
+                            (cid, dbf_id, count, cost, name)
+                        })
+                        .collect();
+                    candidates.sort_by(|a, b| {
+                        a.3.cmp(&b.3)
+                            .then_with(|| a.4.cmp(&b.4))
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+
+                    let mut budget = hidden_hogger_in_deck_count;
+                    for (cid, dbf_id, base_count, _, _) in candidates {
+                        if budget == 0 {
+                            break;
+                        }
+                        let already_revealed = revealed_hogger_counts.get(&cid).copied().unwrap_or(0);
+                        let remaining_hidden = base_count.saturating_sub(already_revealed);
+                        if remaining_hidden == 0 {
+                            continue;
+                        }
+                        let add = remaining_hidden.min(budget);
+                        budget -= add;
+                        let info = card_db.get_by_id(&cid).or_else(|| card_db.get_by_dbf(dbf_id));
+                        let item = player_deck_map
+                            .entry((cid.clone(), true))
+                            .or_insert_with(|| {
+                                ResolvedDeckCard::from_card_info(
+                                    dbf_id,
+                                    cid.clone(),
+                                    format!("卡牌 #{}", dbf_id),
+                                    info,
+                                    0,
+                                    0,
+                                    true,
+                                )
+                            });
+                        item.count += add as u32;
+                        item.remaining += add as i32;
+                    }
+                }
             }
         }
 
@@ -258,6 +402,7 @@ impl GameState {
             let max_copies = if info
                 .map(|i| i.rarity.eq_ignore_ascii_case("LEGENDARY"))
                 .unwrap_or(false)
+                || is_chainbreaker_hogger_card_id(&cid, card_db)
             {
                 1usize
             } else {
@@ -441,7 +586,16 @@ impl GameState {
             });
         }
 
-        // Aggregate remaining count per card_id across base + generated deck cards
+        if !is_highlander_deck {
+            return DeckStatusSummary {
+                is_highlander_deck: false,
+                has_duplicates: false,
+                duplicates: Vec::new(),
+            };
+        }
+
+        // Highlander decks break on ANY remaining duplicate in deck (including our own
+        // Hogger-copied legendaries or opponent-shuffled plagues/bombs).
         let mut agg: HashMap<String, (String, i32, bool)> = HashMap::new();
         for card in player_deck {
             if card.remaining <= 0 {
@@ -466,7 +620,13 @@ impl GameState {
                 },
             )
             .collect();
-        duplicates.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+
+        duplicates.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.is_generated.cmp(&a.is_generated))
+                .then_with(|| a.name.cmp(&b.name))
+        });
 
         let has_duplicates = !duplicates.is_empty();
         DeckStatusSummary {

@@ -240,6 +240,10 @@ test("deck filters, favorites and linked matchup records preserve the deck ID", 
       };
     });
     const text = (name) => page.getByText(name, { exact: true });
+    const pickOption = async (label, optionLabel, exact = false) => {
+      await page.getByLabel(label, exact ? { exact: true } : undefined).click();
+      await page.getByRole("option", { name: optionLabel, exact: true }).click();
+    };
     const search = page.getByLabel("搜索卡组");
     await search.fill("星空 德鲁伊");
     assert.equal(await page.getByTitle("收藏卡组", { exact: true }).count(), 1);
@@ -248,23 +252,23 @@ test("deck filters, favorites and linked matchup records preserve the deck ID", 
     await search.clear();
     await text("只看收藏").click();
     assert.equal(await text("对阵分析").count(), 1);
-    await page.getByLabel("卡组模式").selectOption("2");
+    await pickOption("卡组模式", "标准");
     await text("清空筛选").click();
-    await page.getByLabel("卡组排序").selectOption("recent");
+    await pickOption("卡组排序", "收藏优先 · 最近更新");
     await page.getByTitle("删除卡组", { exact: true }).first().click();
     await text("确认删除").waitFor();
     await text("取消").click();
     await text("对阵分析").first().click();
     const panel = page.getByRole("region", { name: "对阵分析" });
     await panel.getByText("全部对手 · 40 局").waitFor();
-    assert.equal(await page.getByLabel("战绩卡组").inputValue(), "id:other");
+    assert.equal(await page.getByLabel("战绩卡组").getAttribute("data-value"), "id:other");
     await panel.getByText("20 胜 · 18 负 · 2 平").waitFor();
     await text("下一页").click();
     await page.waitForFunction(() => window.filters.at(-1).page === 2);
     await panel.getByRole("button", { name: /法师/ }).click();
     await panel.getByText("对阵法师 · 30 局").waitFor();
     await panel.getByText("70.0%", { exact: true }).waitFor();
-    await page.getByLabel("先后手", { exact: true }).selectOption("COIN");
+    await pickOption("先后手", "后手", true);
     await text("近30天").click();
     await page.waitForFunction(() => window.filters.at(-1).sinceTs > 0);
     const last = await page.evaluate(() => window.filters.at(-1));

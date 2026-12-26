@@ -49,4 +49,17 @@ test("deck library uses flex height chain with fixed import area and independent
   assert.match(deck, /apple-card lg:col-span-7 rounded-2xl p-4 lg:h-full lg:min-h-0 lg:flex lg:flex-col/);
   assert.equal(deck.includes("lg:sticky"), false);
   assert.match(deck, /lg:flex-1 lg:min-h-0 lg:max-h-none/);
+  // DeckLibrary uses pure automatic tracking with a read-only active badge (no manual switch button).
+  assert.equal(deck.includes("设为当前"), false);
+  assert.equal(deck.includes("handleSetActive"), false);
+  assert.equal(deck.includes("setActiveDeck"), false);
+  assert.equal(deck.includes("一键导入并启用"), false);
+  assert.match(deck, /一键导入/);
+  assert.match(deck, /当前追踪/);
+  assert.match(deck, /disabled=\{busyDeck \|\| \(inGame && isActive\)\}/);
+  // Copy deck code button uses fixed centered width to prevent jitter between "复制" and "已复制".
+  assert.match(
+    deck,
+    /title="复制卡组代码到剪贴板"\s+className="apple-btn-secondary inline-flex w-\[72px\] items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-\[11px\] font-medium shrink-0"/
+  );
 });

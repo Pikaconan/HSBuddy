@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../lib/tauri";
+import { AppleSelect } from "./AppleSelect";
 import {
   CARD_TYPE_ZH,
   CLASS_ORDER,
@@ -614,22 +615,17 @@ export const CardBrowser: React.FC<Props> = ({
 
           {/* Sort Controls */}
           <div className="flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5 text-xs">
-            <select
+            <AppleSelect<CardBrowserSortBy>
+              variant="ghost"
               aria-label="排序字段"
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as CardBrowserSortBy)}
-              className="bg-transparent px-2.5 py-1.5 font-medium text-[var(--text-primary)] focus:outline-none"
-            >
-              {SORT_OPTIONS.map((opt) => (
-                <option
-                  key={opt.value}
-                  value={opt.value}
-                  className="bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                >
-                  按{opt.label}
-                </option>
-              ))}
-            </select>
+              onChange={setSortBy}
+              options={SORT_OPTIONS.map((opt) => ({
+                value: opt.value,
+                label: `按${opt.label}`,
+              }))}
+              className="rounded-lg px-2.5 py-1.5 text-xs font-medium"
+            />
             <button
               type="button"
               title={sortDir === "asc" ? "当前升序，点击切换降序" : "当前降序，点击切换升序"}

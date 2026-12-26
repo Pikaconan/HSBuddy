@@ -57,6 +57,7 @@ export const DraggablePanel: React.FC<DraggablePanelProps> = ({
     if (e.button !== 0) return;
     if (isLiveDrag) {
       if (!locked || positionLocked) return;
+      if (e.detail >= 2) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest("button, a, input, select, textarea, [data-no-drag='true']")) {
         return;

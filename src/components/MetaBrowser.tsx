@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { api, events } from "../lib/tauri";
+import { AppleSelect } from "./AppleSelect";
 import {
   formatLabel,
   formatMetaTimestamp,
@@ -975,33 +976,31 @@ export const MetaBrowser: React.FC = () => {
               </div>
 
               {rankOptions.length > 0 && (
-                <select
+                <AppleSelect
+                  aria-label="筛选分段"
                   value={activeSlice?.rank ?? ""}
-                  onChange={(e) => chooseRank(e.target.value)}
-                  className="apple-input rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
+                  onChange={chooseRank}
+                  options={rankOptions.map((rank) => ({
+                    value: rank,
+                    label: rankLabel(rank),
+                  }))}
+                  className="rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
                   title="筛选分段"
-                >
-                  {rankOptions.map((rank) => (
-                    <option key={rank} value={rank}>
-                      {rankLabel(rank)}
-                    </option>
-                  ))}
-                </select>
+                />
               )}
 
               {periodOptions.length > 0 && (
-                <select
+                <AppleSelect
+                  aria-label="筛选时间范围"
                   value={activeSlice?.period ?? ""}
-                  onChange={(e) => choosePeriod(e.target.value)}
-                  className="apple-input rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
+                  onChange={choosePeriod}
+                  options={periodOptions.map((period) => ({
+                    value: period,
+                    label: periodLabel(period),
+                  }))}
+                  className="rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs"
                   title="筛选时间范围"
-                >
-                  {periodOptions.map((period) => (
-                    <option key={period} value={period}>
-                      {periodLabel(period)}
-                    </option>
-                  ))}
-                </select>
+                />
               )}
             </div>
 

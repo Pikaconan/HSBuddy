@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { OverlayProfiles } from "./OverlayProfiles";
 import { CounterSettingsModal } from "./CounterSettingsModal";
+import { AppleSelect } from "./AppleSelect";
 import { countEnabledCounters } from "../lib/counters";
 import { api } from "../lib/tauri";
 import {
@@ -997,8 +998,8 @@ export const SettingsPage: React.FC<Props> = ({
               }
             />
             <SettingRow
-              title="宇宙 / 牌库重复状态提醒"
-              description="自动识别宇宙套牌或对手塞入的疫病/炸弹重复牌，在牌库顶部实时提示宇宙就绪或失效"
+              title="宇宙套牌牌库重复提醒"
+              description="识别宇宙套牌后在牌库顶部实时提示当前牌库有无重复牌（供实时检测牌库的宇宙效果参考，构筑时判定的宇宙牌不受局内塞牌影响）"
               right={
                 <ToggleSwitch
                   checked={settings.showHighlanderAlert ?? true}
@@ -1162,15 +1163,17 @@ export const SettingsPage: React.FC<Props> = ({
             <div className="apple-subtle rounded-xl p-3 text-xs">
               <div className="flex items-center justify-between gap-3">
                 <span className="text-[var(--text-secondary)]">卡牌显示语言</span>
-                <select
+                <AppleSelect
+                  aria-label="卡牌显示语言"
                   value={settings.locale}
-                  onChange={(e) => handleSyncCardDb(e.target.value)}
-                  className="apple-input rounded-lg bg-[var(--bg-elevated)] px-3 py-1.5 text-xs"
-                >
-                  <option value="zhCN">简体中文 (zhCN)</option>
-                  <option value="zhTW">繁體中文 (zhTW)</option>
-                  <option value="enUS">English (enUS)</option>
-                </select>
+                  onChange={(v) => handleSyncCardDb(v)}
+                  options={[
+                    { value: "zhCN", label: "简体中文 (zhCN)" },
+                    { value: "zhTW", label: "繁體中文 (zhTW)" },
+                    { value: "enUS", label: "English (enUS)" },
+                  ]}
+                  className="rounded-lg bg-[var(--bg-elevated)] px-3 py-1.5 text-xs"
+                />
               </div>
             </div>
           </div>

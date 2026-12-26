@@ -138,9 +138,10 @@ export async function replay(trace, verifyOverlay, verifyMain) {
           assert.equal(await locked.count(), end.inGame ? 1 : 0);
           if (end.inGame) assert.ok(await locked.isDisabled());
           if (trace.otherDecks?.length) {
-            const switchButton = page.getByTitle(end.inGame ? "对局进行中不可切换追踪卡组" : "设为当前追踪卡组");
-            assert.equal(await switchButton.count(), 1);
-            assert.equal(await switchButton.isDisabled(), end.inGame);
+            assert.equal(await page.getByText("当前追踪", { exact: true }).count(), 1);
+            assert.equal(await page.getByRole("button", { name: "设为当前" }).count(), 0);
+            const otherDelete = page.getByTitle("删除卡组");
+            assert.equal(await otherDelete.count(), end.inGame ? trace.otherDecks.length : trace.otherDecks.length + 1);
           }
         } else if (end.inGame) {
           const timer = end.turnSecondsRemaining + "s/" + end.turnDuration + "s";

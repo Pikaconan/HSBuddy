@@ -31,6 +31,9 @@ pub(super) struct BeforePlay {
     last_counter_player: i32,
     turn_changed_awaiting_player: bool,
     player_changed_awaiting_turn: bool,
+    hogger_triggered_players: HashSet<i32>,
+    hogger_created_entities: HashMap<i32, HashSet<i32>>,
+    hogger_revealed_copies: HashMap<i32, String>,
 }
 
 #[derive(Default)]
@@ -67,6 +70,9 @@ impl GameState {
                     last_counter_player: self.last_counter_player,
                     turn_changed_awaiting_player: self.turn_changed_awaiting_player,
                     player_changed_awaiting_turn: self.player_changed_awaiting_turn,
+                    hogger_triggered_players: self.hogger_triggered_players.clone(),
+                    hogger_created_entities: self.hogger_created_entities.clone(),
+                    hogger_revealed_copies: self.hogger_revealed_copies.clone(),
                 })
             });
     }
@@ -184,6 +190,8 @@ impl GameState {
                     .clone_from(&old.sog_revealed_card_id);
                 ent.hide_from_opponent_hand = old.hide_from_opponent_hand;
                 ent.godfrey_returned = old.godfrey_returned;
+                ent.created_in_trigger_entity_id = old.created_in_trigger_entity_id;
+                ent.created_in_hogger_trigger = old.created_in_hogger_trigger;
                 if ent.card_id.is_empty() && old.zone == ent.zone {
                     ent.remembered_card_id.clone_from(&old.remembered_card_id);
                 }
@@ -219,6 +227,9 @@ impl GameState {
         self.last_counter_player = before.last_counter_player;
         self.turn_changed_awaiting_player = before.turn_changed_awaiting_player;
         self.player_changed_awaiting_turn = before.player_changed_awaiting_turn;
+        self.hogger_triggered_players = before.hogger_triggered_players;
+        self.hogger_created_entities = before.hogger_created_entities;
+        self.hogger_revealed_copies = before.hogger_revealed_copies;
         self.pending_choice = None;
         self.resolving_choice = None;
         self.recent_chosen_cthun = None;

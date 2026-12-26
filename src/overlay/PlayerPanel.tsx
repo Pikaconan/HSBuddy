@@ -1,11 +1,14 @@
 import React, { useMemo, useState } from "react";
 import { AlertTriangle, Layers, Sparkles } from "lucide-react";
 import { partitionDeckByOrder } from "../lib/deckOrder";
+import { resolveDeckStatusBanner } from "../lib/deckStatusBanner";
+import { formatDeckRecord, matchActiveDeckStat } from "../lib/deckRecord";
 import {
   CLASS_META,
   cardTileUrl,
   rarityAccent,
   type AppSettings,
+  type DeckStatSummary,
   type GameStateSnapshot,
   type ResolvedDeckCard,
   type SideboardGroup,
@@ -18,11 +21,12 @@ interface PlayerPanelProps extends OverlayTargets {
   controls: PanelControls;
   state: GameStateSnapshot | null;
   settings: AppSettings | null;
+  activeDeckStats?: DeckStatSummary | null;
   visible: boolean;
 }
 
 export function PlayerPanel({
-  controls, state, settings, visible, registerTarget, registerInteractiveTarget, registerScrollContainer,
+  controls, state, settings, activeDeckStats, visible, registerTarget, registerInteractiveTarget, registerScrollContainer,
 }: PlayerPanelProps) {
   const [playerTab, setPlayerTab] = useState<"deck" | "graveyard">("deck");
   const showGraveyardTab = settings?.showGraveyardTab ?? true;
@@ -154,12 +158,12 @@ export function PlayerPanel({
     );
   };
   const playerGyCount = graveyardTotalCount(state?.playerGraveyard);
-  const deckStatus = state?.deckStatus;
-  const hasGeneratedDuplicate = Boolean(deckStatus?.duplicates?.some((d) => d.isGenerated));
-  const shouldShowHighlanderBanner =
-    showHighlanderAlert &&
-    Boolean(state?.inGame) &&
-    Boolean(deckStatus && (deckStatus.isHighlanderDeck || hasGeneratedDuplicate));
+  const matchedActiveDeckStats = matchActiveDeckStat(state?.activeDeckId, activeDeckStats);
+  const deckRecord = formatDeckRecord(matchedActiveDeckStats);
+  const deckStatusBanner = resolveDeckStatusBanner(state?.deckStatus, {
+    showHighlanderAlert,
+    inGame: Boolean(state?.inGame),
+  });
 
   if (!visible) return null;
   return (
@@ -169,45 +173,69 @@ export function PlayerPanel({
       title="我方牌库"
     >
       <div className="w-60 overflow-hidden rounded-2xl">
-        <div className="flex items-center justify-between border-b border-white/10 px-3 py-2">
-          <div className="truncate text-xs font-bold text-slate-100">
-            {state?.activeDeckName || "我方牌库"}
+        <div className="border-b border-white/10 px-3 py-2">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="min-w-0 truncate text-xs font-bold text-slate-100">
+              {state?.activeDeckName || "我方牌库"}
+            </div>
+            <span
+              className="shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
+              style={{
+                color: CLASS_META[state?.playerClass ?? "MAGE"]?.color,
+                backgroundColor: "rgba(255,255,255,0.06)",
+              }}
+            >
+              {CLASS_META[state?.playerClass ?? "MAGE"]?.zh}
+            </span>
           </div>
-          <span
-            className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
-            style={{
-              color: CLASS_META[state?.playerClass ?? "MAGE"]?.color,
-              backgroundColor: "rgba(255,255,255,0.06)",
-            }}
-          >
-            {CLASS_META[state?.playerClass ?? "MAGE"]?.zh}
-          </span>
+          {deckRecord && (
+            <div
+              title={deckRecord.overlayTitle}
+              className="mt-1 flex items-center gap-1.5 whitespace-nowrap text-[11px] font-mono leading-none tabular-nums"
+            >
+              <span className="inline-flex h-5 items-center rounded-full border border-white/15 bg-white/[0.07] px-2 font-semibold leading-none">
+                <span className="text-emerald-300">{deckRecord.wins}</span>
+                <span className="text-slate-400">-</span>
+                <span className="text-rose-300">{deckRecord.losses}</span>
+                {deckRecord.ties > 0 && (
+                  <>
+                    <span className="text-slate-400">-</span>
+                    <span className="text-slate-300">{deckRecord.ties}</span>
+                  </>
+                )}
+              </span>
+              <span
+                className={`inline-flex h-5 items-center rounded-full border px-2 font-semibold leading-none ${
+                  deckRecord.isWinning
+                    ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                    : "border-rose-500/35 bg-rose-500/15 text-rose-300"
+                }`}
+              >
+                {deckRecord.winRateText}
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Phase 2.2: Highlander / Duplicate Alert Strip */}
-        {shouldShowHighlanderBanner && deckStatus && (
+        {deckStatusBanner && (
           <div
+            title={deckStatusBanner.title}
             className={`flex items-center gap-1.5 border-b px-2.5 py-1.5 text-[10px] font-semibold ${
-              deckStatus.hasDuplicates
+              deckStatusBanner.tone === "alert"
                 ? "border-rose-400/30 bg-rose-500/20 text-rose-200"
                 : "border-emerald-400/25 bg-emerald-500/15 text-emerald-200"
             }`}
           >
-            {deckStatus.hasDuplicates ? (
+            {deckStatusBanner.tone === "alert" ? (
               <>
                 <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300" />
-                <span className="truncate">
-                  {deckStatus.isHighlanderDeck ? "宇宙失效 · " : "牌库重复 · "}
-                  {deckStatus.duplicates
-                    .slice(0, 2)
-                    .map((d) => `${d.name}×${d.count}`)
-                    .join("、")}
-                </span>
+                <span className="truncate">{deckStatusBanner.summaryText}</span>
               </>
             ) : (
               <>
                 <Sparkles className="h-3 w-3 shrink-0 text-emerald-300" />
-                <span>✦ 宇宙就绪（无重复牌）</span>
+                <span>{deckStatusBanner.summaryText}</span>
               </>
             )}
           </div>

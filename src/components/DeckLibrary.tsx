@@ -13,6 +13,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/tauri";
+import { formatDeckRecord } from "../lib/deckRecord";
+import { AppleSelect } from "./AppleSelect";
 import {
   CLASS_META,
   cardRenderUrl,
@@ -245,9 +247,6 @@ export const DeckLibrary: React.FC<Props> = ({
       setPreview(null);
       resetFilters();
       setSelectedId(created.id);
-      if (!inGame) {
-        await api.setActiveDeck(created.id);
-      }
       onDecksChanged();
     } catch (e) {
       setError(String(e));
@@ -267,16 +266,6 @@ export const DeckLibrary: React.FC<Props> = ({
       setError(String(e));
     } finally {
       setBusyDeck(false);
-    }
-  };
-
-  const handleSetActive = async (id: string) => {
-    if (inGame) return;
-    setError(null);
-    try {
-      await api.setActiveDeck(id);
-    } catch (e) {
-      setError(String(e));
     }
   };
 
@@ -306,7 +295,7 @@ export const DeckLibrary: React.FC<Props> = ({
               }}
               className="apple-btn-primary rounded-xl px-3.5 py-1.5 text-xs font-semibold"
             >
-              一键导入并启用
+              一键导入
             </button>
             <button
               onClick={onDismissClipboard}
@@ -375,16 +364,28 @@ export const DeckLibrary: React.FC<Props> = ({
                   placeholder="名称、职业或卡组代码" className="min-w-0 flex-1 bg-transparent outline-none" />
               </label>
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                <select className="apple-input rounded-lg px-2 py-1.5" aria-label="卡组模式" value={format}
-                  onChange={(e) => setFormat(e.target.value)}>
-                  <option value="ALL">全部模式</option><option value="2">标准</option><option value="1">狂野</option>
-                </select>
-                <select className="apple-input rounded-lg px-2 py-1.5" aria-label="卡组排序" value={sorting}
-                  onChange={(e) => setSorting(e.target.value)}>
-                  <option value="recent">收藏优先 · 最近更新</option>
-                  <option value="games">对局最多</option>
-                  <option value="name">名称排序</option>
-                </select>
+                <AppleSelect
+                  aria-label="卡组模式"
+                  value={format}
+                  onChange={setFormat}
+                  options={[
+                    { value: "ALL", label: "全部模式" },
+                    { value: "2", label: "标准" },
+                    { value: "1", label: "狂野" },
+                  ]}
+                  className="rounded-lg px-2 py-1.5 text-[11px]"
+                />
+                <AppleSelect
+                  aria-label="卡组排序"
+                  value={sorting}
+                  onChange={setSorting}
+                  options={[
+                    { value: "recent", label: "收藏优先 · 最近更新" },
+                    { value: "games", label: "对局最多" },
+                    { value: "name", label: "名称排序" },
+                  ]}
+                  className="rounded-lg px-2 py-1.5 text-[11px]"
+                />
                 <button type="button" aria-pressed={onlyStars} onClick={() => setOnlyStars(!onlyStars)}
                   className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 ${onlyStars ? "apple-btn-primary" : "apple-btn-secondary"}`}>
                   <Star className="h-3 w-3" /> 只看收藏
@@ -405,6 +406,7 @@ export const DeckLibrary: React.FC<Props> = ({
             <div className="space-y-2 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
               {visibleDecks.map((d) => {
                 const summary = statsById.get(d.id);
+                const deckRecord = formatDeckRecord(summary);
                 const starred = favorites.has(d.id);
                 const cls = CLASS_META[d.heroClass] ?? CLASS_META.NEUTRAL;
                 const isSelected = d.id === selectedId;
@@ -450,19 +452,6 @@ export const DeckLibrary: React.FC<Props> = ({
                           className="rounded-lg p-1.5 text-[var(--text-tertiary)] hover:text-amber-500">
                           <Star className={`h-3.5 w-3.5 ${starred ? "fill-amber-400 text-amber-500" : ""}`} />
                         </button>
-                        {!isActive && (
-                          <button
-                            disabled={inGame}
-                            title={inGame ? "对局进行中不可切换追踪卡组" : "设为当前追踪卡组"}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleSetActive(d.id);
-                            }}
-                            className="apple-btn-secondary rounded-lg px-2.5 py-1 text-[11px] font-medium disabled:opacity-40 disabled:cursor-not-allowed"
-                          >
-                            设为当前
-                          </button>
-                        )}
                         <button
                           disabled={busyDeck || (inGame && isActive)}
                           onClick={(e) => {
@@ -476,10 +465,47 @@ export const DeckLibrary: React.FC<Props> = ({
                         </button>
                       </div>
                     </div>
-                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
-                      <span>{summary ? `${summary.wins + summary.losses + summary.ties} 局 · 胜率 ${summary.winRate.toFixed(1)}%` : "暂无战绩"}</span>
-                      <button type="button" className="inline-flex items-center gap-1 text-[var(--accent-text)] hover:underline"
-                        onClick={(e) => { e.stopPropagation(); onAnalyze(d); }}>
+                    <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                      {deckRecord ? (
+                        <div
+                          title={deckRecord.libraryTitle}
+                          className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-[11px] font-mono leading-none tabular-nums"
+                        >
+                          <span className="inline-flex h-5 items-center rounded-full border border-[var(--border)] bg-[var(--bg-subtle)] px-2 font-semibold leading-none">
+                            <span className="text-emerald-700 dark:text-emerald-300">
+                              {deckRecord.wins}
+                            </span>
+                            <span className="text-[var(--text-tertiary)]">-</span>
+                            <span className="text-rose-700 dark:text-rose-300">
+                              {deckRecord.losses}
+                            </span>
+                            {deckRecord.ties > 0 && (
+                              <>
+                                <span className="text-[var(--text-tertiary)]">-</span>
+                                <span className="text-[var(--text-secondary)]">
+                                  {deckRecord.ties}
+                                </span>
+                              </>
+                            )}
+                          </span>
+                          <span
+                            className={`inline-flex h-5 items-center rounded-full border px-2 font-semibold leading-none ${
+                              deckRecord.isWinning
+                                ? "border-emerald-500/25 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                                : "border-rose-500/25 bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                            }`}
+                          >
+                            {deckRecord.winRateText}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[var(--text-tertiary)]">暂无战绩</span>
+                      )}
+                      <button
+                        type="button"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[var(--accent-text)] hover:underline"
+                        onClick={(e) => { e.stopPropagation(); onAnalyze(d); }}
+                      >
                         <BarChart3 className="h-3 w-3" /> 对阵分析
                       </button>
                     </div>
@@ -533,7 +559,7 @@ export const DeckLibrary: React.FC<Props> = ({
                       }
                     }}
                     title="复制卡组代码到剪贴板"
-                    className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium shrink-0"
+                    className="apple-btn-secondary inline-flex w-[72px] items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[11px] font-medium shrink-0"
                   >
                     {copiedDeckId === selectedDeck.id ? (
                       <>

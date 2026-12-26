@@ -26,6 +26,9 @@ const CTHUN_SKILLS: [(&str, &str); 4] = [
     ("ACTIVATABLE_MINION_ABILITY_USED_4", "BE_013t4"),
 ];
 
+const CHAINBREAKER_HOGGER_CARD_ID: &str = "JAIL_384";
+const CHAINBREAKER_HOGGER_DBF_ID: u32 = 126002;
+
 #[derive(Debug, Clone, Default)]
 struct Entity {
     id: i32,
@@ -49,6 +52,8 @@ struct Entity {
     sog_revealed_card_id: Option<String>,
     hide_from_opponent_hand: bool,
     godfrey_returned: bool,
+    created_in_trigger_entity_id: Option<i32>,
+    created_in_hogger_trigger: bool,
     tags: HashMap<String, String>,
 }
 
@@ -233,6 +238,9 @@ pub struct GameState {
     graveyards: HashMap<i32, PlayerGraveyardLog>,
     mechanic_states: HashMap<i32, PlayerMechanicState>,
     sog_triggers: Vec<(i32, Option<i32>, String)>,
+    hogger_triggered_players: HashSet<i32>,
+    hogger_created_entities: HashMap<i32, HashSet<i32>>,
+    hogger_revealed_copies: HashMap<i32, String>,
     player_playstates: HashMap<i32, String>,
     player_mulligan_states: HashMap<i32, String>,
     mulligan_choice_ids: HashMap<i32, i32>,
@@ -312,6 +320,9 @@ impl Default for GameState {
             graveyards: HashMap::new(),
             mechanic_states: HashMap::new(),
             sog_triggers: Vec::new(),
+            hogger_triggered_players: HashSet::new(),
+            hogger_created_entities: HashMap::new(),
+            hogger_revealed_copies: HashMap::new(),
             player_playstates: HashMap::new(),
             player_mulligan_states: HashMap::new(),
             mulligan_choice_ids: HashMap::new(),
@@ -651,6 +662,22 @@ impl GameState {
                         },
                     );
                 }
+                if self.hogger_created_entities.values().any(|ids| ids.contains(&eid)) {
+                    let known_cid = if !ent.original_card_id.is_empty() {
+                        Some(&ent.original_card_id)
+                    } else if !ent.card_id.is_empty() {
+                        Some(&ent.card_id)
+                    } else if !ent.remembered_card_id.is_empty() {
+                        Some(&ent.remembered_card_id)
+                    } else {
+                        None
+                    };
+                    if let Some(cid) = known_cid {
+                        self.hogger_revealed_copies
+                            .entry(eid)
+                            .or_insert_with(|| cid.clone());
+                    }
+                }
             }
         }
 
@@ -732,6 +759,9 @@ impl GameState {
             self.turn_changed_awaiting_player = false;
             self.player_changed_awaiting_turn = false;
             self.sog_triggers.clear();
+            self.hogger_triggered_players.clear();
+            self.hogger_created_entities.clear();
+            self.hogger_revealed_copies.clear();
         }
         self.match_recorded = false;
         self.secret_engine.reset();
@@ -833,11 +863,32 @@ impl GameState {
             }
             PowerEvent::FullEntity { entity_id, card_id } => {
                 self.current_entity_id = Some(entity_id);
+                let existed_before = self.entities.contains_key(&entity_id);
+                let trigger_frame_entity = if !existed_before {
+                    self.block_stack
+                        .iter()
+                        .rev()
+                        .find(|f| f.block_type == "TRIGGER")
+                        .and_then(|f| f.entity_id)
+                        .filter(|&tid| tid != entity_id)
+                } else {
+                    None
+                };
+                let created_in_hogger_trigger = if !existed_before {
+                    self.active_hogger_trigger_source(card_db)
+                        .is_some_and(|(_, trigger_eid)| trigger_eid != Some(entity_id))
+                } else {
+                    false
+                };
                 let restored_origin = self.pre_reconnect_origins.remove(&entity_id);
                 let ent = self.entities.entry(entity_id).or_insert_with(|| Entity {
                     id: entity_id,
                     ..Default::default()
                 });
+                if !existed_before {
+                    ent.created_in_trigger_entity_id = trigger_frame_entity;
+                    ent.created_in_hogger_trigger = created_in_hogger_trigger;
+                }
                 if let Some(prev) = restored_origin {
                     ent.initial_in_deck = prev.initial_in_deck;
                     if prev.initial_controller > 0 && ent.initial_controller == 0 {
@@ -852,11 +903,7 @@ impl GameState {
                     }
                 }
                 if !card_id.is_empty() {
-                    let is_sog = self.turn <= 1
-                        && card_db
-                            .get_by_id(&card_id)
-                            .map(is_start_of_game_card)
-                            .unwrap_or(false);
+                    let is_sog = self.turn <= 1 && is_start_of_game_card_id(&card_id, card_db);
                     if ent.original_card_id.is_empty() && !ent.transformed {
                         ent.original_card_id = card_id.clone();
                     }
@@ -896,6 +943,11 @@ impl GameState {
                             }
                         }
                     }
+                    if is_chainbreaker_hogger_card_id(&card_id, card_db) {
+                        self.on_hogger_entity_identified(entity_id, &card_id, card_db);
+                    } else {
+                        self.maybe_record_hogger_revealed_copy(entity_id, &card_id);
+                    }
                 }
             }
             PowerEvent::ShowEntity { entity_id, card_id } => {
@@ -904,11 +956,7 @@ impl GameState {
                 }
                 self.current_entity_id = Some(entity_id);
                 let turn = self.turn;
-                let is_sog = !card_id.is_empty()
-                    && card_db
-                        .get_by_id(&card_id)
-                        .map(is_start_of_game_card)
-                        .unwrap_or(false);
+                let is_sog = !card_id.is_empty() && is_start_of_game_card_id(&card_id, card_db);
                 let ent = self.entities.entry(entity_id).or_insert_with(|| Entity {
                     id: entity_id,
                     ..Default::default()
@@ -930,6 +978,13 @@ impl GameState {
                     }
                 }
                 let controller = ent.controller;
+                if !card_id.is_empty() {
+                    if is_chainbreaker_hogger_card_id(&card_id, card_db) {
+                        self.on_hogger_entity_identified(entity_id, &card_id, card_db);
+                    } else {
+                        self.maybe_record_hogger_revealed_copy(entity_id, &card_id);
+                    }
+                }
                 // Detecting local player: during opening hand / mulligan (turn <= 1),
                 // SHOW_ENTITY is ONLY emitted for the local player's cards (except Start-of-Game triggers).
                 if !self.local_player_detected
@@ -1631,21 +1686,13 @@ impl GameState {
                 if block_type == "TRIGGER" && self.turn <= 1 {
                     let ent_meta = entity_id
                         .and_then(|eid| self.entities.get(&eid))
-                        .map(|e| (e.controller, e.card_id.clone(), e.zone.clone()));
+                        .map(|e| (e.effective_initial_controller(), e.card_id.clone(), e.zone.clone()));
                     let sog_cid = if !effect_card_id.is_empty()
-                        && card_db
-                            .get_by_id(&effect_card_id)
-                            .map(is_start_of_game_card)
-                            .unwrap_or(false)
+                        && is_start_of_game_card_id(&effect_card_id, card_db)
                     {
                         Some(effect_card_id.clone())
                     } else if let Some((_, ref cid, _)) = ent_meta {
-                        if !cid.is_empty()
-                            && card_db
-                                .get_by_id(cid)
-                                .map(is_start_of_game_card)
-                                .unwrap_or(false)
-                        {
+                        if !cid.is_empty() && is_start_of_game_card_id(cid, card_db) {
                             Some(cid.clone())
                         } else {
                             None
@@ -1668,6 +1715,9 @@ impl GameState {
                             self.sog_triggers.push((owner_pid, entity_id, cid.clone()));
                         }
                         if owner_pid > 0 {
+                            if is_chainbreaker_hogger_card_id(&cid, card_db) {
+                                self.hogger_triggered_players.insert(owner_pid);
+                            }
                             if let Some(ci) = card_db.get_by_id(&cid) {
                                 if is_godfrey_card(ci) {
                                     self.mechanic_states
@@ -1684,6 +1734,21 @@ impl GameState {
                                     ent.hide_from_opponent_hand = true;
                                 }
                             }
+                        }
+                    }
+                }
+                if block_type == "TRIGGER" {
+                    let is_hogger_trigger = is_chainbreaker_hogger_card_id(&effect_card_id, card_db)
+                        || entity_id
+                            .and_then(|eid| self.entities.get(&eid))
+                            .is_some_and(|e| Self::is_entity_chainbreaker_hogger(e, card_db));
+                    if is_hogger_trigger {
+                        if let Some(owner_pid) = entity_id
+                            .and_then(|eid| self.entities.get(&eid))
+                            .map(|e| e.effective_initial_controller())
+                            .filter(|&p| p > 0)
+                        {
+                            self.hogger_triggered_players.insert(owner_pid);
                         }
                     }
                 }
@@ -1870,6 +1935,197 @@ impl GameState {
         for st in self.mechanic_states.values_mut() {
             st.on_nzoth_cost_entity_left(entity_id);
             st.on_turn_card_cost_entity_left(entity_id);
+        }
+    }
+
+    fn is_entity_chainbreaker_hogger(ent: &Entity, card_db: &CardDb) -> bool {
+        is_chainbreaker_hogger_card_id(&ent.card_id, card_db)
+            || is_chainbreaker_hogger_card_id(&ent.original_card_id, card_db)
+            || is_chainbreaker_hogger_card_id(&ent.remembered_card_id, card_db)
+            || ent
+                .sog_revealed_card_id
+                .as_deref()
+                .is_some_and(|cid| is_chainbreaker_hogger_card_id(cid, card_db))
+    }
+
+    fn is_entity_created_by_hogger(&self, ent: &Entity, card_db: &CardDb) -> bool {
+        if ent
+            .creator_dbf_id
+            .is_some_and(|dbf| is_chainbreaker_hogger_dbf(dbf, card_db))
+        {
+            return true;
+        }
+        for creator_eid in [ent.creator_id, ent.displayed_creator_id]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(creator) = self.entities.get(&creator_eid) {
+                if Self::is_entity_chainbreaker_hogger(creator, card_db) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn is_hogger_created_entity(&self, player_id: i32, entity_id: i32) -> bool {
+        self.hogger_created_entities
+            .get(&player_id)
+            .is_some_and(|ids| ids.contains(&entity_id))
+    }
+
+    fn active_hogger_trigger_source(&self, card_db: &CardDb) -> Option<(i32, Option<i32>)> {
+        for frame in self.block_stack.iter().rev() {
+            if frame.block_type != "TRIGGER" {
+                continue;
+            }
+            if is_chainbreaker_hogger_card_id(&frame.effect_card_id, card_db) {
+                let owner_pid = frame
+                    .entity_id
+                    .and_then(|eid| self.entities.get(&eid))
+                    .map(|e| e.effective_initial_controller())
+                    .unwrap_or(0);
+                return Some((owner_pid, frame.entity_id));
+            }
+            if let Some(eid) = frame.entity_id {
+                if let Some(ent) = self.entities.get(&eid) {
+                    if Self::is_entity_chainbreaker_hogger(ent, card_db) {
+                        return Some((ent.effective_initial_controller(), Some(eid)));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn on_hogger_entity_identified(&mut self, entity_id: i32, card_id: &str, card_db: &CardDb) {
+        let in_own_trigger = self
+            .block_stack
+            .iter()
+            .any(|f| f.block_type == "TRIGGER" && f.entity_id == Some(entity_id));
+        if in_own_trigger {
+            if let Some(owner_pid) = self
+                .entities
+                .get(&entity_id)
+                .map(|e| e.effective_initial_controller())
+                .filter(|&p| p > 0)
+            {
+                self.hogger_triggered_players.insert(owner_pid);
+                if self.turn <= 1
+                    && !self
+                        .sog_triggers
+                        .iter()
+                        .any(|(p, e, c)| *p == owner_pid && *e == Some(entity_id) && c == card_id)
+                {
+                    self.sog_triggers
+                        .push((owner_pid, Some(entity_id), card_id.to_string()));
+                }
+            }
+        }
+        let candidate_eids: Vec<i32> = self
+            .entities
+            .iter()
+            .filter_map(|(&eid, ent)| {
+                if eid == entity_id {
+                    return None;
+                }
+                if ent.creator_id == Some(entity_id)
+                    || ent.displayed_creator_id == Some(entity_id)
+                    || ent.created_in_trigger_entity_id == Some(entity_id)
+                {
+                    Some(eid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for cid_eid in candidate_eids {
+            self.maybe_track_hogger_created_entity(cid_eid, card_db);
+        }
+    }
+
+    fn maybe_record_hogger_revealed_copy(&mut self, entity_id: i32, card_id: &str) {
+        if card_id.is_empty() {
+            return;
+        }
+        if self
+            .hogger_created_entities
+            .values()
+            .any(|ids| ids.contains(&entity_id))
+        {
+            self.hogger_revealed_copies
+                .entry(entity_id)
+                .or_insert_with(|| card_id.to_string());
+        }
+    }
+
+    fn maybe_track_hogger_created_entity(&mut self, entity_id: i32, card_db: &CardDb) {
+        let Some(ent) = self.entities.get(&entity_id) else {
+            return;
+        };
+        if Self::is_entity_chainbreaker_hogger(ent, card_db) {
+            return;
+        }
+        let is_non_card = matches!(
+            ent.card_type.as_str(),
+            "ENCHANTMENT" | "HERO_POWER" | "GAME" | "PLAYER"
+        ) || (!ent.card_id.is_empty()
+            && card_db.get_by_id(&ent.card_id).is_some_and(|ci| {
+                ci.card_type.eq_ignore_ascii_case("ENCHANTMENT")
+                    || ci.card_type.eq_ignore_ascii_case("HERO_POWER")
+            }))
+            || self
+                .opening_hero_entity_ids
+                .values()
+                .any(|&hid| hid == entity_id);
+        if is_non_card {
+            for ids in self.hogger_created_entities.values_mut() {
+                ids.remove(&entity_id);
+            }
+            self.hogger_revealed_copies.remove(&entity_id);
+            return;
+        }
+
+        let by_creator = self.is_entity_created_by_hogger(ent, card_db);
+        let by_trigger_block = ent.zone == "DECK"
+            && (ent.created_in_hogger_trigger
+                || ent
+                    .created_in_trigger_entity_id
+                    .and_then(|tid| self.entities.get(&tid))
+                    .is_some_and(|te| Self::is_entity_chainbreaker_hogger(te, card_db)));
+        if !by_creator && !by_trigger_block {
+            return;
+        }
+        if !matches!(
+            ent.zone.as_str(),
+            "DECK" | "HAND" | "PLAY" | "GRAVEYARD" | "SECRET" | "REMOVEDFROMGAME"
+        ) {
+            return;
+        }
+        let owner_pid = ent.effective_initial_controller();
+        if owner_pid <= 0 {
+            return;
+        }
+        let known_cid = if !ent.original_card_id.is_empty() {
+            Some(ent.original_card_id.clone())
+        } else if !ent.card_id.is_empty() {
+            Some(ent.card_id.clone())
+        } else if !ent.remembered_card_id.is_empty() {
+            Some(ent.remembered_card_id.clone())
+        } else {
+            None
+        };
+
+        self.hogger_triggered_players.insert(owner_pid);
+        self.hogger_created_entities
+            .entry(owner_pid)
+            .or_default()
+            .insert(entity_id);
+        if let Some(e) = self.entities.get_mut(&entity_id) {
+            e.initial_in_deck = false;
+        }
+        if let Some(cid) = known_cid {
+            self.hogger_revealed_copies.entry(entity_id).or_insert(cid);
         }
     }
 
@@ -2490,7 +2746,7 @@ impl GameState {
                 }
                 "CLASS" => {}
                 "ZONE" => {
-                    if prev_zone.is_empty() && value == "DECK" {
+                    if prev_zone.is_empty() && value == "DECK" && !ent.created_in_hogger_trigger {
                         ent.initial_in_deck = true;
                     }
                     if value == "PLAY" && prev_zone != "PLAY" {
@@ -2635,6 +2891,32 @@ impl GameState {
         };
 
         // --- Second-batch event hooks (entity tag stream) ---
+        if matches!(
+            tag,
+            "ZONE" | "CONTROLLER" | "CREATOR" | "DISPLAYED_CREATOR" | "CREATOR_DBID" | "CARDTYPE"
+        ) {
+            if tag == "CONTROLLER" && controller > 0 {
+                let hogger_cid = self.entities.get(&entity_id).and_then(|e| {
+                    if Self::is_entity_chainbreaker_hogger(e, card_db) {
+                        let cid = if !e.card_id.is_empty() {
+                            e.card_id.clone()
+                        } else if !e.original_card_id.is_empty() {
+                            e.original_card_id.clone()
+                        } else {
+                            CHAINBREAKER_HOGGER_CARD_ID.to_string()
+                        };
+                        Some(cid)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cid) = hogger_cid {
+                    self.on_hogger_entity_identified(entity_id, &cid, card_db);
+                }
+            }
+            self.maybe_track_hogger_created_entity(entity_id, card_db);
+        }
+
         // MEND_801: after this loses Divine Shield while in PLAY (not silenced/transformed).
         if tag == "DIVINE_SHIELD"
             && value == "0"
@@ -4021,6 +4303,64 @@ fn is_fyrakk_card_id(card_id: &str, card_db: &CardDb) -> bool {
     false
 }
 
+fn is_chainbreaker_hogger_info(info: &crate::models::CardInfo) -> bool {
+    if info.card_id.eq_ignore_ascii_case(CHAINBREAKER_HOGGER_CARD_ID)
+        || info.dbf_id == CHAINBREAKER_HOGGER_DBF_ID
+    {
+        return true;
+    }
+    let name_lower = info.name.to_ascii_lowercase();
+    if info.name.contains("破链灾星霍格") || name_lower.contains("chainbreaker hogger") {
+        return true;
+    }
+    let text_lower = info.text.to_ascii_lowercase();
+    let zh_fallback = (info.text.contains("对战开始时") || info.text.contains("对局开始时"))
+        && info.text.contains("复制")
+        && info.text.contains("套牌")
+        && info.text.contains("传说");
+    let en_fallback = text_lower.contains("start of game")
+        && text_lower.contains("cop")
+        && text_lower.contains("legendary")
+        && text_lower.contains("deck");
+    zh_fallback || en_fallback
+}
+
+fn is_chainbreaker_hogger_card_id(card_id: &str, card_db: &CardDb) -> bool {
+    if card_id.is_empty() {
+        return false;
+    }
+    if card_id.eq_ignore_ascii_case(CHAINBREAKER_HOGGER_CARD_ID) {
+        return true;
+    }
+    card_db
+        .get_by_id(card_id)
+        .map(is_chainbreaker_hogger_info)
+        .unwrap_or(false)
+}
+
+fn is_chainbreaker_hogger_dbf(dbf_id: u32, card_db: &CardDb) -> bool {
+    if dbf_id == CHAINBREAKER_HOGGER_DBF_ID {
+        return true;
+    }
+    card_db
+        .get_by_dbf(dbf_id)
+        .map(is_chainbreaker_hogger_info)
+        .unwrap_or(false)
+}
+
+fn is_start_of_game_card_id(card_id: &str, card_db: &CardDb) -> bool {
+    if card_id.is_empty() {
+        return false;
+    }
+    if is_chainbreaker_hogger_card_id(card_id, card_db) {
+        return true;
+    }
+    card_db
+        .get_by_id(card_id)
+        .map(is_start_of_game_card)
+        .unwrap_or(false)
+}
+
 /// Detect Start-of-Game effect cards (对战开始时 / Start of Game) so opponent reveals during
 /// Start-of-Game triggers are tracked inside `opponent_known_deck` rather than leaked in `opponent_hand`.
 fn is_start_of_game_card(info: &crate::models::CardInfo) -> bool {
@@ -4031,6 +4371,9 @@ fn is_start_of_game_card(info: &crate::models::CardInfo) -> bool {
         )
     {
         return false;
+    }
+    if is_chainbreaker_hogger_info(info) {
+        return true;
     }
     if info.mechanics.iter().any(|m| {
         let u = m.to_ascii_uppercase();
@@ -9408,6 +9751,912 @@ mod tests {
         gs.apply_scene_transition(Some("GAMEPLAY"), "HUB".to_string());
         gs.reset_for_new_game();
         assert_eq!(gs.match_sequence, 2);
+    }
+
+    fn make_hogger_test_db(cache_dir: &str) -> CardDb {
+        let mut db = CardDb::new(PathBuf::from(cache_dir), "zhCN");
+        let cards = [
+            crate::models::CardInfo {
+                dbf_id: 126002,
+                card_id: "JAIL_384".to_string(),
+                name: "破链灾星霍格".to_string(),
+                cost: 6,
+                card_class: "WARRIOR".to_string(),
+                rarity: "LEGENDARY".to_string(),
+                card_type: "MINION".to_string(),
+                text: "嘲讽。对战开始时：复制你套牌中的所有其他传说卡牌。".to_string(),
+                attack: Some(6),
+                health: Some(6),
+                set: "JAIL".to_string(),
+                mechanics: vec!["TAUNT".to_string(), "START_OF_GAME_KEYWORD".to_string()],
+                collectible: true,
+                ..Default::default()
+            },
+            crate::models::CardInfo {
+                dbf_id: 100253,
+                card_id: "WW_0700".to_string(),
+                name: "孤胆游侠雷诺".to_string(),
+                cost: 8,
+                card_class: "NEUTRAL".to_string(),
+                rarity: "LEGENDARY".to_string(),
+                card_type: "HERO".to_string(),
+                text: "战吼：如果你的牌库里没有相同的牌，清空敌方战场。".to_string(),
+                set: "WILD_WEST".to_string(),
+                collectible: true,
+                ..Default::default()
+            },
+            crate::models::CardInfo {
+                dbf_id: 90749,
+                card_id: "ETC_080".to_string(),
+                name: "乐队经理精英牛头人酋长".to_string(),
+                cost: 4,
+                card_class: "NEUTRAL".to_string(),
+                rarity: "LEGENDARY".to_string(),
+                card_type: "MINION".to_string(),
+                text: "战吼：从你的乐队中发现一张牌。".to_string(),
+                set: "ETC".to_string(),
+                collectible: true,
+                ..Default::default()
+            },
+            crate::models::CardInfo {
+                dbf_id: 200001,
+                card_id: "LEG_ALPHA".to_string(),
+                name: "阿尔法传说".to_string(),
+                cost: 5,
+                card_class: "WARRIOR".to_string(),
+                rarity: "LEGENDARY".to_string(),
+                card_type: "MINION".to_string(),
+                text: "测试传说甲".to_string(),
+                set: "TEST".to_string(),
+                collectible: true,
+                ..Default::default()
+            },
+            crate::models::CardInfo {
+                dbf_id: 200002,
+                card_id: "LEG_BETA".to_string(),
+                name: "贝塔传说".to_string(),
+                cost: 7,
+                card_class: "WARRIOR".to_string(),
+                rarity: "LEGENDARY".to_string(),
+                card_type: "MINION".to_string(),
+                text: "测试传说乙".to_string(),
+                set: "TEST".to_string(),
+                collectible: true,
+                ..Default::default()
+            },
+            crate::models::CardInfo {
+                dbf_id: 200003,
+                card_id: "LEG_SIDEBOARD".to_string(),
+                name: "侧板传说".to_string(),
+                cost: 9,
+                card_class: "NEUTRAL".to_string(),
+                rarity: "LEGENDARY".to_string(),
+                card_type: "MINION".to_string(),
+                text: "侧板内传说牌".to_string(),
+                set: "TEST".to_string(),
+                collectible: true,
+                ..Default::default()
+            },
+            crate::models::CardInfo {
+                dbf_id: 200010,
+                card_id: "WAR_COMMON_2OF".to_string(),
+                name: "盾牌格挡".to_string(),
+                cost: 2,
+                card_class: "WARRIOR".to_string(),
+                rarity: "COMMON".to_string(),
+                card_type: "SPELL".to_string(),
+                text: "获得5点护甲值。抽一张牌。".to_string(),
+                set: "CORE".to_string(),
+                collectible: true,
+                ..Default::default()
+            },
+            crate::models::CardInfo {
+                dbf_id: 200020,
+                card_id: "TTN_454t".to_string(),
+                name: "冰霜疫病".to_string(),
+                cost: 1,
+                card_class: "DEATHKNIGHT".to_string(),
+                rarity: "COMMON".to_string(),
+                card_type: "SPELL".to_string(),
+                text: "抽到时施放".to_string(),
+                set: "TITANS".to_string(),
+                collectible: false,
+                ..Default::default()
+            },
+            crate::models::CardInfo {
+                dbf_id: 200021,
+                card_id: "DAL_060t".to_string(),
+                name: "炸弹".to_string(),
+                cost: 5,
+                card_class: "WARRIOR".to_string(),
+                rarity: "COMMON".to_string(),
+                card_type: "SPELL".to_string(),
+                text: "抽到时施放：对你造成5点伤害。".to_string(),
+                set: "DALARAN".to_string(),
+                collectible: false,
+                ..Default::default()
+            },
+        ];
+        for c in cards {
+            db.insert_card_for_test(c);
+        }
+        db
+    }
+
+    #[test]
+    fn test_chainbreaker_hogger_form_a_explicit_copies_and_no_double_count() {
+        let db = make_hogger_test_db("target/test_cache_hogger_a");
+        let mut gs = GameState::default();
+        gs.set_active_deck(Some(Deck {
+            id: "war-hogger-a".to_string(),
+            name: "霍格战A".to_string(),
+            hero_class: "WARRIOR".to_string(),
+            format: 2,
+            deck_code: "AAEC".to_string(),
+            cards: vec![
+                DeckCardEntry { dbf_id: 126002, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 90749, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200001, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200003, count: 1, sideboard_owner: Some(90749) },
+                DeckCardEntry { dbf_id: 200010, count: 2, sideboard_owner: None },
+            ],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "FULL_ENTITY - Creating ID=10 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=11 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=12 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=13 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=14 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+                "BLOCK_START BlockType=TRIGGER Entity=[entityName=破链灾星霍格 id=10 zone=DECK zonePos=0 cardId=JAIL_384 player=1] EffectCardId=JAIL_384 EffectIndex=0 Target=0 SubOption=-1",
+                "SHOW_ENTITY - Updating Entity=10 CardID=JAIL_384",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=80 CardID=ETC_080",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=CREATOR_DBID value=126002",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=81 CardID=LEG_ALPHA",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=CREATOR_DBID value=126002",
+                "tag=ZONE value=DECK",
+                "BLOCK_END",
+            ],
+        );
+
+        let snap = gs.snapshot(&db);
+        let gen_cards: Vec<(&str, i32)> = snap
+            .player_deck
+            .iter()
+            .filter(|c| c.generated)
+            .map(|c| (c.card_id.as_str(), c.remaining))
+            .collect();
+        assert_eq!(gen_cards, vec![("ETC_080", 1), ("LEG_ALPHA", 1)]);
+        assert!(!snap.player_deck.iter().any(|c| c.card_id == "LEG_SIDEBOARD"));
+        assert!(!snap.player_deck.iter().any(|c| c.card_id == "JAIL_384" && c.generated));
+        let total_rem: i32 = snap.player_deck.iter().map(|c| c.remaining).sum();
+        assert_eq!(total_rem, snap.player_deck_count);
+        assert_eq!(snap.player_deck_count, 7);
+        assert!(!snap.deck_status.is_highlander_deck);
+        assert!(!snap.deck_status.has_duplicates);
+        assert!(snap.deck_status.duplicates.is_empty());
+    }
+
+    #[test]
+    fn test_chainbreaker_hogger_form_b_hidden_copies_draw_reveal_and_cap() {
+        let db = make_hogger_test_db("target/test_cache_hogger_b");
+        let mut gs = GameState::default();
+        gs.set_active_deck(Some(Deck {
+            id: "war-hogger-b".to_string(),
+            name: "霍格战B".to_string(),
+            hero_class: "WARRIOR".to_string(),
+            format: 2,
+            deck_code: "AAEC".to_string(),
+            cards: vec![
+                DeckCardEntry { dbf_id: 126002, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 90749, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200001, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200002, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200003, count: 1, sideboard_owner: Some(90749) },
+                DeckCardEntry { dbf_id: 200010, count: 2, sideboard_owner: None },
+            ],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+
+        // 6 base deck entities; entity 11 (LEG_ALPHA) is already drawn into opening hand before Hogger triggers.
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "FULL_ENTITY - Creating ID=10 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=11 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=12 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=13 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=14 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=15 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                // Draw opening hand card LEG_ALPHA (entity 11)
+                "SHOW_ENTITY - Updating Entity=11 CardID=LEG_ALPHA",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=HAND",
+                "TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+                // Hogger triggers with empty EffectCardId; revealed via SHOW_ENTITY inside TRIGGER block,
+                // and creates 3 hidden CardID="" copies in DECK (IDs 80, 81, 82).
+                "BLOCK_START BlockType=TRIGGER Entity=[entityName=破链灾星霍格 id=10 zone=DECK zonePos=0 cardId=JAIL_384 player=1] EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+                "SHOW_ENTITY - Updating Entity=10 CardID=JAIL_384",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=80 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=81 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=82 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "BLOCK_END",
+            ],
+        );
+
+        let snap1 = gs.snapshot(&db);
+        let gen1: Vec<(&str, i32)> = snap1
+            .player_deck
+            .iter()
+            .filter(|c| c.generated)
+            .map(|c| (c.card_id.as_str(), c.remaining))
+            .collect();
+        // All 3 other main-deck legendaries (including opening-hand LEG_ALPHA), no Hogger, no sideboard!
+        assert_eq!(
+            gen1,
+            vec![("ETC_080", 1), ("LEG_ALPHA", 1), ("LEG_BETA", 1)]
+        );
+        // Base LEG_ALPHA was drawn into opening hand -> remaining 0, while generated copy is remaining 1.
+        let base_alpha = snap1
+            .player_deck
+            .iter()
+            .find(|c| c.card_id == "LEG_ALPHA" && !c.generated)
+            .unwrap();
+        assert_eq!(base_alpha.remaining, 0);
+        let sum1: i32 = snap1.player_deck.iter().map(|c| c.remaining).sum();
+        assert_eq!(sum1, snap1.player_deck_count);
+        assert_eq!(snap1.player_deck_count, 8);
+
+        // Draw Hogger-created entity 81 -> reveals as LEG_BETA: must NOT deduct base LEG_BETA,
+        // and must automatically remove LEG_BETA from the synthesized Hogger pool.
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "TAG_CHANGE Entity=GameEntity tag=TURN value=2",
+                "SHOW_ENTITY - Updating Entity=81 CardID=LEG_BETA",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=HAND",
+            ],
+        );
+
+        let snap2 = gs.snapshot(&db);
+        let base_beta = snap2
+            .player_deck
+            .iter()
+            .find(|c| c.card_id == "LEG_BETA" && !c.generated)
+            .unwrap();
+        assert_eq!(base_beta.remaining, 1, "Drawing Hogger copy must not deduct base copy");
+        let gen2: Vec<(&str, i32)> = snap2
+            .player_deck
+            .iter()
+            .filter(|c| c.generated)
+            .map(|c| (c.card_id.as_str(), c.remaining))
+            .collect();
+        assert_eq!(gen2, vec![("ETC_080", 1), ("LEG_ALPHA", 1)]);
+        let sum2: i32 = snap2.player_deck.iter().map(|c| c.remaining).sum();
+        assert_eq!(sum2, snap2.player_deck_count);
+        assert_eq!(snap2.player_deck_count, 7);
+
+        // 99-card deck limit truncation check: only 2 hidden Hogger entities created for 3 legendaries.
+        let mut gs_cap = GameState::default();
+        gs_cap.set_active_deck(gs.active_deck.clone());
+        replay_events(
+            &mut gs_cap,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "FULL_ENTITY - Creating ID=10 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=11 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=12 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=13 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=14 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=15 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+                "BLOCK_START BlockType=TRIGGER Entity=[entityName=破链灾星霍格 id=10 zone=DECK zonePos=0 cardId=JAIL_384 player=1] EffectCardId=JAIL_384 EffectIndex=0 Target=0 SubOption=-1",
+                "SHOW_ENTITY - Updating Entity=10 CardID=JAIL_384",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=90 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=91 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "BLOCK_END",
+            ],
+        );
+        let snap_cap = gs_cap.snapshot(&db);
+        let gen_cap_count: i32 = snap_cap
+            .player_deck
+            .iter()
+            .filter(|c| c.generated)
+            .map(|c| c.remaining)
+            .sum();
+        assert_eq!(gen_cap_count, 2, "Synthesized copies must be capped by hidden Hogger entities in DECK");
+        let sum_cap: i32 = snap_cap.player_deck.iter().map(|c| c.remaining).sum();
+        assert_eq!(sum_cap, snap_cap.player_deck_count);
+    }
+
+    #[test]
+    fn test_chainbreaker_hogger_opponent_known_deck_and_play_deduction() {
+        let db = make_hogger_test_db("target/test_cache_hogger_opp");
+        let mut gs = GameState::default();
+        for line in [
+            "D 12:00:00.000 GameState.DebugPrintPower() - CREATE_GAME",
+            "D 12:00:00.002 GameState.DebugPrintPower() - GameEntity EntityID=1",
+            "D 12:00:00.003 GameState.DebugPrintPower() - Player EntityID=2 PlayerID=1",
+            "D 12:00:00.004 GameState.DebugPrintPower() - Player EntityID=3 PlayerID=2",
+            "D 12:00:00.005 GameState.DebugPrintGame() - PlayerID=1, PlayerName=Local#1001",
+            "D 12:00:00.006 GameState.DebugPrintGame() - PlayerID=2, PlayerName=UNKNOWN HUMAN PLAYER",
+            "D 12:00:00.010 GameState.DebugPrintPower() - FULL_ENTITY - Creating ID=42 CardID=",
+            "D 12:00:00.011 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:00.012 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.013 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            "D 12:00:00.020 GameState.DebugPrintPower() - BLOCK_START BlockType=TRIGGER Entity=[entityName=破链灾星霍格 id=42 zone=DECK zonePos=0 cardId=JAIL_384 player=2] EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+            "D 12:00:00.021 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=42 CardID=JAIL_384",
+            "D 12:00:00.022 GameState.DebugPrintPower() -     tag=CONTROLLER value=2",
+            "D 12:00:00.023 GameState.DebugPrintPower() -     tag=ZONE value=DECK",
+            "D 12:00:00.024 GameState.DebugPrintPower() - HIDE_ENTITY - Entity=42 tag=ZONE value=DECK",
+            "D 12:00:00.025 GameState.DebugPrintPower() - BLOCK_END",
+            // Opponent draws Hogger later: must stay hidden in opponent_hand and visible in opponent_known_deck.
+            "D 12:00:20.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=4",
+            "D 12:00:20.010 GameState.DebugPrintPower() - TAG_CHANGE Entity=42 tag=ZONE value=HAND",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+
+        let snap1 = gs.snapshot(&db);
+        assert_eq!(snap1.opponent_known_deck.len(), 1);
+        assert_eq!(snap1.opponent_known_deck[0].card_id, "JAIL_384");
+        assert_eq!(snap1.opponent_hand.len(), 1);
+        assert!(
+            snap1.opponent_hand[0].revealed_card_id.is_none(),
+            "Opponent Start-of-Game Hogger must not leak in opponent_hand"
+        );
+
+        // Opponent plays Hogger -> removed from opponent_known_deck.
+        for line in [
+            "D 12:01:00.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=12",
+            "D 12:01:00.010 GameState.DebugPrintPower() - BLOCK_START BlockType=PLAY Entity=[entityName=破链灾星霍格 id=42 zone=HAND zonePos=1 cardId=JAIL_384 player=2] EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+            "D 12:01:00.011 GameState.DebugPrintPower() - SHOW_ENTITY - Updating Entity=42 CardID=JAIL_384",
+            "D 12:01:00.012 GameState.DebugPrintPower() -     tag=CARDTYPE value=MINION",
+            "D 12:01:00.013 GameState.DebugPrintPower() - TAG_CHANGE Entity=42 tag=ZONE value=PLAY",
+            "D 12:01:00.014 GameState.DebugPrintPower() - BLOCK_END",
+        ] {
+            gs.apply_event(parse_power_line(line).unwrap(), &db, &[]);
+        }
+
+        let snap2 = gs.snapshot(&db);
+        assert!(snap2.opponent_known_deck.is_empty());
+        assert_eq!(snap2.opponent_played.len(), 1);
+        assert_eq!(snap2.opponent_played[0].card_id, "JAIL_384");
+    }
+
+    #[test]
+    fn test_chainbreaker_hogger_reconnect_rewind_and_new_game_reset() {
+        let db = make_hogger_test_db("target/test_cache_hogger_lifecycle");
+        let mut gs = GameState::default();
+        gs.set_active_deck(Some(Deck {
+            id: "war-hogger-life".to_string(),
+            name: "霍格生命周期".to_string(),
+            hero_class: "WARRIOR".to_string(),
+            format: 2,
+            deck_code: "AAEC".to_string(),
+            cards: vec![
+                DeckCardEntry { dbf_id: 126002, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 90749, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200001, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200002, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200010, count: 1, sideboard_owner: None },
+            ],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "FULL_ENTITY - Creating ID=10 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=11 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=12 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=13 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=14 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+                "BLOCK_START BlockType=TRIGGER Entity=[entityName=破链灾星霍格 id=10 zone=DECK zonePos=0 cardId=JAIL_384 player=1] EffectCardId=JAIL_384 EffectIndex=0 Target=0 SubOption=-1",
+                "SHOW_ENTITY - Updating Entity=10 CardID=JAIL_384",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=80 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=81 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=82 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "BLOCK_END",
+                // Draw base spell entity 14 (WAR_COMMON_2OF) and Hogger copy 80 (ETC_080)
+                "TAG_CHANGE Entity=GameEntity tag=TURN value=2",
+                "SHOW_ENTITY - Updating Entity=14 CardID=WAR_COMMON_2OF",
+                "tag=CONTROLLER value=1",
+                "tag=CARDTYPE value=SPELL",
+                "tag=ZONE value=HAND",
+                "SHOW_ENTITY - Updating Entity=80 CardID=ETC_080",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=HAND",
+            ],
+        );
+
+        // 1. Same-match reconnect (CREATE_GAME without lobby exit or match end):
+        //    80 was already drawn as ETC_080 (absent from DECK), 81 and 82 remain hidden in DECK.
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "FULL_ENTITY - Creating ID=10 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=11 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=12 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=13 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=14 CardID=WAR_COMMON_2OF",
+                "tag=CONTROLLER value=1",
+                "tag=CARDTYPE value=SPELL",
+                "tag=ZONE value=HAND",
+                "FULL_ENTITY - Creating ID=81 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=82 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "TAG_CHANGE Entity=GameEntity tag=TURN value=3",
+            ],
+        );
+
+        let snap_reconn = gs.snapshot(&db);
+        let gen_reconn: Vec<&str> = snap_reconn
+            .player_deck
+            .iter()
+            .filter(|c| c.generated)
+            .map(|c| c.card_id.as_str())
+            .collect();
+        assert_eq!(
+            gen_reconn,
+            vec!["LEG_ALPHA", "LEG_BETA"],
+            "Reconnect must preserve Hogger state and remember already-drawn ETC_080"
+        );
+
+        // 2. Play spell entity 14 from hand which draws & reveals Hogger copy 81 (LEG_ALPHA),
+        //    then rewind via GAME_RESET + RESET_GAME restoring entity 81 back into DECK hidden.
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "BLOCK_START BlockType=PLAY Entity=14 EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+                "TAG_CHANGE Entity=14 tag=ZONE value=GRAVEYARD",
+                "SHOW_ENTITY - Updating Entity=81 CardID=LEG_ALPHA",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=HAND",
+                "BLOCK_END",
+            ],
+        );
+        let snap_after_play = gs.snapshot(&db);
+        let gen_after_play: Vec<&str> = snap_after_play
+            .player_deck
+            .iter()
+            .filter(|c| c.generated)
+            .map(|c| c.card_id.as_str())
+            .collect();
+        assert_eq!(gen_after_play, vec!["LEG_BETA"]);
+
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "BLOCK_START BlockType=GAME_RESET Entity=14 EffectCardId= EffectIndex=0 Target=0 SubOption=-1",
+                "RESET_GAME",
+                "FULL_ENTITY - Creating ID=10 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=11 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=12 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=13 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=14 CardID=WAR_COMMON_2OF",
+                "tag=CONTROLLER value=1",
+                "tag=CARDTYPE value=SPELL",
+                "tag=ZONE value=HAND",
+                "FULL_ENTITY - Creating ID=81 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=82 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "BLOCK_END",
+            ],
+        );
+        let snap_after_rewind = gs.snapshot(&db);
+        let gen_after_rewind: Vec<&str> = snap_after_rewind
+            .player_deck
+            .iter()
+            .filter(|c| c.generated)
+            .map(|c| c.card_id.as_str())
+            .collect();
+        assert_eq!(
+            gen_after_rewind,
+            vec!["LEG_ALPHA", "LEG_BETA"],
+            "RESET_GAME rewind must restore Hogger revealed copies cleanly"
+        );
+
+        // 3. New game after returning to lobby clears all Hogger tracking state.
+        gs.apply_scene_transition(Some("GAMEPLAY"), "HUB".to_string());
+        replay_events(&mut gs, &db, &["CREATE_GAME"]);
+        assert!(gs.hogger_triggered_players.is_empty());
+        assert!(gs.hogger_created_entities.is_empty());
+        assert!(gs.hogger_revealed_copies.is_empty());
+    }
+
+    #[test]
+    fn test_compute_deck_status_non_highlander_vs_highlander_and_sorting() {
+        let db = make_hogger_test_db("target/test_cache_deck_status_rules");
+
+        // Branch A: Non-highlander deck with 2-of non-legendary + local Hogger copies -> NO duplicate alert!
+        let mut gs_non_hl = GameState::default();
+        gs_non_hl.set_active_deck(Some(Deck {
+            id: "non-hl-war".to_string(),
+            name: "常规霍格战".to_string(),
+            hero_class: "WARRIOR".to_string(),
+            format: 2,
+            deck_code: "AAEC".to_string(),
+            cards: vec![
+                DeckCardEntry { dbf_id: 126002, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200001, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200010, count: 2, sideboard_owner: None },
+            ],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+        replay_events(
+            &mut gs_non_hl,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "FULL_ENTITY - Creating ID=10 CardID=JAIL_384",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=11 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=12 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=13 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=20 CardID=LEG_ALPHA",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                // Opponent minion on board (entity 40)
+                "FULL_ENTITY - Creating ID=40 CardID=LEG_BETA",
+                "tag=CONTROLLER value=2",
+                "tag=CARDTYPE value=MINION",
+                "tag=ZONE value=PLAY",
+            ],
+        );
+
+        let snap_clean = gs_non_hl.snapshot(&db);
+        assert!(!snap_clean.deck_status.is_highlander_deck);
+        assert!(!snap_clean.deck_status.has_duplicates);
+        assert!(snap_clean.deck_status.duplicates.is_empty());
+
+        // Branch B: Opponent shuffles 2 Frost Plagues (creator = opponent minion 40) and
+        //           3 Bombs (creator = opponent Player entity 3) into local deck.
+        //           Non-highlander deck must NEVER show top duplicate banner (duplicates empty),
+        //           while generated plagues/bombs and Hogger copies still render in player_deck.
+        replay_events(
+            &mut gs_non_hl,
+            &db,
+            &[
+                "FULL_ENTITY - Creating ID=50 CardID=TTN_454t",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=40",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=51 CardID=TTN_454t",
+                "tag=CONTROLLER value=1",
+                "tag=DISPLAYED_CREATOR value=40",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=52 CardID=DAL_060t",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=3",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=53 CardID=DAL_060t",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=3",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=54 CardID=DAL_060t",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=3",
+                "tag=ZONE value=DECK",
+            ],
+        );
+
+        let snap_opp_tokens = gs_non_hl.snapshot(&db);
+        assert!(!snap_opp_tokens.deck_status.is_highlander_deck);
+        assert!(!snap_opp_tokens.deck_status.has_duplicates);
+        assert!(snap_opp_tokens.deck_status.duplicates.is_empty());
+        // Opponent-shuffled tokens and local Hogger copies still appear in player_deck as generated!
+        assert_eq!(
+            snap_opp_tokens
+                .player_deck
+                .iter()
+                .find(|c| c.card_id == "DAL_060t" && c.generated)
+                .map(|c| c.remaining),
+            Some(3)
+        );
+        assert_eq!(
+            snap_opp_tokens
+                .player_deck
+                .iter()
+                .find(|c| c.card_id == "TTN_454t" && c.generated)
+                .map(|c| c.remaining),
+            Some(2)
+        );
+        assert_eq!(
+            snap_opp_tokens
+                .player_deck
+                .iter()
+                .find(|c| c.card_id == "LEG_ALPHA" && c.generated)
+                .map(|c| c.remaining),
+            Some(1)
+        );
+
+        // Branch C: Highlander deck starts ready, then breaks on Hogger copies & opponent plagues,
+        //           and duplicates sort by count DESC, is_generated DESC, name ASC.
+        let mut gs_hl = GameState::default();
+        gs_hl.set_active_deck(Some(Deck {
+            id: "hl-hogger".to_string(),
+            name: "宇宙霍格战".to_string(),
+            hero_class: "WARRIOR".to_string(),
+            format: 2,
+            deck_code: "AAEC".to_string(),
+            cards: vec![
+                DeckCardEntry { dbf_id: 100253, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 126002, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200001, count: 1, sideboard_owner: None },
+                DeckCardEntry { dbf_id: 200002, count: 1, sideboard_owner: None },
+            ],
+            created_at: 0,
+            updated_at: 0,
+            hsguru_deck_id: None,
+            hsguru_archetype: None,
+        }));
+        replay_events(
+            &mut gs_hl,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "Player EntityID=2 PlayerID=1",
+                "Player EntityID=3 PlayerID=2",
+                "FULL_ENTITY - Creating ID=10 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=11 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=12 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=13 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "TAG_CHANGE Entity=GameEntity tag=TURN value=1",
+            ],
+        );
+        let snap_hl_ready = gs_hl.snapshot(&db);
+        assert!(snap_hl_ready.deck_status.is_highlander_deck);
+        assert!(!snap_hl_ready.deck_status.has_duplicates);
+        assert!(snap_hl_ready.deck_status.duplicates.is_empty());
+
+        replay_events(
+            &mut gs_hl,
+            &db,
+            &[
+                "BLOCK_START BlockType=TRIGGER Entity=[entityName=破链灾星霍格 id=10 zone=DECK zonePos=0 cardId=JAIL_384 player=1] EffectCardId=JAIL_384 EffectIndex=0 Target=0 SubOption=-1",
+                "SHOW_ENTITY - Updating Entity=10 CardID=JAIL_384",
+                "tag=CONTROLLER value=1",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=80 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=81 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=82 CardID=",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=10",
+                "tag=ZONE value=DECK",
+                "BLOCK_END",
+                // Also add 3 opponent Frost Plagues -> count=3 must sort ahead of count=2 legendaries
+                "FULL_ENTITY - Creating ID=90 CardID=TTN_454t",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=3",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=91 CardID=TTN_454t",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=3",
+                "tag=ZONE value=DECK",
+                "FULL_ENTITY - Creating ID=92 CardID=TTN_454t",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=3",
+                "tag=ZONE value=DECK",
+            ],
+        );
+
+        let snap_hl = gs_hl.snapshot(&db);
+        assert!(snap_hl.deck_status.is_highlander_deck);
+        assert!(snap_hl.deck_status.has_duplicates);
+        assert_eq!(snap_hl.deck_status.duplicates.len(), 4);
+        assert_eq!(snap_hl.deck_status.duplicates[0].card_id, "TTN_454t");
+        assert_eq!(snap_hl.deck_status.duplicates[0].count, 3);
+        assert!(snap_hl.deck_status.duplicates[0].is_generated);
+        let legend_names: Vec<&str> = snap_hl.deck_status.duplicates[1..]
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        let mut sorted_legend_names = legend_names.clone();
+        sorted_legend_names.sort();
+        assert_eq!(legend_names, sorted_legend_names);
+        assert!(snap_hl.deck_status.duplicates[1..]
+            .iter()
+            .all(|d| d.count == 2 && d.is_generated));
+        assert!(!snap_hl
+            .deck_status
+            .duplicates
+            .iter()
+            .any(|d| d.card_id == "JAIL_384"));
+
+        // Tie-breaker check on compute_deck_status directly: count DESC, is_generated DESC, name ASC.
+        let synthetic_deck = vec![
+            crate::models::ResolvedDeckCard::from_card_info(200010, "WAR_COMMON_2OF".to_string(), "A_Base".to_string(), None, 2, 2, false),
+            crate::models::ResolvedDeckCard::from_card_info(200001, "LEG_ALPHA".to_string(), "Z_Gen".to_string(), None, 2, 2, true),
+            crate::models::ResolvedDeckCard::from_card_info(200021, "DAL_060t".to_string(), "M_Three".to_string(), None, 3, 3, false),
+        ];
+        let status_tie = gs_hl.compute_deck_status(&synthetic_deck, 1, &db);
+        assert!(status_tie.is_highlander_deck);
+        assert_eq!(
+            status_tie
+                .duplicates
+                .iter()
+                .map(|d| (d.card_id.as_str(), d.count, d.is_generated))
+                .collect::<Vec<_>>(),
+            vec![
+                ("DAL_060t", 3, false),
+                ("LEG_ALPHA", 2, true),
+                ("WAR_COMMON_2OF", 2, false),
+            ]
+        );
     }
 
 }

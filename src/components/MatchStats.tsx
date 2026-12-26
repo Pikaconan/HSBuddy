@@ -23,6 +23,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { MatchupAnalysis } from "./MatchupAnalysis";
+import { AppleSelect } from "./AppleSelect";
 import { api } from "../lib/tauri";
 import {
   CLASS_META,
@@ -1249,39 +1250,55 @@ export const MatchStats: React.FC<Props> = ({
                 ))}
               </div>
 
-              <select aria-label="先后手" value={initiative}
-                onChange={(e) => { setInitiative(e.target.value); setPage(1); }}
-                className="apple-input rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px]">
-                <option value="ALL">全部先后手</option>
-                <option value="FIRST">先手</option>
-                <option value="COIN">后手</option>
-              </select>
+              <AppleSelect
+                aria-label="先后手"
+                value={initiative}
+                onChange={(v) => {
+                  setInitiative(v);
+                  setPage(1);
+                }}
+                options={[
+                  { value: "ALL", label: "全部先后手" },
+                  { value: "FIRST", label: "先手" },
+                  { value: "COIN", label: "后手" },
+                ]}
+                className="rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px]"
+              />
               {(deckOptions.length > 0 || deckFilter !== "ALL") && (
-                <select
+                <AppleSelect
                   aria-label="战绩卡组"
                   style={{ maxWidth: "min(18rem, 100%)" }}
                   value={deckFilter}
-                  onChange={(e) => {
-                    setDeckFilter(e.target.value);
+                  onChange={(v) => {
+                    setDeckFilter(v);
                     setPage(1);
                   }}
-                  className="apple-input rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px]"
-                >
-                  <option value="ALL">全部卡组</option>
-                  {deckFilter !== "ALL" && !deckOptions.some((opt) => opt.key === deckFilter) && (
-                    <option value={deckFilter}>{initialDeck && deckFilter === `id:${initialDeck.id}` ? initialDeck.name : "所选卡组"}</option>
-                  )}
-                  {deckOptions.map((opt) => {
-                    const clsZh = CLASS_META[opt.playerClass]?.zh ?? opt.playerClass;
-                    const display =
-                      opt.label === opt.playerClass ? `${clsZh} (未绑定)` : opt.label;
-                    return (
-                      <option key={opt.key} value={opt.key}>
-                        {display} ({opt.count})
-                      </option>
-                    );
-                  })}
-                </select>
+                  options={[
+                    { value: "ALL", label: "全部卡组" },
+                    ...(deckFilter !== "ALL" &&
+                    !deckOptions.some((opt) => opt.key === deckFilter)
+                      ? [
+                          {
+                            value: deckFilter,
+                            label:
+                              initialDeck && deckFilter === `id:${initialDeck.id}`
+                                ? initialDeck.name
+                                : "所选卡组",
+                          },
+                        ]
+                      : []),
+                    ...deckOptions.map((opt) => {
+                      const clsZh = CLASS_META[opt.playerClass]?.zh ?? opt.playerClass;
+                      const display =
+                        opt.label === opt.playerClass ? `${clsZh} (未绑定)` : opt.label;
+                      return {
+                        value: opt.key,
+                        label: `${display} (${opt.count})`,
+                      };
+                    }),
+                  ]}
+                  className="rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px]"
+                />
               )}
 
               {hasActiveMatchFilters && (

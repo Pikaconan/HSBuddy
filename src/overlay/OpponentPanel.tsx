@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { api } from "../lib/tauri";
+import { buildOpponentPanelMaxHeightCss } from "../lib/opponentPanelLayout";
 import { CLASS_META, cardTileUrl, type AppSettings, type GameStateSnapshot } from "../types/tracker";
 import { DraggablePanel, type PanelControls } from "./DraggablePanel";
 import { type OverlayTargets, ORIGIN_META } from "./targets";
@@ -35,13 +36,17 @@ export function OpponentPanel({
   }, [state?.opponentName]);
 
   if (!visible) return null;
+  const panelMaxHeight = buildOpponentPanelMaxHeightCss(controls.scale);
   return (
     <DraggablePanel
       panelKey="opponentPanel"
       {...controls}
       title="对手追踪"
     >
-      <div className="w-60 max-h-[calc(100vh-80px)] flex flex-col overflow-hidden rounded-2xl">
+      <div
+        className="w-60 flex flex-col overflow-hidden rounded-2xl"
+        style={{ maxHeight: panelMaxHeight }}
+      >
         <div className="flex items-center justify-between gap-1.5 border-b border-white/10 px-3 py-2 shrink-0">
           <div className="flex items-center gap-1 min-w-0">
             <span className="truncate text-xs font-bold text-slate-100">

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
+import { AppleSelect } from "./AppleSelect";
 import {
   AlertTriangle,
   Check,
@@ -1110,18 +1111,19 @@ export const BnetAccountManager: React.FC<Props> = ({
               )}
               <div className="space-y-1">
                 <label className="font-medium text-[var(--text-secondary)]">区服标签</label>
-                <select
+                <AppleSelect
+                  aria-label="区服标签"
                   value={editRegion}
-                  onChange={(e) => setEditRegion(e.target.value)}
-                  className="apple-input w-full rounded-xl px-3 py-2 text-xs"
-                >
-                  <option value="">默认 / 不指定区服</option>
-                  {REGION_OPTIONS.map((r) => (
-                    <option key={r.code} value={r.code}>
-                      {r.label}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setEditRegion}
+                  options={[
+                    { value: "", label: "默认 / 不指定区服" },
+                    ...REGION_OPTIONS.map((r) => ({
+                      value: r.code,
+                      label: r.label,
+                    })),
+                  ]}
+                  className="w-full rounded-xl px-3 py-2 text-xs"
+                />
               </div>
             </div>
 

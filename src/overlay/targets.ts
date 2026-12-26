@@ -19,7 +19,7 @@ export type HoverMeta =
       counter: MechanicCounter;
     };
 
-export type HoverItem = HoverMeta & { rect: DOMRect };
+export type HoverItem = HoverMeta & { rect: DOMRect; targetKey?: string };
 
 export interface OverlayTargets {
   registerTarget: (key: string, meta: HoverMeta) => (el: HTMLElement | null) => void;
