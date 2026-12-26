@@ -542,10 +542,25 @@ pub struct MatchupBreakdown {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MatchPageRow {
+    #[serde(flatten)]
+    pub record: MatchRecord,
+    pub has_timeline: bool,
+    pub has_review: bool,
+}
+impl std::ops::Deref for MatchPageRow {
+    type Target = MatchRecord;
+    fn deref(&self) -> &MatchRecord {
+        &self.record
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MatchPageResult {
     /// Across all pages and all opponents, with the other filters applied.
     pub matchups: Vec<MatchupBreakdown>,
-    pub items: Vec<MatchRecord>,
+    pub items: Vec<MatchPageRow>,
     pub total_count: usize,
     pub page: usize,
     pub page_size: usize,
@@ -932,6 +947,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub ai_advisor_base_url: String,
     #[serde(default)]
+    pub ai_advisor_has_api_key: bool,
+    #[serde(default, skip_serializing)]
     pub ai_advisor_api_key: String,
     #[serde(default)]
     pub ai_advisor_live_model: String,
@@ -993,6 +1010,7 @@ impl Default for AppSettings {
             ai_advisor_enabled: false,
             ai_advisor_base_url: String::new(),
             ai_advisor_api_key: String::new(),
+            ai_advisor_has_api_key: false,
             ai_advisor_live_model: String::new(),
             ai_advisor_review_model: String::new(),
             ai_advisor_extra_prompt: String::new(),

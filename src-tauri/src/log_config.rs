@@ -138,21 +138,7 @@ pub fn ensure_log_config_at(path: &std::path::Path) -> Result<(), String> {
         }
     }
 
-    let tmp_path = path.with_extension("config.hearthlens.tmp");
-    fs::write(&tmp_path, &serialized).map_err(|e| format!("写入临时 log.config 失败: {}", e))?;
-    // On Windows fs::rename fails when destination exists; copy-then-remove keeps write atomic-safe
-    // while preserving the existing backup in case of failure.
-    if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        if let Err(copy_err) = fs::copy(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "替换 log.config 失败: {} / {}",
-                rename_err, copy_err
-            ));
-        }
-        let _ = fs::remove_file(&tmp_path);
-    }
-
+    crate::atomic_file::replace(path, serialized.as_bytes())?;
     Ok(())
 }
 

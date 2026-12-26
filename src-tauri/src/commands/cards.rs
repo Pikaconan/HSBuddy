@@ -45,7 +45,7 @@ pub(crate) async fn get_card_art_path(
     kind: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let db = state.card_db.read().await;
+    let db = state.card_db.read().await.art_source();
     db.ensure_card_art(&card_id, &kind).await
 }
 

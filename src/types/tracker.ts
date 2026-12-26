@@ -242,7 +242,7 @@ export interface ActiveSecretGroup {
 }
 
 export type GameSummary = Pick<
-  GameStateSnapshot, "inGame" | "activeDeckId" | "suggestedDeckId" | "suggestedDeckName"
+  GameStateSnapshot, "phase" | "turn" | "inGame" | "activeDeckId" | "suggestedDeckId" | "suggestedDeckName"
 >;
 
 export interface GameStateSnapshot {
@@ -407,6 +407,8 @@ export interface RecordingListItem {
 }
 
 export interface MatchRecord {
+  hasReview?: boolean;
+  hasTimeline?: boolean;
   id: string;
   deckId?: string | null;
   deckName?: string | null;
@@ -608,6 +610,7 @@ export interface AppSettings {
   hearthpilotDevice?: "auto" | "cuda" | "cpu" | string;
   aiAdvisorEnabled?: boolean;
   aiAdvisorBaseUrl?: string;
+  aiAdvisorHasApiKey?: boolean;
   aiAdvisorApiKey?: string;
   aiAdvisorLiveModel?: string;
   aiAdvisorReviewModel?: string;

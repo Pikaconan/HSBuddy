@@ -10,6 +10,8 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct GameSummary {
     pub in_game: bool,
+    pub phase: String,
+    pub turn: i32,
     pub active_deck_id: Option<String>,
     pub suggested_deck_id: Option<String>,
     pub suggested_deck_name: Option<String>,
@@ -19,6 +21,8 @@ impl GameState {
     pub fn summary(&self) -> GameSummary {
         GameSummary {
             in_game: self.in_game,
+            phase: self.phase.clone(),
+            turn: (self.turn + 1) / 2,
             active_deck_id: self.active_deck.as_ref().map(|deck| deck.id.clone()),
             suggested_deck_id: self.suggested_deck.as_ref().map(|(id, _)| id.clone()),
             suggested_deck_name: self.suggested_deck.as_ref().map(|(_, name)| name.clone()),
@@ -34,6 +38,8 @@ impl GameSummary {
         send: impl FnOnce(&Self) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.in_game == snap.in_game
+            && self.turn == snap.turn
+            && self.phase == snap.phase
             && self.active_deck_id == snap.active_deck_id
             && self.suggested_deck_id == snap.suggested_deck_id
             && self.suggested_deck_name == snap.suggested_deck_name
@@ -42,6 +48,8 @@ impl GameSummary {
         }
         let next = Self {
             in_game: snap.in_game,
+            phase: snap.phase.clone(),
+            turn: snap.turn,
             active_deck_id: snap.active_deck_id.clone(),
             suggested_deck_id: snap.suggested_deck_id.clone(),
             suggested_deck_name: snap.suggested_deck_name.clone(),
@@ -135,11 +143,11 @@ mod tests {
             .unwrap();
             assert_eq!(last, gs.summary());
         }
-        assert_eq!(sent.len(), 5);
+        assert_eq!(sent.len(), 7);
         assert_eq!(
-            serde_json::to_value(&sent[3]).unwrap(),
+            serde_json::to_value(&sent[5]).unwrap(),
             serde_json::json!({
-                "inGame": false, "activeDeckId": null, "suggestedDeckId": "d", "suggestedDeckName": "B"
+                "turn":3,"phase":"IDLE","inGame": false, "activeDeckId": null, "suggestedDeckId": "d", "suggestedDeckName": "B"
             })
         );
     }

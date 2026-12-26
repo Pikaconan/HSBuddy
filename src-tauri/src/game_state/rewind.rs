@@ -1,8 +1,8 @@
 //! RESET_GAME is a replacement entity dump within the same turn. It contains
 //! neither the previous played-card history nor the original hand acquisition time.
 use super::{
-    DeckOrderState, Entity, GameState, NzothEntryRecord, PendingDiscardPlay, PlayerGraveyardLog,
-    PlayerMechanicState, SecretEngine,
+    DeckOrderState, Entity, GameState, NzothEntryRecord, PendingDiscardPlay, PlayedCard,
+    PlayerGraveyardLog, PlayerMechanicState, SecretEngine,
 };
 use crate::parser::PowerEvent;
 use std::collections::{HashMap, HashSet};
@@ -10,9 +10,10 @@ use std::collections::{HashMap, HashSet};
 // Keep only the last hand play. An opponent's REWIND tag can first appear *after*
 // ZONE=PLAY, so waiting for that tag would checkpoint an already mutated history.
 pub(super) struct BeforePlay {
+    pub(super) timeline: crate::ai_advisor::TimelineCollector,
     actor: Entity,
-    player_played: HashSet<i32>,
-    opponent_played: HashSet<i32>,
+    player_played: HashMap<i32, PlayedCard>,
+    opponent_played: HashMap<i32, PlayedCard>,
     battlecries: HashSet<i32>,
     powers: HashMap<i32, i32>,
     drawn: HashSet<i32>,
@@ -53,6 +54,7 @@ impl GameState {
                     drawn: self.drawn_from_base_entities.clone(),
                     orders: self.deck_orders.clone(),
                     graveyards: self.graveyards.clone(),
+                    timeline: self.timeline.clone(),
                     mechanics: self.mechanic_states.clone(),
                     secrets: self.secret_engine.clone(),
                     fatigue: self.player_fatigue.clone(),
@@ -204,6 +206,7 @@ impl GameState {
         self.drawn_from_base_entities = before.drawn;
         self.deck_orders = before.orders;
         self.graveyards = before.graveyards;
+        self.timeline = before.timeline;
         self.mechanic_states = before.mechanics;
         self.secret_engine = before.secrets;
         self.player_fatigue = before.fatigue;

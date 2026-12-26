@@ -904,7 +904,7 @@ interface AiAdvisorDetailProps {
 
 const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsChanged }) => {
   const [baseUrl, setBaseUrl] = useState(settings?.aiAdvisorBaseUrl ?? "");
-  const [apiKey, setApiKey] = useState(settings?.aiAdvisorApiKey ?? "");
+  const [apiKey, setApiKey] = useState("");
   const [liveModel, setLiveModel] = useState(settings?.aiAdvisorLiveModel ?? "");
   const [reviewModel, setReviewModel] = useState(settings?.aiAdvisorReviewModel ?? "");
   const [extraPrompt, setExtraPrompt] = useState(settings?.aiAdvisorExtraPrompt ?? "");
@@ -921,14 +921,14 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
 
   useEffect(() => {
     setBaseUrl(settings?.aiAdvisorBaseUrl ?? "");
-    setApiKey(settings?.aiAdvisorApiKey ?? "");
+    setApiKey("");
     setLiveModel(settings?.aiAdvisorLiveModel ?? "");
     setReviewModel(settings?.aiAdvisorReviewModel ?? "");
     setExtraPrompt(settings?.aiAdvisorExtraPrompt ?? "");
     setIncludeMeta(settings?.aiAdvisorIncludeMeta ?? true);
   }, [
     settings?.aiAdvisorBaseUrl,
-    settings?.aiAdvisorApiKey,
+    settings?.aiAdvisorHasApiKey,
     settings?.aiAdvisorLiveModel,
     settings?.aiAdvisorReviewModel,
     settings?.aiAdvisorExtraPrompt,
@@ -1004,13 +1004,13 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
     setBaseUrl(partial.aiAdvisorBaseUrl ?? "");
     setLiveModel(partial.aiAdvisorLiveModel ?? "");
     setReviewModel(partial.aiAdvisorReviewModel ?? "");
-    // Never include aiAdvisorApiKey here: existing key is preserved untouched.
+    setApiKey("");
     try {
       await persistPatch(partial);
       const preset = AI_ADVISOR_PRESETS.find((p) => p.id === presetId);
       setNotice({
         kind: "info",
-        text: `已填入 ${preset?.label ?? presetId} 预设（API Key 保持不变）${preset?.hint ? ` · ${preset.hint}` : ""}`,
+        text: `已填入 ${preset?.label ?? presetId} 预设（已清空 API Key）${preset?.hint ? ` · ${preset.hint}` : ""}`,
       });
       setTestResult(null);
     } catch (err) {
@@ -1073,7 +1073,7 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
     try {
       await persistPatch({
         aiAdvisorBaseUrl: normalized,
-        aiAdvisorApiKey: apiKey.trim(),
+        ...(apiKey.trim() ? { aiAdvisorApiKey: apiKey.trim() } : {}),
         aiAdvisorLiveModel: liveModel.trim(),
         aiAdvisorReviewModel: reviewModel.trim(),
         aiAdvisorExtraPrompt: extraPrompt.slice(0, 600),
@@ -1106,7 +1106,7 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
       setNotice({ kind: "err", text: "请先填写局内快速模型名称或复盘模型名称。" });
       return;
     }
-    if (!apiKey.trim() && !isLoopbackBaseUrl(normalized)) {
+    if (!apiKey.trim() && !(settings?.aiAdvisorHasApiKey && settings.aiAdvisorBaseUrl === normalized) && !isLoopbackBaseUrl(normalized)) {
       setNotice({ kind: "err", text: "请先填写 API Key（本地 Ollama 可留空）。" });
       return;
     }
@@ -1117,11 +1117,11 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
       // Persist the validated form first so a successful test reflects saved state.
       await persistPatch({
         aiAdvisorBaseUrl: normalized,
-        aiAdvisorApiKey: apiKey.trim(),
+        ...(apiKey.trim() ? { aiAdvisorApiKey: apiKey.trim() } : {}),
         aiAdvisorLiveModel: liveModel.trim(),
         aiAdvisorReviewModel: reviewModel.trim(),
       });
-      const result = await api.testAiAdvisorConnection(normalized, apiKey.trim(), model);
+      const result = await api.testAiAdvisorConnection(normalized, model);
       setTestResult(result);
       setNotice({
         kind: result.ok ? "ok" : "err",
@@ -1227,7 +1227,7 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
           ))}
         </div>
         <p className="text-[11px] text-[var(--text-tertiary)]">
-          点击预设仅填充 Base URL 与推荐模型，不会覆盖或清空你已填写的 API Key。
+          切换预设或更改服务地址将清空原 API Key。
         </p>
       </div>
 
@@ -1237,7 +1237,7 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
         <input
           type="text"
           value={baseUrl}
-          onChange={(e) => setBaseUrl(e.target.value)}
+          onChange={(e) => { setApiKey(""); setBaseUrl(e.target.value); }}
           onBlur={() => void handleSaveBaseUrl()}
           placeholder="例如：https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1"
           className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
@@ -1260,8 +1260,8 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
             autoComplete="off"
             spellCheck={false}
             onChange={(e) => setApiKey(e.target.value)}
-            onBlur={() => void handleSaveSimple({ aiAdvisorApiKey: apiKey.trim() })}
-            placeholder="sk-...（本地 Ollama 可留空）"
+            onBlur={() => { if (apiKey.trim()) void handleSaveSimple({ aiAdvisorBaseUrl: baseUrl, aiAdvisorApiKey: apiKey.trim() }).then(() => setApiKey("")); }}
+            placeholder={settings?.aiAdvisorHasApiKey ? "已加密保存，输入新 Key 可替换" : "sk-...（本地 Ollama 可留空）"}
             className="flex-1 min-w-[220px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:border-[var(--accent)] focus:outline-none"
           />
           <button
@@ -1276,7 +1276,7 @@ const AiAdvisorDetail: React.FC<AiAdvisorDetailProps> = ({ settings, onSettingsC
           <button
             type="button"
             onClick={() => void handleClearKey()}
-            disabled={!apiKey && !settings?.aiAdvisorApiKey}
+            disabled={!apiKey && !settings?.aiAdvisorHasApiKey}
             className="apple-btn-secondary inline-flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium cursor-pointer disabled:opacity-40"
           >
             <X className="h-3.5 w-3.5" />

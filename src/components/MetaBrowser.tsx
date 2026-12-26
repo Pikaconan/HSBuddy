@@ -20,6 +20,7 @@ import { api, events } from "../lib/tauri";
 import {
   formatLabel,
   formatMetaTimestamp,
+  metaSliceStatus,
   periodLabel,
   pickSliceFor,
   rankLabel,
@@ -468,7 +469,11 @@ export const MetaBrowser: React.FC = () => {
         setNotice({ tone: "err", text: `刷新失败：${String(e)}` });
       }
     } finally {
-      if (sseq === sliceSeqRef.current) setRefreshing(false);
+      if (mseq === manifestSeqRef.current) setLoadingManifest(false);
+      if (sseq === sliceSeqRef.current) {
+        setLoadingSlice(false);
+        setRefreshing(false);
+      }
     }
   };
 
@@ -498,11 +503,9 @@ export const MetaBrowser: React.FC = () => {
       sliceResp?.sliceKey === activeSlice.key &&
       (sliceResp?.baseUrl ?? "") === baseSource
   );
-  const decks =
-    subTab === "decks" && sliceMatchesSelection ? sliceResp?.decks?.decks ?? [] : [];
-  const archetypes =
-    subTab === "meta" && sliceMatchesSelection ? sliceResp?.tiers?.archetypes ?? [] : [];
-  const hasCurrentData = subTab === "meta" ? archetypes.length > 0 : decks.length > 0;
+  const currentSlice = sliceMatchesSelection ? sliceResp : null;
+  const decks = subTab === "decks" ? currentSlice?.decks?.decks ?? [] : [];
+  const archetypes = subTab === "meta" ? currentSlice?.tiers?.archetypes ?? [] : [];
 
   const classCounts = useMemo(() => {
     const map: Record<string, number> = {};
@@ -607,34 +610,28 @@ export const MetaBrowser: React.FC = () => {
     return sorted;
   }, [decks, classFilter, searchQuery, sortBy, activeArchetypeFilter]);
 
-  const universalLoading = loadingManifest || refreshing || (loadingSlice && !hasCurrentData);
+  const universalLoading = loadingManifest || refreshing || loadingSlice;
   const dataDay =
-    (sliceMatchesSelection ? sliceResp?.dayKey : null) ||
+    currentSlice?.dayKey ||
     manifestResp?.manifest?.dayKey ||
     logicalDay ||
     "—";
-  const updatedAt = sliceResp?.updatedAt ?? manifestResp?.manifest?.updatedAt ?? null;
+  const updatedAt = currentSlice?.updatedAt ?? manifestResp?.manifest?.updatedAt ?? null;
   const sourceLabel = (() => {
     const raw = manifestResp?.manifest?.source ?? "hsguru";
     const src = raw.toLowerCase();
     if (src === "hsguru") return "HSGuru";
     return sanitizeMetaErrorMessage(raw) || "HSGuru";
   })();
-  const statusChip = (() => {
-    if (!configured && !manifestResp?.manifest && !sliceResp?.decks && !sliceResp?.tiers) {
-      return { label: "连接异常", cls: "border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-200" };
-    }
-    if (universalLoading) {
-      return { label: "同步中", cls: "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]" };
-    }
-    if (sliceResp?.error && hasCurrentData) {
-      return { label: "离线回退", cls: "border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300" };
-    }
-    if (sliceResp?.fromCache) {
-      return { label: "本地缓存", cls: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" };
-    }
-    return { label: "云端已同步", cls: "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]" };
-  })();
+  const statusLabel = metaSliceStatus(currentSlice, subTab, universalLoading);
+  const statusClass =
+    statusLabel === "连接异常"
+      ? "border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-200"
+      : statusLabel === "离线回退"
+        ? "border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300"
+        : statusLabel === "本地缓存"
+          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+          : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]";
 
       const renderDeckCard = (deck: MetaDeckItem, idx: number) => {
                     const cls = CLASS_META[deck.heroClass] ?? CLASS_META.NEUTRAL;
@@ -883,8 +880,8 @@ export const MetaBrowser: React.FC = () => {
             <span className="apple-subtle rounded-full px-2.5 py-0.5 text-[var(--text-secondary)]">
               来源 <strong className="text-[var(--text-primary)]">{sourceLabel}</strong>
             </span>
-            <span className={`rounded-full border px-2.5 py-0.5 font-medium ${statusChip.cls}`}>
-              {statusChip.label}
+            <span className={`rounded-full border px-2.5 py-0.5 font-medium ${statusClass}`}>
+              {statusLabel}
             </span>
           </div>
         </div>
@@ -892,7 +889,7 @@ export const MetaBrowser: React.FC = () => {
           <button
             type="button"
             onClick={() => void handleRefresh()}
-            disabled={refreshing || !activeSlice}
+            disabled={loadingManifest || refreshing || !activeSlice}
             title="手动刷新云端数据（发送 If-None-Match 检查更新）"
             className="apple-btn-secondary inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium disabled:opacity-50"
           >
@@ -1227,17 +1224,21 @@ export const MetaBrowser: React.FC = () => {
                     <div className="text-sm font-semibold text-[var(--text-primary)]">
                       {universalLoading
                         ? "正在同步云端环境梯队数据..."
-                        : "暂未获取到云端环境梯队数据"}
+                        : statusLabel === "暂无数据"
+                          ? "当前分片暂无梯队数据"
+                          : "暂未获取到云端环境梯队数据"}
                     </div>
                     <p className="mx-auto max-w-md text-xs text-[var(--text-secondary)] leading-relaxed">
-                      可稍后点击「刷新」重试；若网络不可用，已缓存的本地数据不会被清空。
+                      {statusLabel === "暂无数据"
+                        ? "可切换段位或统计周期查看其他数据。"
+                        : "可稍后点击「刷新」重试。网络不可用时会保留本地缓存。"}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
                       onClick={() => void handleRefresh()}
-                      disabled={refreshing}
+                      disabled={loadingManifest || refreshing || !activeSlice}
                       className="apple-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
@@ -1531,17 +1532,21 @@ export const MetaBrowser: React.FC = () => {
                     <div className="text-sm font-semibold text-[var(--text-primary)]">
                       {universalLoading
                         ? "正在同步云端环境卡组数据..."
-                        : "暂未获取到云端环境卡组数据"}
+                        : statusLabel === "暂无数据"
+                          ? "当前分片暂无卡组数据"
+                          : "暂未获取到云端环境卡组数据"}
                     </div>
                     <p className="mx-auto max-w-md text-xs text-[var(--text-secondary)] leading-relaxed">
-                      可稍后点击「刷新」重试；若网络不可用，已缓存的本地数据不会被清空。
+                      {statusLabel === "暂无数据"
+                        ? "可切换段位或统计周期查看其他数据。"
+                        : "可稍后点击「刷新」重试。网络不可用时会保留本地缓存。"}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
                       onClick={() => void handleRefresh()}
-                      disabled={refreshing}
+                      disabled={loadingManifest || refreshing || !activeSlice}
                       className="apple-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />

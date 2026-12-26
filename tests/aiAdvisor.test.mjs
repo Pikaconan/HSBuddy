@@ -14,7 +14,7 @@ import {
   validateAiBaseUrl,
 } from "../src/lib/aiAdvisor.ts";
 
-test("provider presets fill URL and models without ever touching the API key", () => {
+test("provider presets fill URL and models and reset the API key", () => {
   const existing = {
     aiAdvisorBaseUrl: "https://old.example/v1",
     aiAdvisorApiKey: "sk-user-secret-key",
@@ -25,9 +25,9 @@ test("provider presets fill URL and models without ever touching the API key", (
   for (const preset of AI_ADVISOR_PRESETS) {
     const patch = applyAiAdvisorPreset(preset.id);
     assert.ok(patch);
-    assert.equal("aiAdvisorApiKey" in patch, false);
+    assert.equal(patch.aiAdvisorApiKey, "");
     const merged = { ...existing, ...patch };
-    assert.equal(merged.aiAdvisorApiKey, existing.aiAdvisorApiKey);
+    assert.equal(merged.aiAdvisorApiKey, "");
     assert.equal(merged.aiAdvisorBaseUrl, preset.baseUrl);
     assert.equal(merged.aiAdvisorLiveModel, preset.liveModel);
     assert.equal(merged.aiAdvisorReviewModel, preset.reviewModel);
@@ -286,11 +286,7 @@ test("plugins page hosts two peer plugin cards and never overwrites API key on p
   assert.match(src, /applyAiAdvisorPreset/);
   assert.match(src, /近期可复盘对局/);
   assert.match(src, /if \(aiEnabled && !hpEnabled\) setSelected\(PLUGIN_TAB_AI\);/);
-  // Preset application must not patch the API key field (ignore explanatory comments).
-  const presetFn = src.match(/const handleApplyPreset[\s\S]*?\n  \};/);
-  assert.ok(presetFn);
-  const presetCode = presetFn[0].replace(/\/\/.*$/gm, "");
-  assert.equal(/aiAdvisorApiKey/.test(presetCode), false);
+  assert.match(src, /setApiKey\(""\)/);
 });
 
 
@@ -324,8 +320,37 @@ test("review modal and stats only generate when plugin is enabled and cancel in-
   );
 
   const stats = readFileSync("src/components/MatchStats.tsx", "utf8");
-  assert.match(stats, /api\.listReviewableMatches\(500\)/);
+  assert.doesNotMatch(stats, /api\.listReviewableMatches/);
+  assert.match(stats, /matchPage\?\.items[\s\S]*m\.hasTimeline \|\| m\.hasReview/);
   assert.match(stats, /api\.getSettings\(\)/);
   assert.match(stats, /disabled=\{!aiAdvisorEnabled && !reviewableMatches\[m\.id\]\.hasReview\}/);
   assert.match(stats, /只读查看已缓存的 AI 深度复盘/);
+});
+
+test("summary, cloud refresh and local mulligan paths stay independent", () => {
+  const read = path => readFileSync(path, "utf8");
+  assert.doesNotMatch(read("src/App.tsx"), /api\.getGameState\(/);
+  const meta = read("src/components/MetaBrowser.tsx");
+  assert.match(meta, /finally \{\s*if \(mseq === manifestSeqRef\.current\) setLoadingManifest\(false\)/);
+  assert.match(meta, /currentSlice = sliceMatchesSelection \? sliceResp : null/);
+  assert.match(meta, /metaSliceStatus\(currentSlice, subTab, universalLoading\)/);
+  const ipc = read("src/lib/tauri.ts");
+  assert.doesNotMatch(ipc, /sync_deck_mulligan|mulligan-guide-updated|list_deck_mulligan_guides/);
+  assert.match(ipc, /lookup_mulligan_guide/);
+  assert.match(ipc, /set_mulligan_rank/);
+  for (const file of ["src/lib/tauri.ts", "src-tauri/src/commands/meta.rs", "src-tauri/src/lib.rs",
+    "src-tauri/src/meta_browser.rs", "src-tauri/src/storage.rs"]) {
+    assert.doesNotMatch(read(file), /linkDeckHsguru|link_deck_hsguru|update_deck_hsguru_link\(/);
+  }
+  const backend = read("src-tauri/src/lib.rs");
+  assert.match(backend, /commands::meta::lookup_mulligan_guide/);
+  assert.match(backend, /commands::meta::set_mulligan_rank/);
+});
+test("release checks tag input before checkout and verifies commit and versions twice", () => {
+  const workflow = readFileSync(".github/workflows/release.yml", "utf8");
+  assert.ok(workflow.indexOf("-cnotmatch") < workflow.indexOf("actions/checkout"));
+  assert.match(workflow, /ref: refs\/tags\//);
+  for (const part of ["git rev-parse --verify HEAD","git ls-remote","src-tauri/tauri.conf.json","cargo metadata"]) {
+    assert.equal(workflow.split(part).length, 3);
+  }
 });

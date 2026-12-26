@@ -1,7 +1,7 @@
 //! Read-only, privacy-safe projections of `GameState` for the BYOK AI advisor
 //! and post-match review timeline. Real Battle.net nicknames are never read
 //! here: every side is described only as 「我方」 / 「对手」.
-use super::GameState;
+use super::{GameState, PlayedCard};
 use crate::card_db::CardDb;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -608,20 +608,16 @@ impl GameState {
             .collect()
     }
 
-    fn ai_played_summary(&self, ids: &std::collections::HashSet<i32>, db: &CardDb) -> Vec<String> {
+    fn ai_played_summary(&self, played: &HashMap<i32, PlayedCard>, db: &CardDb) -> Vec<String> {
         let mut map: HashMap<String, i32> = HashMap::new();
-        for id in ids {
-            if let Some(ent) = self.entities.get(id) {
-                let name = if !ent.card_id.is_empty() {
-                    db.get_by_id(&ent.card_id)
-                        .map(|c| c.name.clone())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| ent.card_id.clone())
-                } else {
-                    "未知卡牌".to_string()
-                };
-                *map.entry(name).or_insert(0) += 1;
-            }
+        for play in played.values() {
+            let card_id = &play.card_id;
+            let name = db
+                .get_by_id(card_id)
+                .map(|c| c.name.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| card_id.clone());
+            *map.entry(name).or_insert(0) += 1;
         }
         let mut entries: Vec<(String, i32)> = map.into_iter().collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));

@@ -54,7 +54,7 @@ import { formatTime } from "./components/ReplayVideoModal";
 
 type TabId = "decks" | "cards" | "meta" | "stats" | "accounts" | "plugins" | "settings" | "about";
 
-type SidebarGameSummary = GameSummary & { phase?: string; turn?: number };
+type SidebarGameSummary = GameSummary;
 
 
 class TabErrorBoundary extends React.Component<
@@ -148,30 +148,6 @@ export const App: React.FC = () => {
       setThemeMode(normalizeThemeMode(settings.themeMode));
     }
   }, [settings?.themeMode]);
-
-  // Main window receives compact game summaries; while a match is active fetch
-  // the full snapshot at 1s cadence to show mulligan/turn progress in the sidebar.
-  useEffect(() => {
-    if (!(gameState?.inGame && hearthstoneRunning)) return;
-    let cancelled = false;
-    const syncSnapshot = async () => {
-      try {
-        const snap = await api.getGameState();
-        if (cancelled) return;
-        setGameState((prev) =>
-          prev ? { ...prev, phase: snap.phase, turn: snap.turn } : prev
-        );
-      } catch {
-        // ignore transient snapshot failures
-      }
-    };
-    void syncSnapshot();
-    const timer = window.setInterval(() => void syncSnapshot(), 1000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [gameState?.inGame, hearthstoneRunning]);
 
   const handleThemeModeChange = useCallback(
     async (nextMode: ThemeMode) => {

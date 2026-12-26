@@ -218,7 +218,7 @@ impl GameState {
             }
             // Cards that destroy/remove themselves at Start of Game (e.g. C'Thun the Shattered)
             // without ever being played are no longer inside the opponent's deck.
-            if e.zone == "REMOVEDFROMGAME" && !self.opponent_played_entities.contains(&e.id) {
+            if e.zone == "REMOVEDFROMGAME" && !self.opponent_played_entities.contains_key(&e.id) {
                 continue;
             }
             if matches!(
@@ -240,7 +240,7 @@ impl GameState {
             }
             if let Some(eid) = eid_opt {
                 if let Some(ent) = self.entities.get(eid) {
-                    if ent.zone == "REMOVEDFROMGAME" && !self.opponent_played_entities.contains(eid)
+                    if ent.zone == "REMOVEDFROMGAME" && !self.opponent_played_entities.contains_key(eid)
                     {
                         continue;
                     }
@@ -282,10 +282,13 @@ impl GameState {
                 }
                 let matches_cid =
                     e.card_id == cid || e.remembered_card_id == cid || e.original_card_id == cid;
-                if !matches_cid {
+                let revealed = real_entities_by_cid.get(&cid);
+                if !revealed.map_or(matches_cid && !e.has_any_creator(), |ids| {
+                    ids.contains(&e.id)
+                }) {
                     continue;
                 }
-                let is_used = self.opponent_played_entities.contains(&e.id)
+                let is_used = self.opponent_played_entities.contains_key(&e.id)
                     || matches!(
                         e.zone.as_str(),
                         "PLAY" | "GRAVEYARD" | "SECRET" | "REMOVEDFROMGAME"

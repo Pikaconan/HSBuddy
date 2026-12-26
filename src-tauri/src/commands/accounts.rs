@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
+static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tauri::command]
 pub(crate) async fn get_bnet_status(
     state: State<'_, AppState>,
@@ -197,6 +199,7 @@ pub(crate) async fn switch_bnet_account(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<BnetSwitchResult, String> {
+    let _switch = SWITCH.lock().await;
     let target = state
         .storage
         .lock()
@@ -345,6 +348,7 @@ pub(crate) async fn login_new_bnet_account(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<BnetSwitchResult, String> {
+    let _switch = SWITCH.lock().await;
     let custom_path = state.settings.lock().unwrap().bnet_exe_path.clone();
     let force = force_if_hs_running.unwrap_or(false);
 
@@ -475,4 +479,12 @@ pub(crate) async fn launch_bnet_client(state: State<'_, AppState>) -> Result<(),
     })
     .await
     .map_err(|e| format!("启动战网客户端失败: {}", e))?
+}
+
+#[tokio::test]
+async fn login_and_switch_are_exclusive() {
+    let first = SWITCH.lock().await;
+    assert!(SWITCH.try_lock().is_err());
+    drop(first);
+    assert!(SWITCH.try_lock().is_ok());
 }

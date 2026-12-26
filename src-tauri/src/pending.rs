@@ -15,6 +15,8 @@ struct PersistedPendingQueue {
     #[serde(default)]
     matches: Vec<MatchRecord>,
     #[serde(default)]
+    timelines: std::collections::HashMap<String, crate::models::MatchTimelineRecord>,
+    #[serde(default)]
     recordings: Vec<RecordingInfo>,
 }
 
@@ -140,9 +142,14 @@ impl PendingQueue {
 
     fn retry(&mut self, storage: &Storage) -> (bool, bool) {
         let before = (self.data.matches.len(), self.data.recordings.len());
+        self.data.matches.retain(|rec| {
+            storage
+                .insert_with_timeline(rec, self.data.timelines.get(&rec.id))
+                .is_err()
+        });
         self.data
-            .matches
-            .retain(|rec| storage.insert_match(rec).is_err());
+            .timelines
+            .retain(|id, _| self.data.matches.iter().any(|r| &r.id == id));
         let mut recorded = false;
         self.data.recordings.retain(|info| {
             // A checkpoint may lag behind SQLite after a crash. Do not overwrite
@@ -212,6 +219,7 @@ impl PendingQueue {
             return Err(err);
         }
         self.data.matches.retain(|m| m.id != id);
+        self.data.timelines.remove(id);
         self.data.recordings.retain_mut(|r| {
             if r.match_id.as_deref() != Some(id) {
                 return true;
@@ -256,11 +264,24 @@ pub(crate) fn delete_match(
     result
 }
 
-pub(crate) fn submit_match(state: &AppState, app: &AppHandle, rec: MatchRecord) {
+pub(crate) fn submit_match(
+    state: &AppState,
+    app: &AppHandle,
+    rec: MatchRecord,
+    timeline: Option<crate::models::MatchTimelineRecord>,
+) {
     let mut queue = state.pending.lock().unwrap();
     let before = queue.warning();
-    let result = state.storage.lock().unwrap().insert_match(&rec);
+    if let Some(t) = timeline {
+        queue.data.timelines.insert(rec.id.clone(), t);
+    }
+    let result = state
+        .storage
+        .lock()
+        .unwrap()
+        .insert_with_timeline(&rec, queue.data.timelines.get(&rec.id));
     if result.is_ok() {
+        queue.data.timelines.remove(&rec.id);
         let _ = app.emit("matches-updated", &rec);
     } else {
         queue.data.matches.retain(|m| m.id != rec.id);
@@ -351,6 +372,57 @@ mod tests {
         (match_rec, rec_info)
     }
 
+    #[test]
+    fn pin_and_prune_interleavings_preserve_row_file_consistency() {
+        use std::sync::{Barrier, Mutex};
+        for pin_first in [true, false] {
+            let path = test_path();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let pending = Mutex::new(PendingQueue::open(path.clone()).unwrap());
+            let db = Storage::open_in_memory().unwrap();
+            let (m, mut rec) = fixture();
+            let file = path.with_extension("mp4");
+            fs::write(&file, b"video").unwrap();
+            rec.file_path = file.to_string_lossy().into_owned();
+            db.insert_match(&m).unwrap();
+            db.insert_recording(&rec).unwrap();
+            let storage = Mutex::new(db);
+            let barrier = Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    if !pin_first {
+                        barrier.wait();
+                    }
+                    let _q = pending.lock().unwrap();
+                    if pin_first {
+                        barrier.wait();
+                    }
+                    let result = storage
+                        .lock()
+                        .unwrap()
+                        .set_recording_pinned(&rec.id, true)
+                        .unwrap();
+                    assert_eq!(result.is_some(), pin_first);
+                });
+                s.spawn(|| {
+                    if pin_first {
+                        barrier.wait();
+                    }
+                    let _q = pending.lock().unwrap();
+                    if !pin_first {
+                        barrier.wait();
+                    }
+                    crate::recording_files::prune_candidate(&storage.lock().unwrap(), &rec.id)
+                        .unwrap();
+                });
+            });
+            let row = storage.lock().unwrap().get_recording(&rec.id).unwrap();
+            assert_eq!(row.map(|r| r.pinned), pin_first.then_some(true));
+            assert_eq!(file.exists(), pin_first);
+            fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
     fn test_path() -> PathBuf {
         std::env::temp_dir()
             .join(format!("hearthlens-queue-{}", Uuid::new_v4()))
@@ -367,6 +439,7 @@ mod tests {
             &PersistedPendingQueue {
                 matches: vec![match_rec],
                 recordings: vec![rec_info],
+                timelines: Default::default(),
             },
         )
         .unwrap();
@@ -548,6 +621,10 @@ mod tests {
         let mut queue = PendingQueue::open(path.clone()).unwrap();
         let (m, rec) = fixture();
         queue.data.matches.push(m.clone());
+        queue.data.timelines.insert(
+            m.id.clone(),
+            crate::ai_advisor::timeline_record(&m, Default::default()),
+        );
         queue.data.recordings.push(rec.clone());
         queue.checkpoint().unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -557,6 +634,8 @@ mod tests {
         other.execute_batch("ROLLBACK").unwrap();
         let mut recovered = PendingQueue::open(path.clone()).unwrap();
         recovered.retry(&storage);
+        assert!(storage.get_match_timeline(&m.id).unwrap().is_some());
+        assert!(recovered.data.timelines.is_empty());
         assert_eq!(
             storage.get_recording(&rec.id).unwrap().unwrap().match_id,
             Some(m.id)

@@ -1,11 +1,11 @@
 //! Project the current state without replaying events or mutating tracking data.
-use super::{is_coin_card, Entity, GameState, PlayerGraveyardLog};
+use super::{is_coin_card, Entity, GameState, PlayedCard, PlayerGraveyardLog};
 use crate::card_db::CardDb;
 use crate::counters::{
     build_mechanic_counters, is_yshaarj_card, CounterContext, PlayerMechanicState,
 };
 use crate::models::{GameStateSnapshot, GraveyardSnapshot, OpponentHandCard, ResolvedDeckCard};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 impl GameState {
     fn opponent_hand_snapshot(&self, opp_pid: i32, card_db: &CardDb) -> Vec<OpponentHandCard> {
@@ -154,33 +154,29 @@ impl GameState {
         opponent_hand
     }
 
+    // The side is determined at play time by the history passed here. Live
+    // entities may be missing, hidden, transformed or under different control.
     fn played_snapshot(
-        &self,
-        ids: &HashSet<i32>,
-        pid: i32,
+        played: &HashMap<i32, PlayedCard>,
         card_db: &CardDb,
     ) -> Vec<ResolvedDeckCard> {
-        let mut played_map: HashMap<String, ResolvedDeckCard> = HashMap::new();
-        for &eid in ids {
-            if let Some(ent) = self.entities.get(&eid) {
-                if ent.card_id.is_empty() || ent.controller != pid {
-                    continue;
-                }
-                let info = card_db.get_by_id(&ent.card_id);
-                let item = played_map.entry(ent.card_id.clone()).or_insert_with(|| {
-                    ResolvedDeckCard::from_card_info(
-                        0,
-                        ent.card_id.clone(),
-                        ent.card_id.clone(),
-                        info,
-                        0,
-                        0,
-                        ent.creator_id.is_some(),
-                    )
-                });
-                item.count += 1;
-                item.remaining += 1;
-            }
+        let mut played_map: HashMap<&str, ResolvedDeckCard> = HashMap::new();
+        for play in played.values() {
+            let item = played_map.entry(&play.card_id).or_insert_with(|| {
+                ResolvedDeckCard::from_card_info(
+                    0,
+                    play.card_id.clone(),
+                    play.card_id.clone(),
+                    card_db.get_by_id(&play.card_id),
+                    0,
+                    0,
+                    false,
+                )
+            });
+            item.count += 1;
+            item.remaining += 1;
+            // A grouped row may contain both original and generated copies.
+            item.generated |= play.generated;
         }
         let mut played: Vec<ResolvedDeckCard> = played_map.into_values().collect();
         played.sort_by(|a, b| a.cost.cmp(&b.cost).then_with(|| a.name.cmp(&b.name)));
@@ -273,9 +269,8 @@ impl GameState {
             0.0
         };
 
-        let player_played = self.played_snapshot(&self.player_played_entities, local_pid, card_db);
-        let opponent_played =
-            self.played_snapshot(&self.opponent_played_entities, opp_pid, card_db);
+        let player_played = Self::played_snapshot(&self.player_played_entities, card_db);
+        let opponent_played = Self::played_snapshot(&self.opponent_played_entities, card_db);
         let opponent_hand = self.opponent_hand_snapshot(opp_pid, card_db);
         // Highlander / Deck Duplicate Status
         let deck_status = self.compute_deck_status(&player_deck, local_pid, card_db);
@@ -343,7 +338,6 @@ impl GameState {
             .player_classes
             .get(&local_pid)
             .cloned()
-            .or_else(|| self.active_deck.as_ref().map(|d| d.hero_class.clone()))
             .unwrap_or_else(|| "NEUTRAL".to_string());
         let opponent_class_for_counters = self
             .player_classes
@@ -456,7 +450,6 @@ impl GameState {
                 .player_classes
                 .get(&local_pid)
                 .cloned()
-                .or_else(|| self.active_deck.as_ref().map(|d| d.hero_class.clone()))
                 .unwrap_or_else(|| "NEUTRAL".to_string()),
             opponent_class: self
                 .player_classes

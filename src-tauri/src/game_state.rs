@@ -117,6 +117,12 @@ struct PendingChoice {
     bottom_recorded: bool,
 }
 
+#[derive(Debug, Clone)]
+struct PlayedCard {
+    card_id: String,
+    generated: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct PlayerGraveyardLog {
     dead_minions: Vec<(i32, String)>,
@@ -202,18 +208,22 @@ pub struct GameState {
     entities: HashMap<i32, Entity>,
     current_entity_id: Option<i32>,
     block_stack: Vec<BlockFrame>,
+    pub(crate) timeline: crate::ai_advisor::TimelineCollector,
     before_play: Option<Box<rewind::BeforePlay>>,
     reset_dump: Option<rewind::ResetDump>,
     drawn_from_base_entities: HashSet<i32>,
     pre_reconnect_origins: HashMap<i32, BaseEntityOrigin>,
+    reconnect_board: HashSet<i32>,
     reconnected_match: bool,
     reconnect_snapshot_complete: bool,
     pub left_match_for_lobby: bool,
     log_session_id: Option<String>,
     current_create_game_ts: Option<String>,
     recorded_match_keys: HashSet<String>,
-    player_played_entities: HashSet<i32>,
-    opponent_played_entities: HashSet<i32>,
+    // Keep the card identity at play time. A reconnect rebuilds the live
+    // entities table incrementally, and may never reveal an old card again.
+    player_played_entities: HashMap<i32, PlayedCard>,
+    opponent_played_entities: HashMap<i32, PlayedCard>,
     battlecry_played_entities: HashSet<i32>,
     battlecry_power_counts: HashMap<i32, i32>,
     deck_orders: HashMap<i32, DeckOrderState>,
@@ -279,18 +289,20 @@ impl Default for GameState {
             entities: HashMap::new(),
             current_entity_id: None,
             block_stack: Vec::new(),
+            timeline: Default::default(),
             before_play: None,
             reset_dump: None,
             drawn_from_base_entities: HashSet::new(),
             pre_reconnect_origins: HashMap::new(),
+            reconnect_board: Default::default(),
             reconnected_match: false,
             reconnect_snapshot_complete: true,
             left_match_for_lobby: false,
             log_session_id: None,
             current_create_game_ts: None,
             recorded_match_keys: HashSet::new(),
-            player_played_entities: HashSet::new(),
-            opponent_played_entities: HashSet::new(),
+            player_played_entities: HashMap::new(),
+            opponent_played_entities: HashMap::new(),
             battlecry_played_entities: HashSet::new(),
             battlecry_power_counts: HashMap::new(),
             deck_orders: HashMap::new(),
@@ -371,18 +383,16 @@ impl GameState {
         self.player_class_locked.insert(player_id, true);
     }
 
-    /// Best-effort fallback when reconnecting mid-game before the opening HERO entity is seen.
-    /// Does not lock so the authoritative HERO entity can still override and lock once observed.
-    fn infer_player_class_fallback(&mut self, player_id: i32, class: String) {
-        if player_id <= 0 || class.is_empty() || class.eq_ignore_ascii_case("NEUTRAL") {
-            return;
+    pub(crate) fn clear_timeline(&mut self) {
+        self.timeline = Default::default();
+        if let Some(before) = self.before_play.as_mut() {
+            before.timeline = Default::default();
         }
-        if self.player_class_locked.get(&player_id).copied().unwrap_or(false)
-            || self.player_classes.contains_key(&player_id)
-        {
-            return;
-        }
-        self.player_classes.insert(player_id, class.to_uppercase());
+    }
+    pub(crate) fn collect_ai_plays(&mut self, db: &CardDb) {
+        self.timeline.sync_match(self.match_sequence);
+        let played = self.ai_compact_played(db);
+        self.timeline.observe_plays(played);
     }
 
     pub fn set_log_session_id(&mut self, session_id: Option<String>) {
@@ -560,6 +570,7 @@ impl GameState {
         let is_reconnect =
             !self.match_recorded && !self.left_match_for_lobby && self.started_at.is_some();
         if !is_reconnect {
+            self.clear_timeline();
             self.match_sequence = self.match_sequence.wrapping_add(1);
         }
         self.left_match_for_lobby = false;
@@ -677,36 +688,51 @@ impl GameState {
         self.match_started_log_secs = prev_started_log.or(self.log_clock_secs);
         self.turn_started_log_secs = self.log_clock_secs;
         self.suggested_deck = None;
+        self.reconnect_board.clear();
+        if is_reconnect {
+            self.reconnect_board.extend(
+                self.entities
+                    .values()
+                    .filter(|e| e.zone == "PLAY")
+                    .map(|e| e.id),
+            );
+        }
         self.entities.clear();
         self.current_entity_id = None;
         self.block_stack.clear();
         self.before_play = None;
         self.reset_dump = None;
-        self.drawn_from_base_entities.clear();
+        if !is_reconnect {
+            self.drawn_from_base_entities.clear();
+        }
         self.pre_reconnect_origins = prev_origins;
         self.reconnected_match = is_reconnect;
         self.reconnect_snapshot_complete = !is_reconnect;
         self.current_create_game_ts = prev_create_game_ts.or(create_game_ts);
-        self.player_played_entities.clear();
-        self.opponent_played_entities.clear();
-        self.battlecry_played_entities.clear();
-        self.battlecry_power_counts.clear();
-        self.deck_orders.clear();
+        if !is_reconnect {
+            self.player_played_entities.clear();
+            self.opponent_played_entities.clear();
+            self.battlecry_played_entities.clear();
+            self.battlecry_power_counts.clear();
+            self.deck_orders.clear();
+        }
         self.pending_choice = None;
         self.resolving_choice = None;
         self.recent_chosen_cthun = None;
-        self.graveyards.clear();
-        self.mechanic_states.clear();
-        self.nzoth_entries.clear();
-        self.pending_discard_plays.clear();
-        self.hero_damage_counted_heroes.clear();
         self.pending_damage_signal = false;
         self.pending_damage_target = None;
-        self.last_counter_turn = -1;
-        self.last_counter_player = -1;
-        self.turn_changed_awaiting_player = false;
-        self.player_changed_awaiting_turn = false;
-        self.sog_triggers.clear();
+        if !is_reconnect {
+            self.graveyards.clear();
+            self.mechanic_states.clear();
+            self.nzoth_entries.clear();
+            self.pending_discard_plays.clear();
+            self.hero_damage_counted_heroes.clear();
+            self.last_counter_turn = -1;
+            self.last_counter_player = -1;
+            self.turn_changed_awaiting_player = false;
+            self.player_changed_awaiting_turn = false;
+            self.sog_triggers.clear();
+        }
         self.match_recorded = false;
         self.secret_engine.reset();
         self.last_event = if is_reconnect {
@@ -855,10 +881,13 @@ impl GameState {
                                 .get(&entity_id)
                                 .map(|e| e.initial_in_deck || e.has_any_creator())
                                 .unwrap_or(false);
-                        if !deck_origin {
+                        if !deck_origin
+                            && self.opening_hero_entity_ids.get(&pid) == Some(&entity_id)
+                        {
                             let cls = resolve_hero_class(&card_id, card_db).or_else(|| {
                                 self.entities
                                     .get(&entity_id)
+                                    .filter(|e| e.card_type == "HERO")
                                     .and_then(|e| e.tags.get("CLASS"))
                                     .and_then(|v| parse_class_tag_value(v))
                             });
@@ -2310,7 +2339,13 @@ impl GameState {
                         // but must not overwrite the opening hero identity.
                         self.opening_hero_entity_ids.entry(pid).or_insert(hid);
                         let hero_cls = self.entities.get(&hid).and_then(|hero_ent| {
+                            if !hero_ent.card_type.is_empty() && hero_ent.card_type != "HERO" {
+                                return None;
+                            }
                             resolve_hero_class(&hero_ent.card_id, card_db).or_else(|| {
+                                if hero_ent.card_type != "HERO" {
+                                    return None;
+                                }
                                 hero_ent
                                     .tags
                                     .get("CLASS")
@@ -2325,7 +2360,8 @@ impl GameState {
                                 .map(|e| e.initial_in_deck || e.has_any_creator())
                                 .unwrap_or(false);
                         if let Some(cls) = hero_cls {
-                            if !deck_origin {
+                            if !deck_origin && self.opening_hero_entity_ids.get(&pid) == Some(&hid)
+                            {
                                 self.lock_player_class_from_hero(pid, cls);
                             }
                         }
@@ -2341,12 +2377,10 @@ impl GameState {
                 "CURRENT_PLAYER" if value == "1" => {
                     self.current_player_id = pid;
                     self.pending_choice = None;
-                    self.mechanic_states.entry(pid).or_default().on_new_turn();
                     if self.on_current_player_boundary(pid) {
-                        self.mechanic_states
-                            .entry(pid)
-                            .or_default()
-                            .on_own_turn_started();
+                        let counters = self.mechanic_states.entry(pid).or_default();
+                        counters.on_new_turn();
+                        counters.on_own_turn_started();
                     }
                     if self.phase == "PLAYING" {
                         self.turn_started_at = Some(Instant::now());
@@ -2794,15 +2828,21 @@ impl GameState {
 
         if effective_controller > 0 {
             let hero_class_hint = resolve_hero_class(&card_id, card_db);
-            let is_hero = card_type == "HERO"
-                || owner_from_hero_map.is_some()
-                || hero_class_hint.is_some();
+            let is_hero =
+                card_type == "HERO" || (card_type.is_empty() && hero_class_hint.is_some());
             if is_hero {
                 let opening_hero_on_board = new_zone == "PLAY"
                     && prev_zone != "HAND"
                     && prev_zone != "DECK"
                     && !has_creator;
-                if owner_from_hero_map.is_some() || opening_hero_on_board {
+                if !has_creator
+                    && !self.drawn_from_base_entities.contains(&entity_id)
+                    && !self
+                        .opening_hero_entity_ids
+                        .get(&effective_controller)
+                        .is_some_and(|id| *id != entity_id)
+                    && (owner_from_hero_map.is_some() || opening_hero_on_board)
+                {
                     if opening_hero_on_board && !has_creator {
                         self.opening_hero_entity_ids
                             .entry(effective_controller)
@@ -2817,26 +2857,6 @@ impl GameState {
                         .and_then(|v| parse_class_tag_value(v))
                     {
                         self.lock_player_class_from_hero(effective_controller, cls_tag);
-                    }
-                }
-            } else if !card_id.is_empty()
-                && !has_creator
-                && !self.player_class_locked.get(&effective_controller).copied().unwrap_or(false)
-                && !self.player_classes.contains_key(&effective_controller)
-                && matches!(
-                    new_zone.as_str(),
-                    "DECK" | "HAND" | "PLAY" | "GRAVEYARD" | "SECRET"
-                )
-            {
-                // Fallback: infer player's class from a non-generated, non-neutral class card in play/hand/deck
-                if let Some(info) = card_db.get_by_id(&card_id) {
-                    if !info.card_class.is_empty()
-                        && !info.card_class.eq_ignore_ascii_case("NEUTRAL")
-                    {
-                        self.infer_player_class_fallback(
-                            effective_controller,
-                            info.card_class.to_uppercase(),
-                        );
                     }
                 }
             }
@@ -2989,7 +3009,16 @@ impl GameState {
 
             // N'Zoth, Dream's End: count deathrattle minions actually summoned into PLAY
             // (non-PLAY -> PLAY only; control changes stay in PLAY and never count).
-            if new_zone == "PLAY" && prev_zone != "PLAY" && controller > 0 {
+            let restored_play = self.reconnect_board.remove(&entity_id);
+            if restored_play && new_zone != "PLAY" {
+                self.clear_entity_play_records(entity_id);
+            }
+            if new_zone == "PLAY"
+                && prev_zone != "PLAY"
+                && controller > 0
+                && !restored_play
+                && self.reconnect_snapshot_complete
+            {
                 let info = card_db.get_by_id(&card_id);
                 let is_minion = card_type == "MINION"
                     || info
@@ -3127,7 +3156,12 @@ impl GameState {
                 && !card_id.is_empty()
                 && card_type != "HERO_POWER"
             {
-                self.player_played_entities.insert(entity_id);
+                self.player_played_entities
+                    .entry(entity_id)
+                    .or_insert_with(|| PlayedCard {
+                        card_id: card_id.clone(),
+                        generated: has_creator,
+                    });
                 let info = card_db.get_by_id(&card_id);
                 if card_type == "MINION"
                     || card_type == "WEAPON"
@@ -3192,7 +3226,12 @@ impl GameState {
                 && !card_id.is_empty()
                 && card_type != "HERO_POWER"
             {
-                self.opponent_played_entities.insert(entity_id);
+                self.opponent_played_entities
+                    .entry(entity_id)
+                    .or_insert_with(|| PlayedCard {
+                        card_id: card_id.clone(),
+                        generated: has_creator,
+                    });
                 let info = card_db.get_by_id(&card_id);
                 if card_type == "MINION"
                     || card_type == "WEAPON"
@@ -3884,7 +3923,6 @@ impl GameState {
                 .player_classes
                 .get(&self.local_player_id)
                 .cloned()
-                .or_else(|| self.active_deck.as_ref().map(|d| d.hero_class.clone()))
                 .unwrap_or_else(|| "NEUTRAL".to_string()),
             opponent_class: self
                 .player_classes
@@ -4014,8 +4052,14 @@ fn resolve_hero_class(card_id: &str, card_db: &CardDb) -> Option<String> {
     if card_id.is_empty() {
         return None;
     }
+    if card_db
+        .get_by_id(card_id)
+        .is_some_and(|c| !c.card_type.eq_ignore_ascii_case("HERO"))
+    {
+        return None;
+    }
     let low = card_id.to_ascii_lowercase();
-    if !low.ends_with("hp") && !low.ends_with("bp") {
+    if low.starts_with("hero_") && !low.ends_with("hp") && !low.ends_with("bp") {
         if let Some(cls) = hero_card_id_to_class(card_id) {
             return Some(cls.to_string());
         }
@@ -4063,7 +4107,207 @@ mod tests {
             let line = format!("D 12:00:00.000 GameState.DebugPrintPower() - {payload}");
             let event = parse_power_line(&line).unwrap_or_else(|| panic!("unparsed {payload}"));
             assert!(gs.apply_event(event, db, &[]).is_none());
+            gs.collect_ai_plays(db);
         }
+    }
+
+    #[test]
+    fn reconnect_same_turn_does_not_advance_kindred() {
+        let db = CardDb::new(PathBuf::new(), "zhCN");
+        let mut gs = GameState::default();
+        let same_turn = [
+            "CREATE_GAME",
+            "GameEntity EntityID=1",
+            "tag=TURN value=5",
+            "Player EntityID=2 PlayerID=1",
+            "tag=CURRENT_PLAYER value=1",
+        ];
+        replay_events(&mut gs, &db, &same_turn);
+        let state = gs.mechanic_states.get_mut(&1).unwrap();
+        state.prev_turn_kindred_tags.insert("BEAST".into());
+        state.curr_turn_kindred_tags.insert("DRAGON".into());
+
+        replay_events(&mut gs, &db, &same_turn);
+        let state = &gs.mechanic_states[&1];
+        assert_eq!(state.prev_turn_kindred_tags, HashSet::from(["BEAST".into()]));
+        assert_eq!(state.curr_turn_kindred_tags, HashSet::from(["DRAGON".into()]));
+
+        replay_events(&mut gs, &db, &[
+            "Player EntityID=3 PlayerID=2",
+            "TAG_CHANGE Entity=GameEntity tag=TURN value=6",
+            "TAG_CHANGE Entity=3 tag=CURRENT_PLAYER value=1",
+            "TAG_CHANGE Entity=GameEntity tag=TURN value=7",
+            "TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+            "TAG_CHANGE Entity=2 tag=CURRENT_PLAYER value=1",
+        ]);
+        let state = &gs.mechanic_states[&1];
+        assert_eq!(state.prev_turn_kindred_tags, HashSet::from(["DRAGON".into()]));
+        assert!(state.curr_turn_kindred_tags.is_empty());
+    }
+
+    #[test]
+    fn reconnect_rebuild_keeps_played_entity_baseline() {
+        let db = CardDb::new(PathBuf::new(), "zhCN");
+        let mut gs = GameState::default();
+        let play = |gs: &mut GameState, id: i32| {
+            replay_events(gs, &db, &[
+                &format!("FULL_ENTITY - Creating ID={id} CardID="),
+                "tag=CONTROLLER value=2",
+                "tag=ZONE value=DECK",
+                &format!("TAG_CHANGE Entity={id} tag=ZONE value=HAND"),
+                &format!("BLOCK_START BlockType=PLAY Entity={id} EffectCardId= EffectIndex=0 Target=0"),
+                &format!("SHOW_ENTITY - Updating Entity={id} CardID=CORE_EDR_004_2026"),
+                "tag=CARDTYPE value=MINION",
+                "tag=ZONE value=PLAY",
+                "BLOCK_END",
+            ]);
+        };
+        let plays = |gs: &GameState| {
+            let rec = gs.build_match_record("WIN".into(), "reconnect".into());
+            let doc = gs
+                .timeline
+                .clone()
+                .finish(gs.ai_compact_snapshot(&db), &rec);
+            doc.rounds
+                .into_iter()
+                .flat_map(|round| round.plays_since_previous)
+                .filter(|line| line.starts_with("对手打出："))
+                .count()
+        };
+
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "tag=STEP value=MAIN_READY",
+                "tag=TURN value=5",
+            ],
+        );
+        play(&mut gs, 60);
+        assert_eq!(plays(&gs), 1);
+        let history = gs.ai_compact_played(&db).opponent_played;
+        let assert_overlay = |gs: &GameState, count: u32| {
+            let rows = gs.snapshot(&db).opponent_played;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].card_id, "CORE_EDR_004_2026");
+            assert_eq!((rows[0].count, rows[0].remaining), (count, count as i32));
+        };
+        assert_overlay(&gs, 1);
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "tag=TURN value=5",
+                "FULL_ENTITY - Creating ID=60 CardID=CORE_EDR_004_2026",
+                "tag=CONTROLLER value=2",
+                "tag=CARDTYPE value=MINION",
+                "tag=ZONE value=PLAY",
+            ],
+        );
+        assert_eq!(plays(&gs), 1);
+        assert_overlay(&gs, 1);
+        // A second reconnect with a hidden entity must keep the same baseline.
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "tag=TURN value=5",
+                "FULL_ENTITY - Creating ID=60 CardID=",
+                "tag=CONTROLLER value=2",
+            ],
+        );
+        assert_eq!(gs.ai_compact_played(&db).opponent_played, history);
+        assert_overlay(&gs, 1);
+        play(&mut gs, 61);
+        assert_eq!(plays(&gs), 2);
+        assert_overlay(&gs, 2);
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "SHOW_ENTITY - Updating Entity=60 CardID=CORE_EDR_004_2026",
+                "tag=ZONE value=PLAY",
+            ],
+        );
+        assert_eq!(plays(&gs), 2);
+        assert_overlay(&gs, 2);
+    }
+
+    #[test]
+    fn played_snapshot_keeps_original_side_card_and_origin_until_new_match() {
+        let db = CardDb::new(PathBuf::new(), "zhCN");
+        let mut gs = GameState::default();
+        let assert_history = |gs: &GameState| {
+            let snap = gs.snapshot(&db);
+            assert_eq!(snap.player_played.len(), 1);
+            assert_eq!(snap.player_played[0].card_id, "CS2_tk1");
+            assert_eq!(snap.player_played[0].count, 1);
+            assert!(snap.player_played[0].generated);
+            assert_eq!(snap.opponent_played.len(), 1);
+            assert_eq!(snap.opponent_played[0].card_id, "CORE_EDR_004_2026");
+            assert_eq!(snap.opponent_played[0].count, 1);
+            assert!(!snap.opponent_played[0].generated);
+        };
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "CREATE_GAME",
+                "GameEntity EntityID=1",
+                "tag=STEP value=MAIN_READY",
+                "tag=TURN value=5",
+                "FULL_ENTITY - Creating ID=50 CardID=CS2_tk1",
+                "tag=CONTROLLER value=1",
+                "tag=CREATOR value=49",
+                "tag=ZONE value=HAND",
+                "TAG_CHANGE Entity=50 tag=ZONE value=PLAY",
+                "FULL_ENTITY - Creating ID=60 CardID=",
+                "tag=CONTROLLER value=2",
+                "tag=ZONE value=HAND",
+                "SHOW_ENTITY - Updating Entity=60 CardID=CORE_EDR_004_2026",
+                "tag=ZONE value=PLAY",
+            ],
+        );
+        assert_history(&gs);
+        replay_events(
+            &mut gs,
+            &db,
+            &["CREATE_GAME", "GameEntity EntityID=1", "tag=TURN value=5"],
+        );
+        assert!(!gs.entities.contains_key(&50) && !gs.entities.contains_key(&60));
+        assert_history(&gs);
+
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "FULL_ENTITY - Creating ID=50 CardID=CS2_tk1",
+                "tag=CONTROLLER value=2",
+                "tag=ZONE value=PLAY",
+                "CHANGE_ENTITY - Updating Entity=50 CardID=TEST_TRANSFORM",
+                "FULL_ENTITY - Creating ID=60 CardID=",
+                "tag=CONTROLLER value=2",
+                "tag=ZONE value=HAND",
+            ],
+        );
+        assert_eq!(gs.entities[&50].controller, 2);
+        assert_eq!(gs.entities[&50].card_id, "TEST_TRANSFORM");
+        assert_history(&gs);
+        let hand = gs.snapshot(&db).opponent_hand;
+        assert_eq!(hand.len(), 1);
+        assert_eq!(hand[0].entity_id, 60);
+        assert!(hand[0].revealed_card_id.is_none());
+
+        gs.match_recorded = true;
+        replay_events(&mut gs, &db, &["CREATE_GAME"]);
+        let snap = gs.snapshot(&db);
+        assert!(snap.player_played.is_empty() && snap.opponent_played.is_empty());
     }
 
     #[test]
@@ -4121,7 +4365,8 @@ mod tests {
         );
         assert_eq!(hand.origin_kind, "DRAW");
         assert!(hand.revealed_card_id.is_none());
-        assert!(snap.opponent_played.is_empty());
+        assert!(snap.player_played.is_empty() && snap.opponent_played.is_empty());
+        assert!(gs.ai_compact_played(&db).opponent_played.is_empty());
         assert!(!gs.entities.contains_key(&160));
         replay_events(
             &mut gs,
@@ -4136,6 +4381,16 @@ mod tests {
         );
         let snap = gs.snapshot(&db);
         assert_eq!(snap.opponent_played[0].count, 1);
+        let rec = gs.build_match_record("WIN".into(), "rewind".into());
+        let final_snap = gs.ai_compact_snapshot(&db);
+        let doc = gs.timeline.finish(final_snap, &rec);
+        assert_eq!(
+            doc.rounds
+                .iter()
+                .map(|r| r.plays_since_previous.len())
+                .sum::<usize>(),
+            1
+        );
         assert!(snap.opponent_hand.is_empty());
     }
 
@@ -5882,6 +6137,17 @@ mod tests {
         assert_eq!(snap1.opponent_known_deck[0].card_id, "REV_018");
         assert_eq!(snap1.opponent_known_deck[1].card_id, "CS3_035");
 
+        replay_events(
+            &mut gs,
+            &db,
+            &[
+                "FULL_ENTITY - Creating ID=88 CardID=REV_018",
+                "tag=CONTROLLER value=2",
+                "tag=CREATOR value=99",
+                "tag=ZONE value=PLAY",
+            ],
+        );
+        assert_eq!(gs.snapshot(&db).opponent_known_deck.len(), 2);
         // Turn 3: Opponent plays Renathal from HAND -> PLAY
         for line in [
             "D 12:01:00.000 GameState.DebugPrintPower() - TAG_CHANGE Entity=GameEntity tag=TURN value=6",
@@ -6796,6 +7062,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn non_heroes_are_not_class_evidence() {
+        let mut db = CardDb::new(PathBuf::new(), "zhCN");
+        let mut gs = GameState::default();
+        gs.reset_for_new_game();
+        for (i, kind) in ["MINION", "HERO_POWER", "SPELL"].iter().enumerate() {
+            let mut card = make_counter_test_card(99001 + i as u32, kind, kind, 1, kind, "", &[]);
+            card.card_class = "MAGE".into();
+            db.insert_card_for_test(card);
+            replay_events(
+                &mut gs,
+                &db,
+                &[
+                    &format!("FULL_ENTITY - Creating ID={} CardID={kind}", 40 + i),
+                    "tag=CONTROLLER value=2",
+                    &format!("tag=CARDTYPE value={kind}"),
+                    "tag=CLASS value=MAGE",
+                    "tag=ZONE value=PLAY",
+                ],
+            );
+        }
+        assert!(gs.player_classes.is_empty());
+        assert_eq!(
+            gs.build_match_record("WIN".into(), "x".into())
+                .opponent_class,
+            "NEUTRAL"
+        );
+    }
+
+    #[test]
+    fn reconnect_preserves_mechanics_until_real_new_game() {
+        let db = CardDb::new(PathBuf::new(), "zhCN");
+        let mut gs = GameState::default();
+        let summon = |gs: &mut GameState, id| {
+            replay_events(
+                gs,
+                &db,
+                &[
+                    &format!("FULL_ENTITY - Creating ID={id} CardID=TEST_DR"),
+                    "tag=CONTROLLER value=1",
+                    "tag=CARDTYPE value=MINION",
+                    "tag=DEATHRATTLE value=1",
+                    "tag=ZONE value=PLAY",
+                ],
+            )
+        };
+        replay_events(&mut gs, &db, &["CREATE_GAME"]);
+        summon(&mut gs, 90);
+        gs.player_played_entities.insert(
+            90,
+            PlayedCard {
+                card_id: "TEST_DR".into(),
+                generated: false,
+            },
+        );
+        replay_events(&mut gs, &db, &["CREATE_GAME"]);
+        summon(&mut gs, 90);
+        assert!(gs.player_played_entities.contains_key(&90));
+        assert_eq!(gs.mechanic_states[&1].nzoth_deathrattle_summoned, 1);
+        replay_events(
+            &mut gs,
+            &db,
+            &["BLOCK_START BlockType=PLAY Entity=90 EffectCardId= EffectIndex=0 Target=0"],
+        );
+        summon(&mut gs, 91);
+        assert_eq!(gs.mechanic_states[&1].nzoth_deathrattle_summoned, 2);
+        gs.match_recorded = true;
+        replay_events(&mut gs, &db, &["CREATE_GAME"]);
+        assert!(gs.mechanic_states.is_empty() && gs.player_played_entities.is_empty());
+    }
     fn make_counter_test_card(
         dbf: u32,
         cid: &str,
@@ -7749,7 +8085,7 @@ mod tests {
         assert_eq!(gs.mechanic_states[&1].spells_played_turn, 1);
         assert_eq!(gs.mechanic_states[&1].cards_not_in_deck, 3);
         assert_eq!(gs.mechanic_states[&1].therazane_remaining_count(), 6);
-        assert!(gs.player_played_entities.contains(&71));
+        assert!(gs.player_played_entities.contains_key(&71));
         replay_counter_lines(&mut gs, &db, &[
             "D 12:00:08.100 GameState.DebugPrintPower() - TAG_CHANGE Entity=71 tag=DISCARDED value=1",
         ]);
@@ -7760,7 +8096,7 @@ mod tests {
         assert_eq!(gs.mechanic_states[&1].therazane_remaining_count(), 7);
         assert!(gs.mechanic_states[&1].therazane_active);
         assert_eq!(gs.mechanic_states[&1].cards_discarded, 1);
-        assert!(!gs.player_played_entities.contains(&71));
+        assert!(!gs.player_played_entities.contains_key(&71));
 
         // 4. Old secret SECRET -> GRAVEYARD must never consume a Therazane school.
         replay_counter_lines(&mut gs, &db, &[

@@ -9,6 +9,7 @@ import {
   isCacheDayFresh,
   isValidSliceKey,
   logicalDayKey,
+  metaSliceStatus,
   pickSliceFor,
   rankLabel,
   resolveMetaApiBaseUrl,
@@ -153,4 +154,22 @@ test("meta cloud error messages are masked before rendering", () => {
   assert.equal(env.includes("127.0.0.1"), false);
   assert.equal(sanitizeMetaErrorMessage(""), "");
   assert.equal(sanitizeMetaErrorMessage(null), "");
+});
+
+test("meta slice status distinguishes valid empty snapshots from connection failures", () => {
+  for (const [kind, payload] of [
+    ["decks", { decks: { decks: [] } }],
+    ["meta", { tiers: { archetypes: [] } }],
+  ]) {
+    assert.equal(metaSliceStatus(null, kind, true), "同步中");
+    assert.equal(metaSliceStatus(null, kind, false), "连接异常");
+    assert.equal(metaSliceStatus({ error: "offline" }, kind, false), "连接异常");
+    assert.equal(metaSliceStatus(payload, kind, false), "暂无数据");
+    assert.equal(metaSliceStatus({ ...payload, fromCache: true }, kind, false), "暂无数据");
+    assert.equal(metaSliceStatus({ ...payload, error: "offline" }, kind, false), "离线回退");
+    assert.equal(metaSliceStatus(payload, kind === "meta" ? "decks" : "meta", false), "连接异常");
+  }
+  const decks = { decks: { decks: [{}] } };
+  assert.equal(metaSliceStatus(decks, "decks", false), "云端已同步");
+  assert.equal(metaSliceStatus({ ...decks, fromCache: true }, "decks", false), "本地缓存");
 });

@@ -50,6 +50,8 @@ pub(crate) async fn toggle_recording_pin(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<RecordingInfo, String> {
+    // Pruning holds pending through file removal and row deletion.
+    let _pending = state.pending.lock().unwrap();
     let updated = state
         .storage
         .lock()

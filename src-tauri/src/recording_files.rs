@@ -39,30 +39,21 @@ pub(crate) fn prune_unpinned_recordings_safe(state: &AppState, max_keep: usize) 
         if is_compressing {
             continue;
         }
-        let still_unpinned = state
-            .storage
-            .lock()
-            .ok()
-            .and_then(|s| s.get_recording(&cand.id).ok().flatten())
-            .map(|r| !r.pinned)
-            .unwrap_or(false);
-        if !still_unpinned {
-            continue;
-        }
-        if let Err(e) = remove_file_idempotent(&cand.file_path) {
-            app_log::warn(
-                "recorder",
-                format!("Skip pruning locked recording {}: {}", cand.id, e),
-            );
-            continue;
-        }
         if let Ok(storage) = state.storage.lock() {
-            if let Err(e) = storage.delete_recording_record(&cand.id) {
-                app_log::error(
-                    "storage",
-                    format!("Failed to delete pruned DB row {}: {}", cand.id, e),
-                );
+            if let Err(err) = prune_candidate(&storage, &cand.id) {
+                app_log::warn("recorder", format!("Skip pruning {}: {}", cand.id, err));
             }
         }
     }
+}
+
+/// Caller holds pending then storage through both operations.
+pub(crate) fn prune_candidate(storage: &crate::storage::Storage, id: &str) -> Result<(), String> {
+    if let Some(row) = storage.get_recording(id)? {
+        if !row.pinned {
+            remove_file_idempotent(&row.file_path)?;
+            storage.delete_recording_record(id)?;
+        }
+    }
+    Ok(())
 }

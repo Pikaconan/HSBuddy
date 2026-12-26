@@ -382,11 +382,8 @@ pub fn run() {
             commands::meta::refresh_meta_cloud_slice,
             commands::meta::meta_copy_deck,
             commands::meta::meta_import_deck,
-            commands::meta::link_deck_hsguru,
-            commands::meta::sync_deck_mulligan,
             commands::meta::set_mulligan_rank,
             commands::meta::lookup_mulligan_guide,
-            commands::meta::list_deck_mulligan_guides,
             commands::accounts::get_bnet_status,
             commands::accounts::list_bnet_accounts,
             commands::accounts::save_current_bnet_account,
@@ -443,3 +440,6 @@ pub fn run() {
         }
     });
 }
+
+mod atomic_file;
+mod secret;

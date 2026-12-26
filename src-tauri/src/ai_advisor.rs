@@ -17,7 +17,6 @@ use crate::models::{
 use crate::{app_log, app_data_root, AppState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 
@@ -427,8 +426,38 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+fn allowed_ip(host: &str, ip: std::net::IpAddr) -> bool {
+    if host == "localhost" {
+        return ip.is_loopback();
+    }
+    match ip {
+        std::net::IpAddr::V4(v) => ipv4_is_public(v),
+        std::net::IpAddr::V6(v) => ipv6_is_public(v),
+    }
+}
+async fn build_http_client(base: &str, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let url = reqwest::Url::parse(base).map_err(|_| "地址错误")?;
+    let host = url.host_str().ok_or("缺少主机")?;
+    let mut builder = reqwest::Client::builder().no_proxy();
+    if host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_err()
+    {
+        let addrs = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            tokio::net::lookup_host((host, url.port_or_known_default().ok_or("端口错误")?)),
+        )
+        .await
+        .map_err(|_| "DNS 超时")?
+        .map_err(|_| "DNS 失败")?
+        .collect::<Vec<_>>();
+        if addrs.is_empty() || !addrs.iter().all(|a| allowed_ip(host, a.ip())) {
+            return Err("DNS 返回不允许的地址".into());
+        }
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    builder
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -437,14 +466,11 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
 
 fn apply_auth(
     builder: reqwest::RequestBuilder,
-    base_url: &str,
     api_key: &str,
 ) -> reqwest::RequestBuilder {
     let key = api_key.trim();
     if !key.is_empty() {
         builder.bearer_auth(key)
-    } else if is_loopback_base_url(base_url) {
-        builder
     } else {
         builder
     }
@@ -1045,221 +1071,6 @@ fn meta_prior_from_memory(
     }
 }
 
-fn meta_cloud_root(app: &AppHandle) -> PathBuf {
-    app_data_root(app).join("cache").join("meta_cloud")
-}
-
-fn find_cached_slice(app: &AppHandle, keys: &[&str]) -> Option<serde_json::Value> {
-    let root = meta_cloud_root(app);
-    let entries = std::fs::read_dir(&root).ok()?;
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    // Prefer the most recently modified cache directory (latest fetched source).
-    dirs.sort_by_key(|dir| {
-        keys.iter()
-            .filter_map(|key| std::fs::metadata(dir.join(format!("{key}.meta.json"))).ok())
-            .filter_map(|m| m.modified().ok())
-            .max()
-    });
-    dirs.reverse();
-    for dir in dirs {
-        for key in keys {
-            let path = dir.join(format!("{key}.json"));
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    return Some(value);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn meta_prior_from_disk_cache(
-    app: &AppHandle,
-    format_code: u32,
-    opponent_class: &str,
-) -> Option<String> {
-    let cls = opponent_class.trim().to_ascii_uppercase();
-    let deck_keys: Vec<&str> = if format_code == 1 {
-        vec!["wild_d5l_3d_decks"]
-    } else {
-        vec!["standard_d5l_3d_decks", "standard_top1k_3d_decks"]
-    };
-    let meta_keys: Vec<&str> = if format_code == 1 {
-        vec!["wild_d5l_3d_meta"]
-    } else {
-        vec!["standard_d5l_3d_meta", "standard_top1k_3d_meta"]
-    };
-    if let Some(payload) = find_cached_slice(app, &deck_keys) {
-        let actual_fmt = payload
-            .get("format")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(format_code as u64);
-        if actual_fmt == format_code as u64 {
-            let items = payload
-                .get("items")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let mut decks: Vec<(String, Option<f64>, Option<u32>, String)> = Vec::new();
-            for item in items {
-                let hero = item
-                    .get("heroClass")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
-                if !hero.is_empty() && hero != cls {
-                    continue;
-                }
-                let raw_name = item
-                    .get("rawName")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("");
-                if raw_name.is_empty() {
-                    continue;
-                }
-                let winrate = item.get("winrate").and_then(|v| v.as_f64());
-                let games = item
-                    .get("games")
-                    .and_then(|v| v.as_u64())
-                    .map(|g| g as u32);
-                let deck_code = item
-                    .get("deckCode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                decks.push((raw_name.to_string(), winrate, games, deck_code));
-            }
-            decks.sort_by(|a, b| {
-                b.1.unwrap_or(0.0)
-                    .partial_cmp(&a.1.unwrap_or(0.0))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.2.unwrap_or(0).cmp(&a.2.unwrap_or(0)))
-            });
-            let catalog = std::fs::read_to_string(
-                app_data_root(app)
-                    .join("cache")
-                    .join("meta_decks_catalog.json"),
-            )
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Vec<MetaDeckItem>>(&raw).ok())
-            .unwrap_or_default();
-            let mut seen = std::collections::HashSet::new();
-            let mut lines: Vec<String> = Vec::new();
-            for (name, winrate, games, code) in decks {
-                if !seen.insert(name.to_lowercase()) {
-                    continue;
-                }
-                let mut line = format!("{}. {}", lines.len() + 1, name);
-                if let Some(wr) = winrate {
-                    line.push_str(&format!("（胜率 {:.1}%", wr));
-                    if let Some(g) = games {
-                        line.push_str(&format!("，样本 {} 场", g));
-                    }
-                    line.push('）');
-                }
-                if let Some(deck) = catalog.iter().find(|d| d.deck_code == code) {
-                    let core = deck_core_cards(deck);
-                    if !core.is_empty() {
-                        line.push_str(&format!("，核心卡：{}", core));
-                    }
-                }
-                lines.push(line);
-                if lines.len() >= 3 {
-                    break;
-                }
-            }
-            if !lines.is_empty() {
-                return Some(format!(
-                    "对手职业 {} 主流形态（本地缓存，仅供参考）：\n{}",
-                    class_zh(&cls),
-                    lines.join("\n")
-                ));
-            }
-        }
-    }
-    // Fall back to cached meta tier slice.
-    if let Some(payload) = find_cached_slice(app, &meta_keys) {
-        let items = payload
-            .get("items")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut arch: Vec<(String, String, Option<f64>, Option<f64>)> = Vec::new();
-        for item in items {
-            let hero = item
-                .get("heroClass")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
-            if !hero.is_empty() && hero != cls {
-                continue;
-            }
-            let raw_name = item
-                .get("rawName")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("");
-            if raw_name.is_empty() {
-                continue;
-            }
-            arch.push((
-                raw_name.to_string(),
-                item.get("tier")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("T?")
-                    .to_string(),
-                item.get("popularity").and_then(|v| v.as_f64()),
-                item.get("winrate").and_then(|v| v.as_f64()),
-            ));
-        }
-        arch.sort_by(|a, b| {
-            b.2.unwrap_or(0.0)
-                .partial_cmp(&a.2.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    b.3.unwrap_or(0.0)
-                        .partial_cmp(&a.3.unwrap_or(0.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-        });
-        let mut seen = std::collections::HashSet::new();
-        let mut lines: Vec<String> = Vec::new();
-        for (name, tier, _pop, winrate) in arch {
-            if !seen.insert(name.to_lowercase()) {
-                continue;
-            }
-            let mut line = format!("{}. {}（{}", lines.len() + 1, name, tier);
-            if let Some(wr) = winrate {
-                line.push_str(&format!("，胜率 {:.1}%", wr));
-            }
-            line.push('）');
-            lines.push(line);
-            if lines.len() >= 3 {
-                break;
-            }
-        }
-        if !lines.is_empty() {
-            return Some(format!(
-                "对手职业 {} 主流形态（本地缓存，仅供参考）：\n{}",
-                class_zh(&cls),
-                lines.join("\n")
-            ));
-        }
-    }
-    None
-}
-
 pub fn build_meta_prior(
     app: &AppHandle,
     state: &AppState,
@@ -1272,15 +1083,23 @@ pub fn build_meta_prior(
         // Still allow tier fallback when class is unknown? Skip to avoid noise.
         return None;
     }
-    let from_mem = {
-        let decks = state.meta_decks.lock().ok()?.clone();
-        let tiers = state.meta_tiers.lock().ok()?.clone();
-        meta_prior_from_memory(&decks, &tiers, format_code, cls)
-    };
-    if from_mem.is_some() {
-        return from_mem;
-    }
-    meta_prior_from_disk_cache(app, format_code, cls)
+    let base = crate::meta_browser::resolve_meta_api_base_url("").ok()?;
+    let root = app_data_root(app);
+    let db = state.card_db.try_read().ok()?;
+    let mut slices = crate::meta_browser::default_meta_slices();
+    slices.sort_by_key(|s| s.kind != "decks");
+    slices
+        .iter()
+        .filter(|s| s.format == format_code)
+        .find_map(|s| {
+            let cached = crate::meta_browser::prior_slice(&root, &base, &s.key, &db)?;
+            meta_prior_from_memory(
+                &cached.decks.unwrap_or_default(),
+                &cached.tiers.unwrap_or_default(),
+                format_code,
+                cls,
+            )
+        })
 }
 
 // ==================== Timeline collector ====================
@@ -1432,7 +1251,7 @@ fn hand_names_from_snapshot(snap: &CompactRoundState) -> Vec<String> {
         .collect()
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TimelineCollector {
     match_sequence: u64,
     mulligan_opening: Vec<String>,
@@ -1705,7 +1524,6 @@ pub fn serialize_timeline_capped(mut doc: MatchTimelineDoc) -> String {
 
 #[derive(Default)]
 pub struct AiAdvisorManager {
-    pub timeline: TimelineCollector,
     generation: u64,
     cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
     review_generation: u64,
@@ -1778,10 +1596,6 @@ impl AiAdvisorManager {
 
     pub fn is_review_current(&self, generation: u64) -> bool {
         self.review_generation == generation
-    }
-
-    pub fn clear_timeline(&mut self) {
-        self.timeline = TimelineCollector::default();
     }
 }
 
@@ -1864,7 +1678,7 @@ pub async fn test_connection(
             };
         }
     };
-    let client = match build_http_client(CONNECT_TIMEOUT_SECS) {
+    let client = match build_http_client(&base_url, CONNECT_TIMEOUT_SECS).await {
         Ok(c) => c,
         Err(message) => {
             return AiAdvisorConnectionResult {
@@ -1892,7 +1706,7 @@ pub async fn test_connection(
         "max_tokens": 16,
         "stream": false
     });
-    let req = apply_auth(client.post(url).json(&body), &base_url, api_key);
+    let req = apply_auth(client.post(url).json(&body), api_key);
     match req.send().await {
         Ok(resp) => {
             let status = resp.status();
@@ -1917,7 +1731,7 @@ pub async fn test_connection(
                     };
                 }
             };
-            match parse_probe_response(&raw, requested_model) {
+            match parse_probe_response(&raw, requested_model).map(|s| redact_secret(&s, api_key)) {
                 Ok(model_name) => AiAdvisorConnectionResult {
                     ok: true,
                     latency_ms,
@@ -1951,7 +1765,7 @@ async fn post_chat_completion(
     timeout_secs: u64,
     mut cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<Result<ChatCompletionOutput, String>, ()> {
-    let client = match build_http_client(timeout_secs) {
+    let client = match build_http_client(&base_url, timeout_secs).await {
         Ok(c) => c,
         Err(err) => return Ok(Err(err)),
     };
@@ -1968,7 +1782,7 @@ async fn post_chat_completion(
         "max_tokens": max_tokens,
         "stream": false
     });
-    let request = apply_auth(client.post(url).json(&body), base_url, api_key);
+    let request = apply_auth(client.post(url).json(&body), api_key);
     let send_fut = request.send();
     let resp = if let Some(ref mut rx) = cancel_rx {
         tokio::select! {
@@ -2005,7 +1819,16 @@ async fn post_chat_completion(
             )))
         }
     };
-    Ok(parse_chat_completion(&raw, model).map_err(|e| sanitize_error(&e, api_key)))
+    Ok(parse_chat_completion(&raw, model)
+        .map(|mut output| {
+            output.content = redact_secret(&output.content, api_key);
+            output.model = Some(redact_secret(
+                output.model.as_deref().unwrap_or(model),
+                api_key,
+            ));
+            output
+        })
+        .map_err(|e| sanitize_error(&e, api_key)))
 }
 
 /// Ask the configured live model about the current match. Never called automatically.
@@ -2015,7 +1838,7 @@ pub async fn ask_live(
 ) -> Result<AiAdvisorLiveResponse, String> {
     let settings = state.settings.lock().unwrap().clone();
     ensure_ai_enabled(settings.ai_advisor_enabled)?;
-    let api_key = settings.ai_advisor_api_key.trim().to_string();
+    let api_key = crate::secret::bound(&settings, &settings.ai_advisor_base_url)?;
     let (base_url, model) = check_config(
         &settings.ai_advisor_base_url,
         &api_key,
@@ -2088,7 +1911,7 @@ pub async fn ask_live(
                 ok: false,
                 error: Some(sanitize_error(&err, &api_key)),
                 latency_ms,
-                model: Some(model),
+                model: Some(redact_secret(&model, &api_key)),
                 turn,
                 phase,
                 ..Default::default()
@@ -2146,7 +1969,7 @@ pub async fn generate_review(
     }
     let settings = state.settings.lock().unwrap().clone();
     ensure_ai_enabled(settings.ai_advisor_enabled)?;
-    let api_key = settings.ai_advisor_api_key.trim().to_string();
+    let api_key = crate::secret::bound(&settings, &settings.ai_advisor_base_url)?;
     if !force {
         let cached = state
             .storage
@@ -2247,40 +2070,15 @@ pub async fn generate_review(
 }
 
 /// Hook used by the background power-log loop at match end.
-pub fn persist_timeline(
-    state: &AppState,
-    rec: &MatchRecord,
-    doc: MatchTimelineDoc,
-) {
-    // Never resurrect timeline rows for a match the user explicitly deleted.
-    if state
-        .storage
-        .lock()
-        .unwrap()
-        .get_deleted_match_intent(&rec.id)
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        return;
-    }
+pub fn timeline_record(rec: &MatchRecord, doc: MatchTimelineDoc) -> MatchTimelineRecord {
     let timeline_json = serialize_timeline_capped(doc);
-    let record = MatchTimelineRecord {
+    MatchTimelineRecord {
         match_id: rec.id.clone(),
         format: rec.game_format.clone(),
         player_class: rec.player_class.clone(),
         opponent_class: rec.opponent_class.clone(),
         timeline_json,
         created_at: rec.played_at.max(now_secs()),
-    };
-    let result = state
-        .storage
-        .lock()
-        .unwrap()
-        .save_match_timeline(&record);
-    if result.is_err() {
-        // Only a desensitized summary: never log timeline contents or personal data.
-        app_log::warn("ai_advisor", "match timeline persistence failed");
     }
 }
 
@@ -2626,6 +2424,71 @@ mod tests {
     fn ai_enabled_gate_blocks_disabled_requests() {
         assert!(ensure_ai_enabled(true).is_ok());
         assert!(ensure_ai_enabled(false).unwrap_err().contains("未启用"));
+    }
+
+    #[test]
+    fn dns_uses_only_permitted_targets() {
+        assert!(!allowed_ip("public.example", "10.0.0.1".parse().unwrap()));
+        assert!(!allowed_ip("public.example", "::1".parse().unwrap()));
+        assert!(allowed_ip("localhost", "127.0.0.1".parse().unwrap()));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn two_endpoints_do_not_share_auth_and_success_is_redacted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn server() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            (
+                url,
+                tokio::spawn(async move {
+                    let mut requests = vec![];
+                    for _ in 0..2 {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut buf = [0; 8192];
+                        let n = stream.read(&mut buf).await.unwrap();
+                        requests.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                        let body = r#"{"model":"token-fixture","choices":[{"message":{"content":"token-fixture"}}]}"#;
+                        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                    }
+                    requests
+                }),
+            )
+        }
+        let (a, ra) = server().await;
+        let (b, rb) = server().await;
+        let db = crate::storage::Storage::open_in_memory().unwrap();
+        db.save_settings(&AppSettings {
+            ai_advisor_base_url: a.clone(),
+            ai_advisor_api_key: "token-fixture".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let s = db.load_settings();
+        for url in [&a, &b] {
+            let key = crate::secret::bound(&s, url).unwrap();
+            let probe = test_connection(url, &key, Some("m")).await;
+            assert!(probe.ok);
+            let out = post_chat_completion(url, &key, "m", "sys", "test", 16, 5, None)
+                .await
+                .unwrap()
+                .unwrap();
+            if url == &a {
+                assert!(!probe.message.contains(&key) && !probe.model.unwrap().contains(&key));
+                assert!(!out.content.contains(&key) && !out.model.unwrap().contains(&key));
+            }
+        }
+        assert!(ra
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.contains("authorization: bearer token-fixture")));
+        assert!(rb
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.contains("authorization:")));
     }
 
     async fn spawn_mock(status_line: &'static str, headers: &'static str, body: &'static str) -> u16 {

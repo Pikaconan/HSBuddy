@@ -36,7 +36,6 @@ import type {
   MetaManifestResponse,
   MetaSliceResponse,
   MouseWheelEvent,
-  MulliganGuide,
   MulliganLookupResult,
   RecorderStatus,
   RecordingInfo,
@@ -165,14 +164,6 @@ export const api = {
       name: name ?? null,
       setActive,
     }),
-  linkDeckHsguru: (deckId: string, rawInput: string) =>
-    invoke<Deck>("link_deck_hsguru", { deckId, rawInput }),
-  syncDeckMulligan: (deckId: string, includeCoinSplits = true, rankBracket?: string | null) =>
-    invoke<MulliganGuide[]>("sync_deck_mulligan", {
-      deckId,
-      includeCoinSplits,
-      rankBracket: rankBracket ?? null,
-    }),
   setMulliganRank: (rankBracket: string) =>
     writeSettings(() => invoke<AppSettings>("set_mulligan_rank", { rankBracket })),
   lookupMulliganGuide: (
@@ -191,12 +182,6 @@ export const api = {
       coinMode: options?.coinMode ?? "all",
       opponentClass: options?.opponentClass ?? "ALL",
     }),
-  listDeckMulliganGuides: (deckId: string, rankBracket?: string | null) =>
-    invoke<MulliganGuide[]>("list_deck_mulligan_guides", {
-      deckId,
-      rankBracket: rankBracket ?? null,
-    }),
-
   getBnetStatus: () => invoke<BnetStatusSnapshot>("get_bnet_status"),
   listBnetAccounts: () => invoke<BnetAccount[]>("list_bnet_accounts"),
   saveCurrentBnetAccount: (options?: {
@@ -281,10 +266,9 @@ export const api = {
   openPluginUrl: (url: string) => invoke<void>("open_plugin_url_cmd", { url }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
-  testAiAdvisorConnection: (baseUrl: string, apiKey: string, model?: string | null) =>
+  testAiAdvisorConnection: (baseUrl: string, model?: string | null) =>
     invoke<AiAdvisorConnectionResult>("test_ai_advisor_connection", {
       baseUrl,
-      apiKey,
       model: model || null,
     }),
   askAiAdvisorLive: () => invoke<AiAdvisorLiveResponse>("ask_ai_advisor_live"),
@@ -342,8 +326,6 @@ export const events = {
     listen<FpsMetrics>("fps-metrics-updated", (e) => cb(e.payload)),
   onMetaActionToast: (cb: (toast: MetaActionToast) => void): Promise<UnlistenFn> =>
     listen<MetaActionToast>("meta-action-toast", (e) => cb(e.payload)),
-  onMulliganGuideUpdated: (cb: (guide: MulliganGuide) => void): Promise<UnlistenFn> =>
-    listen<MulliganGuide>("mulligan-guide-updated", (e) => cb(e.payload)),
   onBnetAccountsUpdated: (cb: () => void): Promise<UnlistenFn> =>
     listen("bnet-accounts-updated", () => cb()),
   onNavigateMainTab: (cb: (tab: string) => void): Promise<UnlistenFn> =>

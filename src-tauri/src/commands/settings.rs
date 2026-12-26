@@ -61,11 +61,29 @@ fn apply_settings_patch(
             }
             continue;
         }
-        base_obj.insert(k.clone(), v.clone());
+        // Process secrets separately so malformed key values cannot be
+        // interpolated into serde diagnostics.
+        if k != "aiAdvisorApiKey" && k != "aiAdvisorHasApiKey" {
+            base_obj.insert(k.clone(), v.clone());
+        }
     }
     let mut parsed =
         serde_json::from_value::<AppSettings>(base_val).map_err(|e| format!("无效的设置字段: {}", e))?;
     normalize_ai_settings(&mut parsed)?;
+    parsed.ai_advisor_api_key = match patch_obj.get("aiAdvisorApiKey") {
+        Some(v) => {
+            let key = v.as_str().ok_or("Key 必须为字符串")?;
+            if !key.is_empty() && !patch_obj.contains_key("aiAdvisorBaseUrl") {
+                return Err("请同时指定 Key 对应的服务地址".into());
+            }
+            crate::secret::seal(&parsed.ai_advisor_base_url, key)?
+        }
+        None if parsed.ai_advisor_base_url == current.ai_advisor_base_url => {
+            current.ai_advisor_api_key.clone()
+        }
+        None => String::new(),
+    };
+    parsed.ai_advisor_has_api_key = !parsed.ai_advisor_api_key.is_empty();
     normalize_counter_settings(&mut parsed);
     Ok(parsed)
 }
@@ -117,7 +135,8 @@ pub(crate) async fn patch_settings(
         let mut mgr = state.ai_advisor.lock().unwrap();
         mgr.cancel_live();
         mgr.cancel_review();
-        mgr.clear_timeline();
+        drop(mgr);
+        state.game_state.lock().unwrap().clear_timeline();
     }
 
     if theme_changed {
@@ -171,6 +190,12 @@ pub(crate) async fn save_settings(
             return Err("浮窗方案已切换，请使用最新设置".into());
         }
         normalize_ai_settings(&mut next)?;
+        next.ai_advisor_api_key = if next.ai_advisor_base_url == guard.ai_advisor_base_url {
+            guard.ai_advisor_api_key.clone()
+        } else {
+            String::new()
+        };
+        next.ai_advisor_has_api_key = !next.ai_advisor_api_key.is_empty();
         normalize_counter_settings(&mut next);
         let ai_disabled = guard.ai_advisor_enabled && !next.ai_advisor_enabled;
         let next = state
@@ -185,7 +210,8 @@ pub(crate) async fn save_settings(
         let mut mgr = state.ai_advisor.lock().unwrap();
         mgr.cancel_live();
         mgr.cancel_review();
-        mgr.clear_timeline();
+        drop(mgr);
+        state.game_state.lock().unwrap().clear_timeline();
     }
     apply_main_window_theme(&app, &merged.theme_mode);
     if let Some(overlay) = app.get_webview_window("overlay") {
@@ -332,6 +358,24 @@ mod tests {
         assert_eq!(after_drag.layout.player_deck.y, 420.0);
         assert_eq!(after_drag.layout.opponent_panel.x, 800.0);
         assert_eq!(after_drag.layout.opponent_panel.y, 120.0);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn key_patch_preserves_only_same_endpoint_and_supports_explicit_removal() {
+        let first=apply_settings_patch(&AppSettings::default(),&serde_json::json!({"aiAdvisorBaseUrl":"https://example.com/v1","aiAdvisorApiKey":"secret"})).unwrap();
+        let next = apply_settings_patch(&first, &serde_json::json!({"themeMode":"dark"})).unwrap();
+        assert_eq!(
+            crate::secret::bound(&next, &next.ai_advisor_base_url).unwrap(),
+            "secret"
+        );
+        for patch in [
+            serde_json::json!({"aiAdvisorApiKey":""}),
+            serde_json::json!({"aiAdvisorBaseUrl":"http://localhost:1234"}),
+        ] {
+            let cleared = apply_settings_patch(&next, &patch).unwrap();
+            assert!(!cleared.ai_advisor_has_api_key && cleared.ai_advisor_api_key.is_empty());
+        }
     }
 
     #[test]

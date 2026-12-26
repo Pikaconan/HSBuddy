@@ -311,19 +311,7 @@ pub fn patch_and_write_config(
     let _: Value = serde_json::from_str(&serialized)
         .map_err(|e| format!("序列化校验失败: {}", e))?;
 
-    let tmp_path = config_path.with_file_name(format!(
-        "{}.hearthlens.tmp",
-        config_file_name
-    ));
-    fs::write(&tmp_path, serialized.as_bytes())
-        .map_err(|e| format!("写入临时配置文件失败: {}", e))?;
-
-    if fs::rename(&tmp_path, config_path).is_err() {
-        fs::copy(&tmp_path, config_path)
-            .map_err(|e| format!("替换 Battle.net.config 失败: {}", e))?;
-        let _ = fs::remove_file(&tmp_path);
-    }
-
+    crate::atomic_file::replace(config_path, serialized.as_bytes())?;
     Ok(())
 }
 

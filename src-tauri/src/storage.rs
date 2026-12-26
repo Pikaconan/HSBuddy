@@ -176,16 +176,6 @@ impl Storage {
         Ok(())
     }
 
-    pub fn update_deck_hsguru_link(
-        &self,
-        deck_id: &str,
-        hsguru_deck_id: Option<&str>,
-        hsguru_archetype: Option<&str>,
-    ) -> Result<(), String> {
-        self.update_deck_hsguru_link_if_signature(deck_id, None, hsguru_deck_id, hsguru_archetype)?;
-        Ok(())
-    }
-
     /// D4: Guarded HSGuru link update. When `expected_signature` is provided (from an async
     /// background match/fetch), refuses to write back if the deck's build has changed meanwhile.
     pub fn update_deck_hsguru_link_if_signature(
@@ -1319,7 +1309,9 @@ impl Storage {
 
         let select_sql = format!(
             "SELECT id, deck_id, deck_name, player_class, opponent_class, opponent_name,
-                    game_format, result, went_first, turns, duration_sec, played_at
+                    game_format, result, went_first, turns, duration_sec, played_at,
+                    EXISTS(SELECT 1 FROM match_timelines t WHERE t.match_id=matches.id),
+                    EXISTS(SELECT 1 FROM match_ai_reviews r WHERE r.match_id=matches.id)
              FROM matches
              {}
              ORDER BY played_at DESC, id DESC
@@ -1339,20 +1331,24 @@ impl Storage {
         let rows = stmt
             .query_map(params_from_iter(page_params.iter()), |row| {
                 let id: String = row.get(0)?;
-                Ok(MatchRecord {
-                    recording: rec_by_match.get(&id).cloned(),
-                    id,
-                    deck_id: row.get(1)?,
-                    deck_name: row.get(2)?,
-                    player_class: row.get(3)?,
-                    opponent_class: row.get(4)?,
-                    opponent_name: row.get(5)?,
-                    game_format: row.get(6)?,
-                    result: row.get(7)?,
-                    went_first: row.get::<_, i32>(8)? != 0,
-                    turns: row.get(9)?,
-                    duration_sec: row.get(10)?,
-                    played_at: row.get(11)?,
+                Ok(crate::models::MatchPageRow {
+                    has_timeline: row.get(12)?,
+                    has_review: row.get(13)?,
+                    record: MatchRecord {
+                        recording: rec_by_match.get(&id).cloned(),
+                        id,
+                        deck_id: row.get(1)?,
+                        deck_name: row.get(2)?,
+                        player_class: row.get(3)?,
+                        opponent_class: row.get(4)?,
+                        opponent_name: row.get(5)?,
+                        game_format: row.get(6)?,
+                        result: row.get(7)?,
+                        went_first: row.get::<_, i32>(8)? != 0,
+                        turns: row.get(9)?,
+                        duration_sec: row.get(10)?,
+                        played_at: row.get(11)?,
+                    },
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1381,8 +1377,39 @@ impl Storage {
 
     /// Persist a desensitized per-match round timeline, retaining only the most
     /// recent 50 entries (`created_at ASC` oldest evicted first).
-    pub fn save_match_timeline(&self, record: &MatchTimelineRecord) -> Result<(), String> {
-        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    pub fn insert_with_timeline(
+        &self,
+        rec: &MatchRecord,
+        timeline: Option<&MatchTimelineRecord>,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        self.insert_match(rec)?;
+        if let Some(t) = timeline {
+            if t.match_id != rec.id {
+                return Err("时间轴与对局不匹配".into());
+            }
+            if self.get_deleted_match_intent(&rec.id)?.is_none() {
+                Self::write_timeline(&tx, t)?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+    #[cfg(test)]
+    fn save_match_timeline(&self, record: &MatchTimelineRecord) -> Result<(), String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        Self::write_timeline(&tx, record)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+    fn write_timeline(
+        tx: &rusqlite::Transaction<'_>,
+        record: &MatchTimelineRecord,
+    ) -> Result<(), String> {
         tx.execute(
             "INSERT INTO match_timelines (
                 match_id, format, player_class, opponent_class, timeline_json, created_at
@@ -1417,7 +1444,7 @@ impl Storage {
             )
             .map_err(|e| e.to_string())?;
         }
-        tx.commit().map_err(|e| e.to_string())
+        Ok(())
     }
 
     pub fn get_match_timeline(&self, match_id: &str) -> Result<Option<MatchTimelineRecord>, String> {
@@ -2130,7 +2157,23 @@ impl Storage {
             |row| row.get(0),
         );
         match res {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
+            Ok(json) => {
+                let mut s: AppSettings = serde_json::from_str(&json).unwrap_or_default();
+                if let Ok(url) = crate::ai_advisor::validate_ai_base_url(&s.ai_advisor_base_url) {
+                    s.ai_advisor_base_url = url;
+                }
+                if let Ok(key) = crate::secret::stored(&s) {
+                    let migrated = key != s.ai_advisor_api_key;
+                    s.ai_advisor_api_key = key;
+                    s.ai_advisor_has_api_key = !s.ai_advisor_api_key.is_empty();
+                    if migrated {
+                        if self.save_settings(&s).is_err() {
+                            crate::app_log::warn("settings", "API Key migration pending");
+                        }
+                    }
+                }
+                s
+            }
             Err(_) => AppSettings::default(),
         }
     }
@@ -2151,7 +2194,9 @@ impl Storage {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        let mut value = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+        value["aiAdvisorApiKey"] = crate::secret::stored(settings)?.into();
+        let json = value.to_string();
         self.conn
             .execute(
                 "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)
@@ -3248,6 +3293,80 @@ mod tests {
             played_at,
             recording: None,
         }
+    }
+
+    #[test]
+    fn match_and_timeline_rollback_and_old_pages_retain_review_flags() {
+        let db = Storage::open_in_memory().unwrap();
+        let m = match_record("old", 1);
+        let timeline = timeline_record("old", 1);
+        db.conn.execute_batch("CREATE TRIGGER fail_t BEFORE INSERT ON match_timelines BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
+        assert!(db.insert_with_timeline(&m, Some(&timeline)).is_err());
+        assert!(!db.match_exists("old").unwrap());
+        db.conn.execute_batch("DROP TRIGGER fail_t").unwrap();
+        db.insert_with_timeline(&m, Some(&timeline)).unwrap();
+        db.save_match_review(&MatchAiReview {
+            match_id: "old".into(),
+            model: "test".into(),
+            review_markdown: "saved".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            created_at: 2,
+            cached: false,
+        })
+        .unwrap();
+        for i in 0..500 {
+            db.insert_match(&match_record(&i.to_string(), 10 + i))
+                .unwrap();
+        }
+        let page = db
+            .query_matches(&MatchQueryFilter {
+                page: Some(21),
+                page_size: Some(25),
+                ..Default::default()
+            })
+            .unwrap();
+        let row = serde_json::to_value(&page.items[0]).unwrap();
+        assert_eq!(row["id"], "old");
+        assert_eq!(row["hasReview"], true);
+        assert_eq!(row["hasTimeline"], true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plaintext_migrates_to_bound_dpapi_and_never_serializes() {
+        let db = Storage::open_in_memory().unwrap();
+        let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+        let url = "https://example.com/v1";
+        old["aiAdvisorBaseUrl"] = url.into();
+        old["aiAdvisorApiKey"] = "private-token".into();
+        db.conn
+            .execute(
+                "INSERT OR REPLACE INTO settings(key,value_json) VALUES('app_settings',?1)",
+                [old.to_string()],
+            )
+            .unwrap();
+        let s = db.load_settings();
+        let raw: String = db
+            .conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key='app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(raw.contains("dpapi:v1:") && !raw.contains("private-token"));
+        assert_eq!(
+            crate::secret::bound(&db.load_settings(), url).unwrap(),
+            "private-token"
+        );
+        assert_eq!(
+            crate::secret::bound(&s, "http://localhost:11434/v1").unwrap(),
+            ""
+        );
+        let dto = serde_json::to_value(&s).unwrap();
+        assert_eq!(dto["aiAdvisorHasApiKey"], true);
+        assert!(dto.get("aiAdvisorApiKey").is_none());
     }
 
     fn timeline_record(match_id: &str, created_at: i64) -> MatchTimelineRecord {

@@ -439,11 +439,21 @@ impl CardDb {
         Ok(self.status())
     }
 
-    pub async fn ensure_card_art(
-        &self,
-        card_id: &str,
-        kind: &str,
-    ) -> Result<String, String> {
+    pub fn art_source(&self) -> CardArtSource {
+        CardArtSource {
+            cache_dir: self.cache_dir.clone(),
+            locale: self.locale.clone(),
+        }
+    }
+}
+
+pub struct CardArtSource {
+    cache_dir: PathBuf,
+    locale: String,
+}
+
+impl CardArtSource {
+    pub async fn ensure_card_art(&self, card_id: &str, kind: &str) -> Result<String, String> {
         let sub_dir = self.cache_dir.join("art").join(kind);
         let _ = fs::create_dir_all(&sub_dir);
         let ext = if kind == "tile" { "jpg" } else { "png" };
@@ -477,7 +487,16 @@ impl CardDb {
         fs::write(&file_path, &bytes).map_err(|e| e.to_string())?;
         Ok(file_path.to_string_lossy().to_string())
     }
-
+}
+#[tokio::test]
+async fn art_request_does_not_borrow_the_database() {
+    let db = tokio::sync::RwLock::new(CardDb::new("target/art-lock".into(), "zhCN"));
+    let source = db.read().await.art_source();
+    let request = source.ensure_card_art("fixture", "tile");
+    assert!(db.try_write().is_ok());
+    drop(request);
+}
+impl CardDb {
     pub fn get_by_dbf(&self, dbf_id: u32) -> Option<&CardInfo> {
         self.by_dbf.get(&dbf_id)
     }

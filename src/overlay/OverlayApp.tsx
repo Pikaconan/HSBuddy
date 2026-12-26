@@ -288,10 +288,6 @@ export const OverlayApp: React.FC = () => {
       events.onCardDbUpdated(() => {
         setCardDbVersion((v) => v + 1);
       }),
-      events.onMulliganGuideUpdated(() => {
-        setMulliganRefreshNote(null);
-        setMulliganRev((v) => v + 1);
-      }),
       events.onCursorPos((cursor) => {
         if (activeDragRef.current) {
           setHovered(null);

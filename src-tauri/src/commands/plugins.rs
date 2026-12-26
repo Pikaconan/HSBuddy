@@ -164,9 +164,10 @@ pub(crate) async fn open_external_url(url: String) -> Result<(), String> {
 #[tauri::command]
 pub(crate) async fn test_ai_advisor_connection(
     base_url: String,
-    api_key: String,
+    state: State<'_, AppState>,
     model: Option<String>,
 ) -> Result<AiAdvisorConnectionResult, String> {
+    let api_key = crate::secret::bound(&state.settings.lock().unwrap(), &base_url)?;
     Ok(crate::ai_advisor::test_connection(&base_url, &api_key, model.as_deref()).await)
 }
 

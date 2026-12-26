@@ -156,22 +156,21 @@ export const MatchStats: React.FC<Props> = ({
 
   const loadReviewables = useCallback(async () => {
     try {
-      const [list, settings] = await Promise.all([
-        api.listReviewableMatches(500),
-        api.getSettings().catch(() => null),
-      ]);
       const map: Record<string, ReviewableMatchItem> = {};
-      for (const item of list) map[item.matchId] = item;
+      for (const m of matchPage?.items ?? []) {
+        if (m.hasTimeline || m.hasReview) map[m.id] = { ...m, matchId: m.id };
+      }
       setReviewableMatches(map);
+      const settings = await api.getSettings().catch(() => null);
       setAiAdvisorEnabled(Boolean(settings?.aiAdvisorEnabled));
     } catch {
       // Older databases / disabled plugin: simply no AI review buttons.
     }
-  }, []);
+  }, [matchPage]);
 
   useEffect(() => {
     void loadReviewables();
-  }, [loadReviewables, matches]);
+  }, [loadReviewables]);
 
   const fetchAllRecordings = useCallback(async () => {
     const seq = ++recordingsSeqRef.current;

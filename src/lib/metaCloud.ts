@@ -1,4 +1,18 @@
-import type { MetaCloudSlice } from "../types/tracker.ts";
+import type { MetaCloudSlice, MetaSliceResponse } from "../types/tracker.ts";
+
+/** Only pass the response for the selected source and slice. An empty array is a valid snapshot. */
+export function metaSliceStatus(
+  response: MetaSliceResponse | null,
+  kind: "decks" | "meta",
+  loading: boolean
+) {
+  if (loading) return "同步中";
+  const items = kind === "meta" ? response?.tiers?.archetypes : response?.decks?.decks;
+  if (!response || !Array.isArray(items)) return "连接异常";
+  if (response.error) return "离线回退";
+  if (items.length === 0) return "暂无数据";
+  return response.fromCache ? "本地缓存" : "云端已同步";
+}
 
 export const DEFAULT_META_API_BASE_URL = "https://hearthlens-data.952716224.workers.dev";
 

@@ -8,7 +8,7 @@ use crate::deck_code::{decode_deck_string, extract_deck_code};
 use crate::models::{
     class_display_zh, Deck, MetaActionToast, MetaArchetypeItem, MetaCloudManifest, MetaCloudSlice,
     MetaDeckItem, MetaDecksSnapshot, MetaManifestResponse, MetaSliceResponse, MetaTierSnapshot,
-    MulliganGuide, MulliganLookupResult, ResolvedDeckCard, SideboardGroup,
+    MulliganLookupResult, ResolvedDeckCard, SideboardGroup,
 };
 use crate::{app_data_root, deck_support::resolve_deck_hero_class, AppState};
 use serde::{Deserialize, Serialize};
@@ -312,17 +312,28 @@ fn slice_meta_file(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.meta.json"))
 }
 
+async fn cache_guard(path: PathBuf) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    type Lock = tokio::sync::Mutex<()>;
+    static LOCKS: LazyLock<Mutex<std::collections::HashMap<PathBuf, Weak<Lock>>>> =
+        LazyLock::new(Default::default);
+    let lock = {
+        let mut locks = LOCKS.lock().unwrap();
+        locks.retain(|_, v| v.strong_count() > 0);
+        let entry = locks.entry(path).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(Lock::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    };
+    lock.lock_owned().await
+}
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败: {e}"))?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("写入缓存失败: {e}"))?;
-    if std::fs::rename(&tmp, path).is_err() {
-        std::fs::copy(&tmp, path).map_err(|e| format!("保存缓存失败: {e}"))?;
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(())
+    crate::atomic_file::replace(path, bytes)
 }
 
 fn read_cache_meta(path: &Path) -> Option<MetaCacheMeta> {
@@ -527,13 +538,7 @@ fn merge_into_meta_catalog(app: &AppHandle, incoming: &[MetaDeckItem]) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string(&to_persist) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::copy(&tmp, &path);
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
+        let _ = write_atomic(&path, json.as_bytes());
     }
 }
 
@@ -1388,6 +1393,18 @@ fn empty_slice_response(key: &str, now_secs: i64, error: Option<String>) -> Meta
     }
 }
 
+/// AI priors can only read built-in slices with metadata matching the active source.
+pub(crate) fn prior_slice(
+    root: &Path,
+    base: &str,
+    key: &str,
+    db: &CardDb,
+) -> Option<MetaSliceResponse> {
+    let expected = default_slice_descriptor(key)?;
+    let dir = meta_cloud_cache_subdir(root, base);
+    read_cached_slice(&dir, base, key, Some(&expected), db, now_unix_secs()).ok()
+}
+
 fn read_cached_slice(
     cache_dir: &Path,
     base: &str,
@@ -1461,6 +1478,7 @@ fn classify_meta_http_status_error(status: u16) -> String {
 
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(5))
         .user_agent(format!("HearthLens/{}", env!("CARGO_PKG_VERSION")))
@@ -1683,6 +1701,7 @@ pub async fn get_meta_cloud_manifest(app: &AppHandle) -> MetaManifestResponse {
         return base_manifest_response("", None, false, true, base_err, now);
     }
     let dir = meta_cloud_dir_for_base(app, &base);
+    let _guard = cache_guard(dir.join("manifest")).await;
     let (manifest, _meta, stale) = read_manifest_cache(&dir, &base, now);
     let has_cache = manifest.is_some();
     base_manifest_response(&base, manifest, has_cache, stale, None, now)
@@ -1779,6 +1798,7 @@ pub async fn refresh_meta_cloud_manifest(app: &AppHandle) -> MetaManifestRespons
         Err(e) => return base_manifest_response("", None, false, true, Some(e), now),
     };
     let dir = meta_cloud_dir_for_base(app, &base);
+    let _guard = cache_guard(dir.join("manifest")).await;
 
     let (cached_manifest, cached_meta, _) = read_manifest_cache(&dir, &base, now);
     let has_cache = cached_manifest.is_some();
@@ -1969,6 +1989,7 @@ pub async fn get_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceRespon
         return resp;
     }
     let dir = meta_cloud_dir_for_base(app, &base);
+    let _guard = cache_guard(dir.join(key.to_ascii_lowercase())).await;
     let expected_desc = match resolve_slice_descriptor_for_dir(&dir, &base, key, now) {
         Ok(d) => d,
         Err(e) => {
@@ -2052,6 +2073,7 @@ pub async fn refresh_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceRe
         return resp;
     }
     let dir = meta_cloud_dir_for_base(app, &base);
+    let _guard = cache_guard(dir.join(key.to_ascii_lowercase())).await;
 
     // Without a local manifest, the six core slices still use their built-in
     // descriptors; unknown keys are rejected until a manifest declares them.
@@ -2067,6 +2089,7 @@ pub async fn refresh_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceRe
     let path = match normalize_slice_path(&slice_desc.path) {
         Ok(p) if p == expected_path => p,
         Ok(p) => {
+            drop(_guard);
             let mut resp = get_meta_cloud_slice(app, key).await;
             resp.error = Some(sanitize_meta_error_message(&format!(
                 "云端 manifest 分片路径非法：{p}"
@@ -2074,6 +2097,7 @@ pub async fn refresh_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceRe
             return resp;
         }
         Err(e) => {
+            drop(_guard);
             let mut resp = get_meta_cloud_slice(app, key).await;
             resp.error = Some(sanitize_meta_error_message(&format!(
                 "云端 manifest 分片路径非法：{e}"
@@ -2372,51 +2396,6 @@ fn resolve_and_persist_deck_hsguru(
     matched
 }
 
-pub async fn link_deck_hsguru(
-    app: &AppHandle,
-    deck_id: &str,
-    raw_input: &str,
-) -> Result<Deck, String> {
-    let state = app.state::<AppState>();
-    let trimmed = raw_input.trim();
-    let (did, arch) = if trimmed.is_empty() {
-        (None, None)
-    } else {
-        let parsed_did = extract_hsguru_deck_id(trimmed);
-        let parsed_arch = extract_hsguru_archetype(trimmed);
-        if parsed_did.is_none() && parsed_arch.is_none() {
-            return Err("无法识别驴子网 ID 或链接（支持纯数字 ID、/deck/43673340 或 /card-stats?... 链接）".to_string());
-        }
-        (parsed_did, parsed_arch)
-    };
-
-    let updated = {
-        let storage = state.storage.lock().unwrap();
-        storage.update_deck_hsguru_link(deck_id, did.as_deref(), arch.as_deref())?;
-        storage
-            .get_deck(deck_id)?
-            .ok_or_else(|| "卡组不存在".to_string())?
-    };
-    {
-        let mut gs = state.game_state.lock().unwrap();
-        if gs.active_deck.as_ref().map(|d| d.id.as_str()) == Some(deck_id) {
-            gs.active_deck = Some(updated.clone());
-        }
-    }
-    let _ = app.emit("decks-updated", ());
-    Ok(updated)
-}
-
-/// Cloud mulligan sync is intentionally degraded while the legacy embedded browser is gone.
-pub async fn sync_deck_mulligan(
-    _app: &AppHandle,
-    _deck_id: &str,
-    _include_coin_splits: bool,
-    _rank_bracket: Option<String>,
-) -> Result<Vec<MulliganGuide>, String> {
-    Err(MULLIGAN_SYNC_UNAVAILABLE_MSG.to_string())
-}
-
 /// Instant (0ms) local SQLite lookup for a deck's best cached MulliganGuide.
 pub async fn lookup_mulligan_guide_for_deck(
     app: &AppHandle,
@@ -2599,6 +2578,22 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn redirect_blocked_and_cache_lock_is_per_key() {
+        let (base,_)=spawn_http_server("HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",None);
+        let resp = build_http_client().unwrap().get(base).send().await.unwrap();
+        assert_eq!(resp.status(), 302);
+        let lock = cache_guard("a".into()).await;
+        let _other = cache_guard("b".into()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), cache_guard("a".into()))
+                .await
+                .is_err()
+        );
+        drop(lock);
+        let _again = cache_guard("a".into()).await;
     }
 
     fn spawn_http_server(
@@ -3250,6 +3245,9 @@ mod tests {
         )
         .unwrap();
 
+        assert!(prior_slice(&root, "https://meta-a.example.com", key, &db).is_some());
+        assert!(prior_slice(&root, "https://meta-b.example.com", key, &db).is_none());
+        assert!(prior_slice(&root, "https://meta-a.example.com", "../other", &db).is_none());
         // Source B cannot read source A's cache either by directory or by metadata mismatch.
         let expected_desc = default_slice_descriptor(key).unwrap();
         assert!(read_cached_slice(

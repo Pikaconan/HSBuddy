@@ -155,7 +155,7 @@ fn process_log_line(
 
     let log_ts_secs = parse_log_timestamp_secs(line);
     let ai_enabled = state.settings.lock().unwrap().ai_advisor_enabled;
-    let (in_game, turn, is_player_turn, finished_match, ai_played, ai_sequence) = {
+    let (in_game, turn, is_player_turn, finished_match) = {
         let mut gs = state.game_state.lock().unwrap();
         if let Some(tod) = log_ts_secs {
             gs.observe_log_timestamp(tod);
@@ -175,18 +175,14 @@ fn process_log_line(
             cached.as_slice()
         };
         let rec = gs.apply_event(event, card_db, decks_slice);
-        let ai_played = if ai_enabled {
-            Some(gs.ai_compact_played(card_db))
-        } else {
-            None
-        };
+        if ai_enabled {
+            gs.collect_ai_plays(card_db);
+        }
         (
             gs.in_game,
             (gs.turn + 1) / 2,
             gs.current_player_id == gs.local_player_id,
             rec,
-            ai_played,
-            gs.match_sequence,
         )
     };
 
@@ -210,14 +206,6 @@ fn process_log_line(
         }
     }
 
-    if ai_enabled {
-        let mut mgr = state.ai_advisor.lock().unwrap();
-        mgr.timeline.sync_match(ai_sequence);
-        if let Some(played) = ai_played {
-            mgr.timeline.observe_plays(played);
-        }
-    }
-
     if let Some(rec) = finished_match {
         let is_rec = state.recorder.lock().unwrap().is_recording();
         if is_rec {
@@ -225,18 +213,12 @@ fn process_log_line(
             let deadline = Instant::now() + Duration::from_secs(4);
             *state.pending_stop_match.lock().unwrap() = Some((Some(rec.id.clone()), deadline));
         }
-        if ai_enabled {
-            let snap = {
-                let gs = state.game_state.lock().unwrap();
-                gs.ai_compact_snapshot(card_db)
-            };
-            let doc = {
-                let mut mgr = state.ai_advisor.lock().unwrap();
-                mgr.timeline.finish(snap, &rec)
-            };
-            crate::ai_advisor::persist_timeline(state, &rec, doc);
-        }
-        submit_match(state, app, rec);
+        let timeline = ai_enabled.then(|| {
+            let mut gs = state.game_state.lock().unwrap();
+            let snap = gs.ai_compact_snapshot(card_db);
+            crate::ai_advisor::timeline_record(&rec, gs.timeline.finish(snap, &rec))
+        });
+        submit_match(state, app, rec, timeline);
     }
 
     if ai_enabled {
@@ -245,11 +227,15 @@ fn process_log_line(
                 let gs = state.game_state.lock().unwrap();
                 gs.ai_compact_snapshot(card_db)
             };
-            let mut mgr = state.ai_advisor.lock().unwrap();
-            mgr.timeline.observe_step(step_milestone.unwrap(), snap);
+            state
+                .game_state
+                .lock()
+                .unwrap()
+                .timeline
+                .observe_step(step_milestone.unwrap(), snap);
         }
     } else if is_create_game {
-        state.ai_advisor.lock().unwrap().clear_timeline();
+        state.game_state.lock().unwrap().clear_timeline();
     }
 
     true

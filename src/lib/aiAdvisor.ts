@@ -48,13 +48,13 @@ export const AI_ADVISOR_PRESETS: AiAdvisorPreset[] = [
 ];
 
 /**
- * Fill Base URL + model names from a preset while NEVER touching apiKey
- * (or any other field the user already configured).
+ * Switching provider resets credentials.
  */
 export function applyAiAdvisorPreset(presetId: string): Partial<AppSettings> | null {
   const preset = AI_ADVISOR_PRESETS.find((p) => p.id === presetId);
   if (!preset) return null;
   return {
+    aiAdvisorApiKey: "",
     aiAdvisorBaseUrl: preset.baseUrl,
     aiAdvisorLiveModel: preset.liveModel,
     aiAdvisorReviewModel: preset.reviewModel,
@@ -337,7 +337,7 @@ export function checkAiAdvisorConfig(
     return { ready: false, reason: urlRes.error };
   }
   const apiKey = (settings?.aiAdvisorApiKey ?? "").trim();
-  if (!isLoopbackBaseUrl(urlRes.normalized) && !apiKey) {
+  if (!isLoopbackBaseUrl(urlRes.normalized) && !apiKey && !settings?.aiAdvisorHasApiKey) {
     return { ready: false, reason: "请先填写 API Key（本地 Ollama 可留空）" };
   }
   const liveModel = (settings?.aiAdvisorLiveModel ?? "").trim();
