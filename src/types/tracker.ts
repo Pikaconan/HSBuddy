@@ -673,10 +673,11 @@ export interface MetaActionToast {
 
 export interface MetaCloudSlice {
   key: string;
-  kind: "decks" | "meta" | string;
+  kind: "decks";
   format: number; // 1: Wild, 2: Standard
   rank: string;
   period: string;
+  periodLabel?: string | null;
   count?: number;
   updatedAt?: number;
   etag?: string | null;
@@ -688,6 +689,7 @@ export interface MetaCloudManifest {
   source: string;
   dayKey: string;
   updatedAt: number;
+  archetypesEtag?: string | null;
   slices: MetaCloudSlice[];
 }
 
@@ -704,10 +706,11 @@ export interface MetaManifestResponse {
 
 export interface MetaSliceResponse {
   sliceKey: string;
-  kind: "decks" | "meta" | string;
+  kind: "decks";
   format: number;
   rank: string;
   period: string;
+  periodLabel?: string | null;
   configured: boolean;
   baseUrl: string;
   logicalDayKey: string;
@@ -719,7 +722,18 @@ export interface MetaSliceResponse {
   stale: boolean;
   error?: string | null;
   decks?: MetaDecksSnapshot | null;
-  tiers?: MetaTierSnapshot | null;
+}
+
+export interface MetaArchetypesResponse {
+  configured: boolean;
+  baseUrl: string;
+  etag?: string | null;
+  updatedAt?: number | null;
+  names: Record<string, string>;
+  fromCache: boolean;
+  notModified: boolean;
+  hasCache: boolean;
+  error?: string | null;
 }
 
 export interface MetaDeckItem {
@@ -746,26 +760,6 @@ export interface MetaDecksSnapshot {
   sourceUrl: string;
   updatedAt: number;
   decks: MetaDeckItem[];
-}
-
-export interface MetaArchetypeItem {
-  id: string;
-  nameZh: string;
-  rawName: string;
-  heroClass: string;
-  format: number; // 1: Wild, 2: Standard
-  tier: string; // "T1" | "T2" | "T3" | "T4"
-  winrate?: number | null;
-  popularity?: number | null;
-  games?: number | null;
-  archetypeUrl?: string | null;
-}
-
-export interface MetaTierSnapshot {
-  sourceUrl: string;
-  format: number;
-  updatedAt: number;
-  archetypes: MetaArchetypeItem[];
 }
 
 export interface MulliganCardStat {

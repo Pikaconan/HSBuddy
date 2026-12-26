@@ -385,7 +385,7 @@ export const SettingsPage: React.FC<Props> = ({
   return (
     <div className="mx-auto max-w-4xl space-y-6 pb-8">
       {/* Page Header */}
-      <div className="flex items-end justify-between border-b border-[var(--border)] pb-3">
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--border)] pb-3">
         <div>
           <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">系统设置</h1>
           <p className="mt-0.5 text-xs text-[var(--text-secondary)]">

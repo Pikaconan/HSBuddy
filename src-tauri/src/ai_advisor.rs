@@ -12,7 +12,7 @@ use crate::game_state::ai_context::{
 };
 use crate::models::{
     AiAdvisorConnectionResult, AiAdvisorLiveResponse, AppSettings, MatchAiReview, MatchRecord,
-    MatchTimelineRecord, MetaDeckItem, MetaDecksSnapshot, MetaTierSnapshot,
+    MatchTimelineRecord, MetaDeckItem, MetaDecksSnapshot,
 };
 use crate::{app_log, app_data_root, AppState};
 use serde::{Deserialize, Serialize};
@@ -963,102 +963,83 @@ fn format_code_for_meta(game_format: &str) -> u32 {
 fn deck_core_cards(deck: &MetaDeckItem) -> String {
     let mut cards: Vec<&crate::models::ResolvedDeckCard> = deck.cards.iter().collect();
     cards.sort_by(|a, b| b.cost.cmp(&a.cost).then_with(|| a.name.cmp(&b.name)));
-    let names: Vec<String> = cards
+    let names: Vec<&str> = cards
         .iter()
         .take(3)
-        .map(|c| c.name.clone())
-        .filter(|n| !n.is_empty())
+        .filter_map(|c| prior_name(&c.name))
         .collect();
     names.join("、")
 }
 
+fn prior_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    // Only pass short card/archetype titles, never URLs, paths or account identifiers.
+    (!name.is_empty()
+        && name.chars().count() <= 64
+        && !name.contains(['.', '@', '#', '/', '\\', ':'])
+        && !name.chars().any(char::is_control))
+    .then_some(name)
+}
+
+fn prior_archetype(deck: &MetaDeckItem) -> Option<&str> {
+    deck.hsguru_archetype
+        .as_deref()
+        .and_then(prior_name)
+        .or_else(|| prior_name(&deck.name_zh))
+        .or_else(|| prior_name(&deck.raw_name))
+}
+
 fn meta_prior_from_memory(
     decks: &MetaDecksSnapshot,
-    tiers: &MetaTierSnapshot,
     format_code: u32,
     opponent_class: &str,
 ) -> Option<String> {
     let cls = opponent_class.trim().to_ascii_uppercase();
-    let mut matched_decks: Vec<&MetaDeckItem> = decks
-        .decks
-        .iter()
-        .filter(|d| d.format == format_code && d.hero_class.eq_ignore_ascii_case(&cls))
-        .collect();
-    matched_decks.sort_by(|a, b| {
-        b.winrate
-            .unwrap_or(0.0)
-            .partial_cmp(&a.winrate.unwrap_or(0.0))
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.games.unwrap_or(0).cmp(&a.games.unwrap_or(0)))
-    });
-    let mut seen = std::collections::HashSet::new();
-    let mut lines: Vec<String> = Vec::new();
-    for deck in matched_decks {
-        let label = if !deck.name_zh.trim().is_empty() {
-            deck.name_zh.trim().to_string()
-        } else if !deck.raw_name.trim().is_empty() {
-            deck.raw_name.trim().to_string()
-        } else {
-            continue;
-        };
-        if !seen.insert(label.to_lowercase()) {
+    let mut groups = std::collections::BTreeMap::<String, Vec<&MetaDeckItem>>::new();
+    for deck in &decks.decks {
+        if deck.format != format_code || !deck.hero_class.eq_ignore_ascii_case(&cls) {
             continue;
         }
-        let mut line = format!("{}. {}", lines.len() + 1, label);
-        if let Some(wr) = deck.winrate {
-            line.push_str(&format!("（胜率 {:.1}%", wr));
-            if let Some(games) = deck.games {
-                line.push_str(&format!("，样本 {} 场", games));
+        let label = prior_archetype(deck);
+        if let Some(label) = label {
+            groups.entry(label.to_lowercase()).or_default().push(deck);
+        }
+    }
+    let games = |d: &MetaDeckItem| u64::from(d.games.unwrap_or_default());
+    let mut ranked: Vec<_> = groups
+        .into_values()
+        .map(|group| {
+            let total = group.iter().map(|d| games(d)).sum::<u64>();
+            (total, group)
+        })
+        .collect();
+    ranked.sort_by_key(|(total, _)| std::cmp::Reverse(*total));
+    let mut lines = Vec::new();
+    for (total, group) in ranked.into_iter().take(3) {
+        let deck = group.iter().max_by_key(|d| games(d))?;
+        let label = prior_archetype(deck)?;
+        let mut weighted = 0.0;
+        let mut samples = 0;
+        for d in &group {
+            if let Some(wr) = d.winrate {
+                weighted += wr * games(d) as f64;
+                samples += games(d);
             }
-            line.push('）');
+        }
+        let mut line = format!("{}. {}", lines.len() + 1, label);
+        if samples > 0 {
+            line.push_str(&format!("，胜率 {:.1}%", weighted / samples as f64));
+        } else if let Some(wr) = deck.winrate {
+            line.push_str(&format!("，代表构筑胜率 {wr:.1}%"));
+        }
+        if total > 0 {
+            line.push_str(&format!("，样本 {total} 场"));
         }
         let core = deck_core_cards(deck);
         if !core.is_empty() {
-            line.push_str(&format!("，核心卡：{}", core));
+            line.push_str(&format!("，核心卡：{core}"));
         }
         lines.push(line);
-        if lines.len() >= 3 {
-            break;
-        }
-    }
-    if lines.is_empty() && !tiers.archetypes.is_empty() {
-        let mut arch: Vec<&crate::models::MetaArchetypeItem> = tiers
-            .archetypes
-            .iter()
-            .filter(|a| a.format == format_code && a.hero_class.eq_ignore_ascii_case(&cls))
-            .collect();
-        arch.sort_by(|a, b| {
-            b.popularity
-                .unwrap_or(0.0)
-                .partial_cmp(&a.popularity.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    b.winrate
-                        .unwrap_or(0.0)
-                        .partial_cmp(&a.winrate.unwrap_or(0.0))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-        });
-        let mut seen = std::collections::HashSet::new();
-        for item in arch {
-            let label = if !item.name_zh.trim().is_empty() {
-                item.name_zh.trim().to_string()
-            } else {
-                item.raw_name.trim().to_string()
-            };
-            if label.is_empty() || !seen.insert(label.to_lowercase()) {
-                continue;
-            }
-            let mut line = format!("{}. {}（{}", lines.len() + 1, label, item.tier);
-            if let Some(wr) = item.winrate {
-                line.push_str(&format!("，胜率 {:.1}%", wr));
-            }
-            line.push('）');
-            lines.push(line);
-            if lines.len() >= 3 {
-                break;
-            }
-        }
     }
     if lines.is_empty() {
         None
@@ -1080,26 +1061,34 @@ pub fn build_meta_prior(
     let format_code = format_code_for_meta(game_format);
     let cls = opponent_class.trim();
     if cls.is_empty() || cls.eq_ignore_ascii_case("NEUTRAL") {
-        // Still allow tier fallback when class is unknown? Skip to avoid noise.
         return None;
     }
     let base = crate::meta_browser::resolve_meta_api_base_url("").ok()?;
     let root = app_data_root(app);
     let db = state.card_db.try_read().ok()?;
-    let mut slices = crate::meta_browser::default_meta_slices();
-    slices.sort_by_key(|s| s.kind != "decks");
-    slices
-        .iter()
-        .filter(|s| s.format == format_code)
-        .find_map(|s| {
-            let cached = crate::meta_browser::prior_slice(&root, &base, &s.key, &db)?;
-            meta_prior_from_memory(
-                &cached.decks.unwrap_or_default(),
-                &cached.tiers.unwrap_or_default(),
-                format_code,
-                cls,
-            )
-        })
+    let slices = crate::meta_browser::prior_descriptors(&root, &base);
+    select_meta_prior(slices, format_code, |key| {
+        let cached = crate::meta_browser::prior_slice(&root, &base, key, &db)?;
+        meta_prior_from_memory(cached.decks.as_ref()?, format_code, cls)
+    })
+}
+
+fn select_meta_prior(
+    mut slices: Vec<crate::models::MetaCloudSlice>,
+    format_code: u32,
+    mut read: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    slices.retain(|s| s.format == format_code && s.kind == "decks");
+    slices.sort_by_key(|s| {
+        if s.key.ends_with("_d5l_patch_decks") {
+            0
+        } else if s.key.ends_with("_d5l_1d_decks") {
+            1
+        } else {
+            2
+        }
+    });
+    slices.iter().find_map(|s| read(&s.key))
 }
 
 // ==================== Timeline collector ====================
@@ -2086,6 +2075,59 @@ pub fn timeline_record(rec: &MatchRecord, doc: MatchTimelineDoc) -> MatchTimelin
 mod tests {
     use super::*;
     use crate::game_state::ai_context::{CompactSide, CompactRoundState};
+
+    #[test]
+    fn meta_prior_prefers_patch_then_day_then_other_same_format_decks() {
+        for (mode, format) in [("standard", 2), ("wild", 1)] {
+            let mut visited = Vec::new();
+            let result = select_meta_prior(crate::meta_browser::default_meta_slices(), format, |key| {
+                visited.push(key.to_string());
+                key.contains("_all_").then(|| key.to_string())
+            });
+            assert_eq!(visited[0], format!("{mode}_d5l_patch_decks"));
+            assert_eq!(visited[1], format!("{mode}_d5l_1d_decks"));
+            assert!(visited
+                .iter()
+                .all(|k| k.starts_with(mode) && k.ends_with("_decks")));
+            assert_eq!(result.unwrap(), visited[2]);
+        }
+    }
+
+    #[test]
+    fn meta_prior_weights_by_games_and_uses_most_played_build() {
+        let mut deck: MetaDeckItem = serde_json::from_value(serde_json::json!({
+                "id": "private", "deckCode": "secret", "nameZh": "甲", "rawName": "private@example.org",
+                "heroClass": "MAGE", "format": 2, "games": 300, "winrate": 60.0, "dustCost": 0,
+                "hsguruArchetype": "Fire Mage", "totalCards": 30, "manaCurve": [0,0,0,0,0,0,0,0],
+                "cards": [{"dbfId": 1, "cardId": "a", "name": "火球术", "cost": 4,
+                    "rarity": "", "cardClass": "MAGE", "count": 2, "remaining": 2, "generated": false, "text": ""}]
+            })).unwrap();
+        let mut snapshot = MetaDecksSnapshot {
+            source_url: "https://private.example.org".into(),
+            decks: vec![deck.clone()],
+            ..Default::default()
+        };
+        deck.name_zh = "乙".into();
+        deck.games = Some(100);
+        deck.winrate = Some(40.0);
+        deck.cards.clear();
+        snapshot.decks.push(deck.clone());
+        deck.hero_class = "HUNTER".into();
+        snapshot.decks.push(deck);
+        let prior = meta_prior_from_memory(&snapshot, 2, "mage").unwrap();
+        assert_eq!(prior.lines().count(), 2);
+        assert!(prior.contains("Fire Mage，胜率 55.0%，样本 400 场，核心卡：火球术"));
+        assert!(!prior.contains("private") && !prior.contains("secret"));
+        assert!(meta_prior_from_memory(&snapshot, 1, "MAGE").is_none());
+        for unsafe_name in [
+            "a@example.org",
+            "Alice#1234",
+            "private.example.org",
+            "C:/Users/Alice",
+        ] {
+            assert!(prior_name(unsafe_name).is_none());
+        }
+    }
 
     #[test]
     fn url_validation_accepts_https_and_local_loopback_only() {

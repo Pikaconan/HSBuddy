@@ -1,6 +1,6 @@
 [package]
 name = "hearthlens"
-version = "0.8.1"
+version = "0.8.2"
 description = "Hearthstone Deck Tracker built with Tauri v2, Rust, and React"
 authors = ["HearthLens"]
 edition = "2021"

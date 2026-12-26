@@ -468,13 +468,10 @@ export const CardBrowser: React.FC<Props> = ({
   return (
     <div ref={topAnchorRef} className="space-y-4">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--border)] pb-3">
         <div>
-          <h1 className="flex items-center gap-2 text-lg font-bold tracking-tight text-[var(--text-primary)]">
-            <BookOpen className="h-5 w-5 text-[var(--accent)]" />
-            卡牌图鉴
-          </h1>
-          <p className="text-xs text-[var(--text-secondary)]">
+          <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">卡牌图鉴</h1>
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
             按职业、费用、扩展包、种族、派系、关键字、符文与攻血自由检索，点击卡牌查看完整详情与卡组引用
           </p>
         </div>

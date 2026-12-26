@@ -1,30 +1,31 @@
-import type { MetaCloudSlice, MetaSliceResponse } from "../types/tracker.ts";
+import type { MetaCloudSlice, MetaDeckItem, MetaSliceResponse } from "../types/tracker.ts";
 
 /** Only pass the response for the selected source and slice. An empty array is a valid snapshot. */
 export function metaSliceStatus(
   response: MetaSliceResponse | null,
-  kind: "decks" | "meta",
   loading: boolean
 ) {
   if (loading) return "同步中";
-  const items = kind === "meta" ? response?.tiers?.archetypes : response?.decks?.decks;
+  const items = response?.decks?.decks;
   if (!response || !Array.isArray(items)) return "连接异常";
   if (response.error) return "离线回退";
   if (items.length === 0) return "暂无数据";
   return response.fromCache ? "本地缓存" : "云端已同步";
 }
 
-export const DEFAULT_META_API_BASE_URL = "https://hearthlens-data.952716224.workers.dev";
+export const DEFAULT_META_API_BASE_URL = "https://data.hearthlens.cn";
 
-export const DEFAULT_META_SLICES: MetaCloudSlice[] = [
-  { key: "standard_d5l_3d_decks", kind: "decks", format: 2, rank: "d5l", period: "3d", count: 0, updatedAt: 0, etag: null, path: "/v1/snapshots/standard_d5l_3d_decks.json" },
-  { key: "standard_d5l_3d_meta", kind: "meta", format: 2, rank: "d5l", period: "3d", count: 0, updatedAt: 0, etag: null, path: "/v1/snapshots/standard_d5l_3d_meta.json" },
-  { key: "standard_top1k_3d_decks", kind: "decks", format: 2, rank: "top1k", period: "3d", count: 0, updatedAt: 0, etag: null, path: "/v1/snapshots/standard_top1k_3d_decks.json" },
-  { key: "standard_top1k_3d_meta", kind: "meta", format: 2, rank: "top1k", period: "3d", count: 0, updatedAt: 0, etag: null, path: "/v1/snapshots/standard_top1k_3d_meta.json" },
-  { key: "wild_d5l_3d_decks", kind: "decks", format: 1, rank: "d5l", period: "3d", count: 0, updatedAt: 0, etag: null, path: "/v1/snapshots/wild_d5l_3d_decks.json" },
-  { key: "wild_d5l_3d_meta", kind: "meta", format: 1, rank: "d5l", period: "3d", count: 0, updatedAt: 0, etag: null, path: "/v1/snapshots/wild_d5l_3d_meta.json" },
-];
-
+export const DEFAULT_META_SLICES: MetaCloudSlice[] = [];
+for (const [mode, format] of [["standard", 2], ["wild", 1]] as const) {
+  for (const [bracket, rank] of [["all", "all"], ["d5l", "diamond_to_legend"], ["top1k", "top_legend"]]) {
+    for (const [range, period] of [["1d", "past_day"], ["patch", "current_patch"]]) {
+      const key = [mode, bracket, range, "decks"].join("_");
+      DEFAULT_META_SLICES.push({
+        key, kind: "decks", format, rank, period, path: buildMetaSlicePath(key),
+      });
+    }
+  }
+}
 
 /**
  * Defense-in-depth mask for user-facing meta cloud errors/notices/toasts.
@@ -35,11 +36,12 @@ export function sanitizeMetaErrorMessage(message?: string | null): string {
   if (!message) return "";
   let text = String(message);
   text = text.replace(/https?:\/\/[^\s"'<>，。；;）)]+/gi, "云端数据服务");
-  text = text.replace(/\bworkers\.dev\b/gi, "云端数据服务");
-  text = text.replace(/\bhearthlens-data\b/gi, "云端数据服务");
-  text = text.replace(/\b952716224\b/g, "");
-  // Remaining dotted hostnames (e.g. env override hosts).
-  text = text.replace(/\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\b/gi, "云端数据服务");
+  // Error identifiers can join the endpoint to a prefix or suffix with underscores.
+  text = text.replace(/data\.hearthlens\.cn|hearthlens-data|workers\.dev/gi, "云端数据服务");
+  // Preserve decimal values and three-part patch numbers, but not IPv4 addresses.
+  text = text.replace(/\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\b/gi, (token) =>
+    /^\d+(?:\.\d+){1,2}$/.test(token) ? token : "云端数据服务"
+  );
   text = text.replace(/https?:\/\//gi, "");
   text = text.replace(/\s+/g, " ").trim();
   while (text.includes("云端数据服务云端数据服务")) {
@@ -147,64 +149,189 @@ export function buildMetaSlicePath(key: string): string {
 export function resolveMetaSlices(manifestSlices?: MetaCloudSlice[] | null): MetaCloudSlice[] {
   const cleaned = (manifestSlices ?? []).filter(
     (s) =>
-      isValidSliceKey(s.key) &&
-      (s.kind === "decks" || s.kind === "meta") &&
-      (s.format === 1 || s.format === 2)
+      s?.kind === "decks" && typeof s.key === "string" &&
+      isValidSliceKey(s.key) && !s.key.endsWith("_meta") &&
+      s.path === buildMetaSlicePath(s.key) &&
+      typeof s.rank === "string" && s.rank.trim() &&
+      typeof s.period === "string" && s.period.trim() &&
+      (s.format === 1 || s.format === 2) &&
+      (!s.key.startsWith("standard_") || s.format === 2) &&
+      (!s.key.startsWith("wild_") || s.format === 1)
   );
   return cleaned.length > 0 ? cleaned : DEFAULT_META_SLICES;
 }
 
-export function slicesForKind(slices: MetaCloudSlice[], kind: "decks" | "meta"): MetaCloudSlice[] {
-  return slices.filter((s) => s.kind === kind);
+export function pickSliceFor(slices: MetaCloudSlice[], selectedKey?: string | null): MetaCloudSlice | null {
+  return slices.find((s) => s.key === selectedKey)
+    ?? slices.find((s) => s.key === "standard_d5l_patch_decks")
+    ?? slices.find((s) => s.format === 2)
+    ?? slices[0] ?? null;
 }
 
-export function sliceMatches(
-  slice: MetaCloudSlice,
-  format: number,
-  rank: string,
-  period: string
+export function normalizeArchetypeKey(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
+export function normalizeEtagValue(raw?: string | null): string {
+  if (!raw) return "";
+  return raw
+    .trim()
+    .replace(/^w\/\s*/i, "")
+    .trim()
+    .replace(/^"+|"+$/g, "")
+    .trim();
+}
+
+export function buildArchetypeNameMap(
+  names?: Record<string, string> | null
+): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!names) return map;
+  for (const [rawKey, rawVal] of Object.entries(names)) {
+    const key = normalizeArchetypeKey(rawKey);
+    const val = typeof rawVal === "string" ? rawVal.trim() : "";
+    if (!key || !val) continue;
+    map.set(key, val);
+  }
+  return map;
+}
+
+export function resolveDeckDisplayName(
+  deck: Pick<MetaDeckItem, "rawName" | "hsguruArchetype" | "nameZh">,
+  archetypeMap?: Map<string, string>
+): string {
+  if (archetypeMap && archetypeMap.size > 0) {
+    const byRaw = normalizeArchetypeKey(deck.rawName);
+    if (byRaw) {
+      const hit = archetypeMap.get(byRaw);
+      if (hit) return hit;
+    }
+    const byArch = normalizeArchetypeKey(deck.hsguruArchetype);
+    if (byArch) {
+      const hit = archetypeMap.get(byArch);
+      if (hit) return hit;
+    }
+  }
+  return deck.nameZh?.trim() || deck.rawName?.trim() || deck.hsguruArchetype?.trim() || "";
+}
+
+export function hasUnmatchedArchetype(
+  decks: Pick<MetaDeckItem, "rawName" | "hsguruArchetype">[],
+  archetypeMap?: Map<string, string>
 ): boolean {
-  return slice.format === format && slice.rank === rank && slice.period === period;
+  for (const deck of decks) {
+    const rawKey = normalizeArchetypeKey(deck.rawName);
+    const archKey = normalizeArchetypeKey(deck.hsguruArchetype);
+    if (!rawKey && !archKey) continue;
+    const hitRaw = Boolean(rawKey && archetypeMap?.has(rawKey));
+    const hitArch = Boolean(archKey && archetypeMap?.has(archKey));
+    if (!hitRaw && !hitArch) return true;
+  }
+  return false;
 }
 
-export function findSliceForFilters(
-  slices: MetaCloudSlice[],
-  kind: "decks" | "meta",
-  format: number,
-  rank: string,
-  period: string
-): MetaCloudSlice | null {
-  return (
-    slicesForKind(slices, kind).find((s) => sliceMatches(s, format, rank, period)) ?? null
-  );
+export const ARCHETYPES_REFRESH_COOLDOWN_MS = 300_000;
+
+export interface ShouldRefreshArchetypesParams {
+  configured: boolean;
+  inFlight: boolean;
+  hasCache: boolean;
+  localEtag?: string | null;
+  manifestArchetypesEtag?: string | null;
+  hasUnmatched: boolean;
+  lastAttemptAt?: number | null;
+  lastAttemptedManifestEtag?: string | null;
+  now?: number;
+  cooldownMs?: number;
 }
 
-export function pickSliceFor(
-  slices: MetaCloudSlice[],
-  kind: "decks" | "meta",
-  preferredKey?: string | null,
-  preferredFormat?: number,
-  preferredRank?: string,
-  preferredPeriod?: string
-): MetaCloudSlice | null {
-  const list = slicesForKind(slices, kind);
-  if (list.length === 0) return null;
-  if (preferredKey) {
-    const exact = list.find((s) => s.key === preferredKey);
-    if (exact) return exact;
+export function shouldRefreshArchetypes(
+  params: ShouldRefreshArchetypesParams
+): boolean {
+  const {
+    configured,
+    inFlight,
+    hasCache,
+    localEtag,
+    manifestArchetypesEtag,
+    hasUnmatched,
+    lastAttemptAt = null,
+    lastAttemptedManifestEtag = null,
+    now = Date.now(),
+    cooldownMs = ARCHETYPES_REFRESH_COOLDOWN_MS,
+  } = params;
+  if (!configured || inFlight) return false;
+  const cooldownElapsed = lastAttemptAt == null || now - lastAttemptAt >= cooldownMs;
+  if (!hasCache) {
+    return cooldownElapsed;
   }
-  if (preferredFormat != null) {
-    const sameFormat = list.find(
-      (s) =>
-        s.format === preferredFormat &&
-        (preferredRank == null || s.rank === preferredRank) &&
-        (preferredPeriod == null || s.period === preferredPeriod)
-    );
-    if (sameFormat) return sameFormat;
-    const formatOnly = list.find((s) => s.format === preferredFormat);
-    if (formatOnly) return formatOnly;
+  const normManifest = normalizeEtagValue(manifestArchetypesEtag);
+  const normLocal = normalizeEtagValue(localEtag);
+  const normAttempted = normalizeEtagValue(lastAttemptedManifestEtag);
+  if (normManifest && normManifest !== normLocal) {
+    if (normManifest !== normAttempted) {
+      return true;
+    }
+    return cooldownElapsed;
   }
-  return list[0];
+  if (hasUnmatched) {
+    if (normManifest && normManifest === normLocal) {
+      return false;
+    }
+    return cooldownElapsed;
+  }
+  return false;
+}
+
+export function deckArchetype(deck: MetaDeckItem): string {
+  return deck.hsguruArchetype?.trim() || deck.nameZh.trim() || deck.rawName.trim();
+}
+
+export function popularArchetypes(
+  decks: MetaDeckItem[],
+  archetypeMap?: Map<string, string>
+) {
+  const groups = new Map<
+    string,
+    { key: string; label: string; games: number; count: number; fromMap: boolean }
+  >();
+  for (const deck of decks) {
+    const rawLabel = deckArchetype(deck);
+    const key = normalizeArchetypeKey(rawLabel);
+    if (!key) continue;
+    const mapped =
+      (deck.hsguruArchetype && archetypeMap?.get(normalizeArchetypeKey(deck.hsguruArchetype))) ||
+      (deck.rawName && archetypeMap?.get(normalizeArchetypeKey(deck.rawName))) ||
+      archetypeMap?.get(key) ||
+      "";
+    const preferredLabel = mapped || deck.nameZh?.trim() || rawLabel;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.games += deck.games ?? 0;
+      existing.count++;
+      if (mapped && !existing.fromMap) {
+        existing.label = mapped;
+        existing.fromMap = true;
+      }
+    } else {
+      groups.set(key, {
+        key,
+        label: preferredLabel,
+        games: deck.games ?? 0,
+        count: 1,
+        fromMap: Boolean(mapped),
+      });
+    }
+  }
+  if (groups.size < 2) return [];
+  return [...groups.values()]
+    .sort((a, b) => b.games - a.games || b.count - a.count)
+    .slice(0, 6)
+    .map(({ key, label, games, count }) => ({ key, label, games, count }));
 }
 
 export function formatLabel(format: number): string {
@@ -222,15 +349,19 @@ export function rankLabel(rank: string): string {
   if (key === "diamond_4to1") return "钻4 - 钻1";
   if (key === "top_5k") return "传说前 5000";
   if (key === "all") return "全分段";
-  return rank;
+  return sanitizeMetaErrorMessage(rank);
 }
 
-export function periodLabel(period: string): string {
+export function periodLabel(period: string, patch?: string | null): string {
   const key = period.trim().toLowerCase();
   if (key === "3d" || key === "past_3_days") return "最近 3 天";
   if (key === "7d" || key === "past_7_days") return "最近 7 天";
-  if (key === "1d" || key === "past_day") return "最近 24 小时";
-  return period;
+  if (key === "1d" || key === "past_day") return "近 24 小时";
+  if (key === "current_patch" || key === "patch") {
+    const safe = sanitizeMetaErrorMessage(patch);
+    return safe ? "当前补丁 · " + safe : "当前补丁";
+  }
+  return sanitizeMetaErrorMessage(period);
 }
 
 export function formatMetaTimestamp(unixSecs?: number | null): string {

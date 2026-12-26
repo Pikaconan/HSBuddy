@@ -437,6 +437,16 @@ export const MatchStats: React.FC<Props> = ({
 
   return (
     <div ref={top} className="space-y-4 scroll-mt-6">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[var(--border)] pb-3">
+        <div>
+          <h1 className="text-lg font-bold tracking-tight text-[var(--text-primary)]">战绩统计</h1>
+          <p className="mt-0.5 text-xs text-[var(--text-secondary)]">
+            按模式追踪胜率趋势与每日战报，集中管理历史对局记录与游戏录像
+          </p>
+        </div>
+      </div>
+
       {/* Unified compact toolbar: sub-tabs on the left, context actions on the right */}
       <div className="space-y-2.5">
         <div className="apple-card flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-2xl px-4 py-2.5">

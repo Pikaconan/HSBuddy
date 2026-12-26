@@ -331,9 +331,9 @@ test("summary, cloud refresh and local mulligan paths stay independent", () => {
   const read = path => readFileSync(path, "utf8");
   assert.doesNotMatch(read("src/App.tsx"), /api\.getGameState\(/);
   const meta = read("src/components/MetaBrowser.tsx");
-  assert.match(meta, /finally \{\s*if \(mseq === manifestSeqRef\.current\) setLoadingManifest\(false\)/);
-  assert.match(meta, /currentSlice = sliceMatchesSelection \? sliceResp : null/);
-  assert.match(meta, /metaSliceStatus\(currentSlice, subTab, universalLoading\)/);
+  assert.match(meta, /finally \{\s*if \(mseq === manifestSeqRef\.current\) \{\s*setLoadingManifest\(false\);\s*setRefreshing\(false\)/);
+  assert.match(meta, /currentSlice = sliceMatchesSelection\s*\?\s*sliceResp\s*:\s*memSnapshot[\s\S]*?:\s*null/);
+  assert.match(meta, /metaSliceStatus\(currentSlice, universalLoading\)/);
   const ipc = read("src/lib/tauri.ts");
   assert.doesNotMatch(ipc, /sync_deck_mulligan|mulligan-guide-updated|list_deck_mulligan_guides/);
   assert.match(ipc, /lookup_mulligan_guide/);

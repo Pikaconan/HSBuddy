@@ -33,6 +33,7 @@ import type {
   MatchRecord,
   MatchStatsOverview,
   MetaActionToast,
+  MetaArchetypesResponse,
   MetaManifestResponse,
   MetaSliceResponse,
   MouseWheelEvent,
@@ -156,6 +157,10 @@ export const api = {
     invoke<MetaSliceResponse>("get_meta_cloud_slice", { sliceKey }),
   refreshMetaCloudSlice: (sliceKey: string) =>
     invoke<MetaSliceResponse>("refresh_meta_cloud_slice", { sliceKey }),
+  getMetaCloudArchetypes: () =>
+    invoke<MetaArchetypesResponse>("get_meta_cloud_archetypes"),
+  refreshMetaCloudArchetypes: () =>
+    invoke<MetaArchetypesResponse>("refresh_meta_cloud_archetypes"),
   metaCopyDeck: (deckCode: string, name?: string | null) =>
     invoke<MetaActionToast>("meta_copy_deck", { deckCode, name: name ?? null }),
   metaImportDeck: (deckCode: string, name?: string | null, setActive = false) =>

@@ -45,20 +45,23 @@ test("meta browser removes import actions, decorative top bars, and uses compact
   assert.match(src, /filteredDecks\.map\(\(deck, idx\) => renderDeckCard\(deck, idx\)\)/);
   const columnCls = (src.match(/flex flex-col gap-3 min-w-0/g) ?? []).length;
   assert.ok(columnCls >= 2, "two independent flex columns must exist");
-  // Equal-height card structure shared by deck (collapsed) and archetype cards.
-  const paddingBlocks = (src.match(/p-3 space-y-2\.5/g) ?? []).length;
-  assert.ok(paddingBlocks >= 2, "both card bodies use p-3 space-y-2.5");
-  const headerBlocks = (src.match(/flex h-11 items-start justify-between gap-2/g) ?? []).length;
-  assert.ok(headerBlocks >= 2, "both card headers reserve identical fixed height");
-  const subtitleBlocks = (src.match(/h-4 truncate text-\[10px\] leading-4/g) ?? []).length;
-  assert.ok(subtitleBlocks >= 2, "both rawName subtitle rows keep fixed single-line height");
-  const middleBlocks = (src.match(/h-\[48px\]/g) ?? []).length;
-  assert.ok(middleBlocks >= 2, "both middle stat bars use identical fixed height");
+  // The deck cards keep stable collapsed heights and independent columns.
+  assert.match(src, /p-3 space-y-2\.5/);
+  assert.match(src, /flex h-11 items-start justify-between gap-2/);
+  assert.match(src, /h-4 truncate text-\[10px\] leading-4/);
+  assert.match(src, /h-\[48px\]/);
   assert.match(src, /flex h-7 shrink-0 items-end gap-0\.5/);
-  const footerBlocks = (src.match(/flex h-7 items-center/g) ?? []).length;
-  assert.ok(footerBlocks >= 2, "both card footers use identical fixed height");
-  // Archetype header merges rank #, class badge and name into a single row.
-  assert.match(src, /rounded-md border border-\[var\(--border\)\] bg-\[var\(--bg-subtle\)\] px-1\.5 py-0\.5 font-mono text-\[10px\] font-bold leading-none text-\[var\(--text-secondary\)\]">\s*#\{idx \+ 1\}/);
+  assert.match(src, /flex h-7 items-center/);
+  assert.doesNotMatch(src, /环境梯队|subTab|metaSortBy|\.tiers|<select\b/);
+  assert.equal((src.match(/<AppleSelect\b/g) ?? []).length, 6);
+  assert.match(src, /aria-pressed=\{selectedArchetype === key\}/);
+  assert.match(src, /setActiveArchetypeFilter\(selectedArchetype === key \? null : key\)/);
+  assert.match(src, /setExpandedDeckId\(null\);[\s\S]*?\[activeSlice\?\.key, baseSource\]/);
+  assert.match(src, /setActiveArchetypeFilter\(null\);[\s\S]*?\[baseSource\]/);
+  assert.match(src, /key !== "NEUTRAL" && \(classCounts\[key\] \|\| key === classFilter\)/);
+  assert.match(src, /重置筛选/);
+  assert.match(src, /currentSlice\?\.periodLabel[\s\S]*?activeSlice\.periodLabel/);
+  assert.match(src, /< minGamesFilter/);
   // No UI interpolation of raw baseUrl / defaultApiBaseUrl.
   assert.equal(src.includes("defaultApiBaseUrl"), false);
   assert.equal(/\{[^}\n]*\b(baseUrl|defaultApiBaseUrl)\b/.test(src), false);
@@ -268,4 +271,51 @@ test("sidebar shows compact single-line live Hearthstone status below theme swit
   // Live status card remains pinned at the bottom of the sidebar controls.
   const headerClose = app.indexOf("</aside>");
   assert.ok(statusStart < headerClose && headerClose - statusStart < 3000);
+});
+
+test("all 7 non-deck-library primary pages share unified iconless header style and meta popular archetypes wrap", () => {
+  const pages = [
+    ["src/components/CardBrowser.tsx", "卡牌图鉴"],
+    ["src/components/MetaBrowser.tsx", "环境卡组"],
+    ["src/components/MatchStats.tsx", "战绩统计"],
+    ["src/components/BnetAccountManager.tsx", "战网账号"],
+    ["src/components/PluginsPage.tsx", "扩展插件"],
+    ["src/components/SettingsPage.tsx", "系统设置"],
+    ["src/components/AboutPage.tsx", "关于炉境"],
+  ];
+  for (const [file, title] of pages) {
+    const src = readFileSync(file, "utf8");
+    assert.match(
+      src,
+      new RegExp(
+        `flex flex-wrap items-end justify-between gap-3 border-b border-\\[var\\(--border\\)\\] pb-3[\\s\\S]{0,160}<h1 className="text-lg font-bold tracking-tight text-\\[var\\(--text-primary\\)\\]">${title}<\\/h1>\\s*<p className="mt-0\\.5 text-xs text-\\[var\\(--text-secondary\\)\\]">`
+      ),
+      `${file} must use unified iconless header with title "${title}"`
+    );
+  }
+  const meta = readFileSync("src/components/MetaBrowser.tsx", "utf8");
+  assert.equal(meta.includes(">卡组榜<"), false);
+  // Metadata pill row sits below the header divider rather than inside the header block.
+  const metaHeaderStart = meta.indexOf("border-b border-[var(--border)] pb-3");
+  const metaPillsStart = meta.indexOf('<div className="flex flex-wrap items-center gap-1.5 text-[11px]">');
+  const metaNoticeStart = meta.indexOf("{/* Notice banners");
+  assert.ok(metaHeaderStart >= 0 && metaPillsStart > metaHeaderStart && metaNoticeStart > metaPillsStart);
+  const metaHeaderBlock = meta.slice(metaHeaderStart, metaPillsStart);
+  assert.equal(metaHeaderBlock.includes("数据日"), false);
+  assert.match(metaHeaderBlock, /刷新/);
+  const metaPillsBlock = meta.slice(metaPillsStart, metaNoticeStart);
+  assert.match(metaPillsBlock, /数据日[\s\S]*更新于[\s\S]*来源[\s\S]*statusLabel/);
+  const popularStart = meta.indexOf("{popular.length > 1 && (");
+  const popularEnd = meta.indexOf("{decks.length > 0 &&", popularStart);
+  assert.ok(popularStart >= 0 && popularEnd > popularStart);
+  const popularBlock = meta.slice(popularStart, popularEnd);
+  assert.match(popularBlock, /flex flex-wrap items-center gap-x-2 gap-y-1\.5 text-xs/);
+  assert.equal(popularBlock.includes("overflow-x-auto"), false);
+  assert.equal(popularBlock.includes("whitespace-nowrap"), false);
+
+  const accounts = readFileSync("src/components/BnetAccountManager.tsx", "utf8");
+  assert.equal(accounts.includes("战网账号切换"), false);
+
+  const plugins = readFileSync("src/components/PluginsPage.tsx", "utf8");
+  assert.doesNotMatch(plugins, /<Plug\b/);
 });

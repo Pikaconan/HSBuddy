@@ -1148,40 +1148,18 @@ pub struct MetaDecksSnapshot {
     pub decks: Vec<MetaDeckItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MetaArchetypeItem {
-    pub id: String,
-    pub name_zh: String,
-    pub raw_name: String,
-    pub hero_class: String,
-    pub format: u32, // 1: Wild, 2: Standard
-    pub tier: String, // "T1" | "T2" | "T3" | "T4"
-    pub winrate: Option<f64>,
-    pub popularity: Option<f64>,
-    pub games: Option<u32>,
-    pub archetype_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MetaTierSnapshot {
-    pub source_url: String,
-    pub format: u32,
-    pub updated_at: i64,
-    pub archetypes: Vec<MetaArchetypeItem>,
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MetaCloudSlice {
     pub key: String,
-    pub kind: String, // "decks" | "meta"
+    pub kind: String,
     pub format: u32,
     #[serde(default)]
     pub rank: String,
     #[serde(default)]
     pub period: String,
+    #[serde(default)]
+    pub period_label: Option<String>,
     #[serde(default)]
     pub count: u32,
     #[serde(default)]
@@ -1203,6 +1181,8 @@ pub struct MetaCloudManifest {
     pub day_key: String,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
+    pub archetypes_etag: Option<String>,
     #[serde(default)]
     pub slices: Vec<MetaCloudSlice>,
 }
@@ -1232,6 +1212,8 @@ pub struct MetaSliceResponse {
     pub format: u32,
     pub rank: String,
     pub period: String,
+    #[serde(default)]
+    pub period_label: Option<String>,
     pub configured: bool,
     pub base_url: String,
     pub logical_day_key: String,
@@ -1243,7 +1225,23 @@ pub struct MetaSliceResponse {
     pub stale: bool,
     pub error: Option<String>,
     pub decks: Option<MetaDecksSnapshot>,
-    pub tiers: Option<MetaTierSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaArchetypesResponse {
+    pub configured: bool,
+    pub base_url: String,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub names: std::collections::HashMap<String, String>,
+    pub from_cache: bool,
+    pub not_modified: bool,
+    pub has_cache: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

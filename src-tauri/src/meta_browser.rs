@@ -6,8 +6,8 @@
 use crate::card_db::CardDb;
 use crate::deck_code::{decode_deck_string, extract_deck_code};
 use crate::models::{
-    class_display_zh, Deck, MetaActionToast, MetaArchetypeItem, MetaCloudManifest, MetaCloudSlice,
-    MetaDeckItem, MetaDecksSnapshot, MetaManifestResponse, MetaSliceResponse, MetaTierSnapshot,
+    class_display_zh, Deck, MetaActionToast, MetaArchetypesResponse, MetaCloudManifest,
+    MetaCloudSlice, MetaDeckItem, MetaDecksSnapshot, MetaManifestResponse, MetaSliceResponse,
     MulliganLookupResult, ResolvedDeckCard, SideboardGroup,
 };
 use crate::{app_data_root, deck_support::resolve_deck_hero_class, AppState};
@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, Url};
 use uuid::Uuid;
 
-/// Reserved default Cloudflare Worker origin. Intentionally empty in preview.
-pub const DEFAULT_META_API_BASE_URL: &str = "https://hearthlens-data.952716224.workers.dev";
+/// Official default HearthLens-Data cloud API origin.
+pub const DEFAULT_META_API_BASE_URL: &str = "https://data.hearthlens.cn";
 pub const META_API_ENV_VAR: &str = "HEARTHLENS_META_API_URL";
 pub const MULLIGAN_SYNC_UNAVAILABLE_MSG: &str =
     "当前已移除内嵌浏览器，云端留牌同步接入中；已缓存数据仍可正常查看。";
@@ -152,19 +152,14 @@ pub fn is_cache_day_fresh(cached_day_key: &str, now_unix_secs: i64) -> bool {
 
 // ==================== Default slice catalog ====================
 
-fn default_slice(
-    key: &str,
-    kind: &str,
-    format: u32,
-    rank: &str,
-    period: &str,
-) -> MetaCloudSlice {
+fn default_slice(key: &str) -> MetaCloudSlice {
     MetaCloudSlice {
         key: key.to_string(),
-        kind: kind.to_string(),
-        format,
-        rank: rank.to_string(),
-        period: period.to_string(),
+        kind: "decks".into(),
+        format: format_from_key(key),
+        rank: rank_from_key(key),
+        period: period_from_key(key),
+        period_label: None,
         count: 0,
         updated_at: 0,
         etag: None,
@@ -173,14 +168,15 @@ fn default_slice(
 }
 
 pub fn default_meta_slices() -> Vec<MetaCloudSlice> {
-    vec![
-        default_slice("standard_d5l_3d_decks", "decks", 2, "d5l", "3d"),
-        default_slice("standard_d5l_3d_meta", "meta", 2, "d5l", "3d"),
-        default_slice("standard_top1k_3d_decks", "decks", 2, "top1k", "3d"),
-        default_slice("standard_top1k_3d_meta", "meta", 2, "top1k", "3d"),
-        default_slice("wild_d5l_3d_decks", "decks", 1, "d5l", "3d"),
-        default_slice("wild_d5l_3d_meta", "meta", 1, "d5l", "3d"),
-    ]
+    let mut slices = Vec::with_capacity(12);
+    for mode in ["standard", "wild"] {
+        for rank in ["all", "d5l", "top1k"] {
+            for period in ["1d", "patch"] {
+                slices.push(default_slice(&format!("{mode}_{rank}_{period}_decks")));
+            }
+        }
+    }
+    slices
 }
 
 fn default_slice_descriptor(key: &str) -> Option<MetaCloudSlice> {
@@ -237,18 +233,26 @@ fn format_from_key(key: &str) -> u32 {
 }
 
 fn rank_from_key(key: &str) -> String {
-    if key.contains("top1k") || key.contains("top_1k") || key.contains("top1000") {
-        "top1k".to_string()
+    if key.contains("top1k")
+        || key.contains("top_1k")
+        || key.contains("top1000")
+        || key.contains("top_legend")
+    {
+        "top_legend".into()
+    } else if key.contains("_all_") {
+        "all".into()
     } else {
-        "d5l".to_string()
+        "diamond_to_legend".into()
     }
 }
 
 fn period_from_key(key: &str) -> String {
     if key.contains("_7d_") {
         "7d".to_string()
-    } else if key.contains("_1d_") || key.contains("_24h_") {
-        "1d".to_string()
+    } else if key.contains("_1d_") || key.contains("_24h_") || key.contains("_past_day_") {
+        "past_day".into()
+    } else if key.contains("_patch_") {
+        "current_patch".into()
     } else {
         "3d".to_string()
     }
@@ -259,6 +263,8 @@ fn period_from_key(key: &str) -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MetaCacheMeta {
+    #[serde(default)]
+    period_label: Option<String>,
     #[serde(default)]
     etag: Option<String>,
     /// Data logical day (`dayKey`) from the cached payload/manifest.
@@ -278,7 +284,7 @@ struct MetaCacheMeta {
     api_base_url: String,
 }
 
-fn source_cache_key(base: &str) -> String {
+pub(crate) fn source_cache_key(base: &str) -> String {
     // FNV-1a 64-bit: deterministic across runs, no extra dependencies.
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in base.as_bytes() {
@@ -312,22 +318,45 @@ fn slice_meta_file(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.meta.json"))
 }
 
-async fn cache_guard(path: PathBuf) -> tokio::sync::OwnedMutexGuard<()> {
-    use std::sync::{Arc, LazyLock, Mutex, Weak};
-    type Lock = tokio::sync::Mutex<()>;
-    static LOCKS: LazyLock<Mutex<std::collections::HashMap<PathBuf, Weak<Lock>>>> =
-        LazyLock::new(Default::default);
+fn archetypes_file(dir: &Path) -> PathBuf {
+    dir.join("archetypes.json")
+}
+
+fn archetypes_meta_file(dir: &Path) -> PathBuf {
+    dir.join("archetypes.meta.json")
+}
+
+type KeyedLockMap = std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+
+async fn acquire_keyed_lock(
+    locks: &std::sync::LazyLock<KeyedLockMap>,
+    path: PathBuf,
+) -> tokio::sync::OwnedMutexGuard<()> {
     let lock = {
-        let mut locks = LOCKS.lock().unwrap();
-        locks.retain(|_, v| v.strong_count() > 0);
-        let entry = locks.entry(path).or_default();
+        let mut map = locks.lock().unwrap();
+        map.retain(|_, v| v.strong_count() > 0);
+        let entry = map.entry(path).or_default();
         entry.upgrade().unwrap_or_else(|| {
-            let lock = Arc::new(Lock::new(()));
-            *entry = Arc::downgrade(&lock);
+            let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+            *entry = std::sync::Arc::downgrade(&lock);
             lock
         })
     };
     lock.lock_owned().await
+}
+
+/// Serializes concurrent network refreshes per `(source, key)` so they never
+/// race or overwrite each other out of order.
+async fn refresh_lock(path: PathBuf) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<KeyedLockMap> = std::sync::LazyLock::new(Default::default);
+    acquire_keyed_lock(&LOCKS, path).await
+}
+
+/// Short-lived lock guarding local cache file reads and atomic payload+meta
+/// replacement per `(source, key)`. Never held across HTTP awaits.
+async fn io_lock(path: PathBuf) -> tokio::sync::OwnedMutexGuard<()> {
+    static LOCKS: std::sync::LazyLock<KeyedLockMap> = std::sync::LazyLock::new(Default::default);
+    acquire_keyed_lock(&LOCKS, path).await
 }
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -374,25 +403,6 @@ struct CloudDeckItem {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CloudMetaItem {
-    #[serde(default)]
-    raw_name: String,
-    #[serde(default)]
-    hero_class: String,
-    #[serde(default)]
-    tier: Option<String>,
-    #[serde(default)]
-    winrate: Option<f64>,
-    #[serde(default)]
-    popularity: Option<f64>,
-    #[serde(default)]
-    games: Option<u32>,
-    #[serde(default)]
-    archetype_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct CloudSlicePayload {
     schema_version: u32,
     kind: String,
@@ -400,6 +410,8 @@ struct CloudSlicePayload {
     format: u32,
     rank: String,
     period: String,
+    #[serde(default)]
+    period_label: Option<String>,
     source_url: String,
     day_key: String,
     updated_at: i64,
@@ -413,7 +425,20 @@ struct RawManifest {
     source: String,
     day_key: String,
     updated_at: i64,
+    #[serde(default)]
+    archetypes_etag: Option<String>,
     slices: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudArchetypesPayload {
+    schema_version: u32,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    etag: Option<String>,
+    names: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -424,6 +449,8 @@ struct RawManifestSlice {
     format: u32,
     rank: String,
     period: String,
+    #[serde(default)]
+    period_label: Option<String>,
     #[serde(default)]
     count: Option<u32>,
     #[serde(default)]
@@ -438,11 +465,11 @@ struct DecodedCloudSlice {
     format: u32,
     rank: String,
     period: String,
+    period_label: Option<String>,
     day_key: String,
     updated_at: i64,
     source_url: String,
     decks: Option<MetaDecksSnapshot>,
-    tiers: Option<MetaTierSnapshot>,
 }
 
 // ==================== Local deck decoding & catalog ====================
@@ -744,67 +771,6 @@ pub fn match_deck_to_hsguru(
     match_deck_to_items(deck, snapshot.decks.iter())
 }
 
-fn infer_hero_class_from_text(hint: Option<&str>, raw_name: &str) -> String {
-    let candidates = [hint.unwrap_or(""), raw_name];
-    for text in candidates {
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("death knight")
-            || lower.contains("deathknight")
-            || lower.ends_with(" dk")
-            || lower == "dk"
-        {
-            return "DEATHKNIGHT".to_string();
-        }
-        if lower.contains("demon hunter")
-            || lower.contains("demonhunter")
-            || lower.ends_with(" dh")
-            || lower == "dh"
-        {
-            return "DEMONHUNTER".to_string();
-        }
-        for (needle, cls) in [
-            ("warrior", "WARRIOR"),
-            ("shaman", "SHAMAN"),
-            ("rogue", "ROGUE"),
-            ("paladin", "PALADIN"),
-            ("hunter", "HUNTER"),
-            ("druid", "DRUID"),
-            ("warlock", "WARLOCK"),
-            ("mage", "MAGE"),
-            ("priest", "PRIEST"),
-        ] {
-            if lower.contains(needle) {
-                return cls.to_string();
-            }
-        }
-    }
-    "NEUTRAL".to_string()
-}
-
-fn normalize_tier(raw_tier: Option<&str>, winrate: Option<f64>) -> String {
-    if let Some(t) = raw_tier {
-        let up = t.trim().to_uppercase();
-        if up.contains('1') || up == "S" {
-            return "T1".to_string();
-        }
-        if up.contains('2') || up == "A" {
-            return "T2".to_string();
-        }
-        if up.contains('3') || up == "B" {
-            return "T3".to_string();
-        }
-        if up.contains('4') || up == "C" || up == "D" {
-            return "T4".to_string();
-        }
-    }
-    match winrate {
-        Some(w) if w >= 54.0 => "T1".to_string(),
-        Some(w) if w >= 51.0 => "T2".to_string(),
-        Some(w) if w >= 48.0 => "T3".to_string(),
-        _ => "T4".to_string(),
-    }
-}
-
 fn rarity_dust(rarity: &str) -> u32 {
     match rarity.to_uppercase().as_str() {
         "COMMON" => 40,
@@ -995,12 +961,49 @@ pub fn translate_archetype_name(
     trimmed.to_string()
 }
 
+/// Normalize an archetype lookup key: trim, collapse consecutive whitespace to a
+/// single space, and ASCII-lowercase. Matches the HearthLens-Data server contract.
+pub fn normalize_archetype_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn resolve_archetype_name(
+    raw_name: &str,
+    hsguru_archetype: Option<&str>,
+    hero_class: &str,
+    format: u32,
+    card_db: &CardDb,
+    archetypes: Option<&HashMap<String, String>>,
+) -> String {
+    if let Some(map) = archetypes {
+        let raw_key = normalize_archetype_key(raw_name);
+        if !raw_key.is_empty() {
+            if let Some(zh) = map.get(&raw_key).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                return zh.to_string();
+            }
+        }
+        if let Some(arch) = hsguru_archetype {
+            let arch_key = normalize_archetype_key(arch);
+            if !arch_key.is_empty() {
+                if let Some(zh) = map.get(&arch_key).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    return zh.to_string();
+                }
+            }
+        }
+    }
+    translate_archetype_name(raw_name, hero_class, format, card_db)
+}
+
 // ==================== Cloud slice decoding ====================
 
 fn decode_cloud_decks(
     items: Vec<CloudDeckItem>,
     format: u32,
     card_db: &CardDb,
+    archetypes: Option<&HashMap<String, String>>,
 ) -> Vec<MetaDeckItem> {
     let mut seen_codes: HashSet<String> = HashSet::new();
     let mut decks: Vec<MetaDeckItem> = Vec::new();
@@ -1103,7 +1106,6 @@ fn decode_cloud_decks(
         sideboards.sort_by(|a, b| a.owner_name.cmp(&b.owner_name));
 
         let raw_name = item.raw_name.trim().to_string();
-        let name_zh = translate_archetype_name(&raw_name, &hero_class, decoded.format, card_db);
         let dust_cost = item.dust_cost.filter(|&d| d > 0).unwrap_or(computed_dust);
         let hsguru_deck_id = item
             .hsguru_deck_id
@@ -1117,6 +1119,14 @@ fn decode_cloud_decks(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
             .or_else(|| item.deck_url.as_deref().and_then(extract_hsguru_archetype));
+        let name_zh = resolve_archetype_name(
+            &raw_name,
+            hsguru_archetype.as_deref(),
+            &hero_class,
+            decoded.format,
+            card_db,
+            archetypes,
+        );
 
         let _ = format; // payload format is kept by the slice metadata
         decks.push(MetaDeckItem {
@@ -1143,59 +1153,20 @@ fn decode_cloud_decks(
     decks
 }
 
-fn decode_cloud_tiers(
-    items: Vec<CloudMetaItem>,
-    format: u32,
-    card_db: &CardDb,
-) -> Vec<MetaArchetypeItem> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut archetypes: Vec<MetaArchetypeItem> = Vec::new();
-    for item in items {
-        let raw_name = item.raw_name.trim().to_string();
-        if raw_name.len() < 2 {
-            continue;
-        }
-        let key = raw_name.to_ascii_lowercase();
-        if !seen.insert(key.clone()) {
-            continue;
-        }
-        let hint = item.hero_class.trim();
-        let hero_class = if !hint.is_empty() {
-            hint.to_ascii_uppercase()
-        } else {
-            infer_hero_class_from_text(None, &raw_name)
-        };
-        let name_zh = translate_archetype_name(&raw_name, &hero_class, format, card_db);
-        let tier = normalize_tier(item.tier.as_deref(), item.winrate);
-        archetypes.push(MetaArchetypeItem {
-            id: format!("{}:{}", format, key),
-            name_zh,
-            raw_name,
-            hero_class,
-            format,
-            tier,
-            winrate: item.winrate,
-            popularity: item.popularity,
-            games: item.games,
-            archetype_url: item.archetype_url,
-        });
-    }
-    archetypes
-}
-
 fn valid_day_key(day: &str) -> bool {
     let trimmed = day.trim();
     !trimmed.is_empty() && chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
 }
 
-fn decode_cloud_slice_raw_with_expected(
+fn decode_cloud_slice_raw_with_archetypes(
     raw: &str,
     requested_key: &str,
     expected: Option<&MetaCloudSlice>,
     card_db: &CardDb,
+    archetypes: Option<&HashMap<String, String>>,
 ) -> Result<DecodedCloudSlice, String> {
-    let value: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
     if value.get("schemaVersion").and_then(|v| v.as_u64()) != Some(1) {
         return Err("云端数据 schemaVersion 不受支持（仅支持 1）".to_string());
     }
@@ -1205,21 +1176,11 @@ fn decode_cloud_slice_raw_with_expected(
         return Err("云端数据 schemaVersion 不受支持（仅支持 1）".to_string());
     }
     if payload.key.trim() != requested_key {
-        return Err(format!(
-            "云端分片 key 不匹配：请求 {}，返回 {}",
-            requested_key, payload.key
-        ));
+        return Err("云端分片 key 与请求不匹配".into());
     }
     let kind = payload.kind.trim().to_ascii_lowercase();
-    if kind != "decks" && kind != "meta" {
-        return Err(format!("不支持的云端分片类型: {kind}"));
-    }
-    let inferred_kind = kind_from_key(requested_key);
-    if !inferred_kind.is_empty() && inferred_kind != kind {
-        return Err(format!(
-            "云端分片 kind 与 key 不一致：key={}，kind={}",
-            requested_key, kind
-        ));
+    if kind != "decks" || requested_key.ends_with("_meta") {
+        return Err("仅支持卡组榜分片".into());
     }
     if payload.format != 1 && payload.format != 2 {
         return Err("云端分片 format 必须为 1 或 2".to_string());
@@ -1256,68 +1217,46 @@ fn decode_cloud_slice_raw_with_expected(
         return Err("云端分片缺少 sourceUrl".to_string());
     }
 
-    match kind.as_str() {
-        "decks" => {
-            let mut items = Vec::with_capacity(payload.items.len());
-            for v in payload.items.iter() {
-                if let Ok(item) = serde_json::from_value::<CloudDeckItem>(v.clone()) {
-                    items.push(item);
-                }
-            }
-            let decoded_count = payload.items.len();
-            let decks = decode_cloud_decks(items, payload.format, card_db);
-            if decoded_count > 0 && decks.is_empty() {
-                return Err("云端分片 items 全部无效（卡组代码校验失败）".to_string());
-            }
-            let snapshot = MetaDecksSnapshot {
-                source_url: source_url.clone(),
-                updated_at: payload.updated_at,
-                decks,
-            };
-            Ok(DecodedCloudSlice {
-                kind,
-                format: payload.format,
-                rank,
-                period,
-                day_key,
-                updated_at: payload.updated_at,
-                source_url,
-                decks: Some(snapshot),
-                tiers: None,
-            })
+    let mut items = Vec::with_capacity(payload.items.len());
+    for v in payload.items.iter() {
+        if let Ok(item) = serde_json::from_value::<CloudDeckItem>(v.clone()) {
+            items.push(item);
         }
-        "meta" => {
-            let mut items = Vec::with_capacity(payload.items.len());
-            for v in payload.items.iter() {
-                if let Ok(item) = serde_json::from_value::<CloudMetaItem>(v.clone()) {
-                    items.push(item);
-                }
-            }
-            let decoded_count = payload.items.len();
-            let archetypes = decode_cloud_tiers(items, payload.format, card_db);
-            if decoded_count > 0 && archetypes.is_empty() {
-                return Err("云端分片 items 全部无效".to_string());
-            }
-            let snapshot = MetaTierSnapshot {
-                source_url: source_url.clone(),
-                format: payload.format,
-                updated_at: payload.updated_at,
-                archetypes,
-            };
-            Ok(DecodedCloudSlice {
-                kind,
-                format: payload.format,
-                rank,
-                period,
-                day_key,
-                updated_at: payload.updated_at,
-                source_url,
-                decks: None,
-                tiers: Some(snapshot),
-            })
-        }
-        other => Err(format!("不支持的云端分片类型: {other}")),
     }
+    let decoded_count = payload.items.len();
+    let decks = decode_cloud_decks(items, payload.format, card_db, archetypes);
+    if decoded_count > 0 && decks.is_empty() {
+        return Err("云端分片 items 全部无效（卡组代码校验失败）".to_string());
+    }
+    let snapshot = MetaDecksSnapshot {
+        source_url: source_url.clone(),
+        updated_at: payload.updated_at,
+        decks,
+    };
+    Ok(DecodedCloudSlice {
+        kind,
+        format: payload.format,
+        rank,
+        period,
+        period_label: payload
+            .period_label
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| expected.and_then(|s| s.period_label.clone())),
+        day_key,
+        updated_at: payload.updated_at,
+        source_url,
+        decks: Some(snapshot),
+    })
+}
+
+#[cfg(test)]
+fn decode_cloud_slice_raw_with_expected(
+    raw: &str,
+    requested_key: &str,
+    expected: Option<&MetaCloudSlice>,
+    card_db: &CardDb,
+) -> Result<DecodedCloudSlice, String> {
+    decode_cloud_slice_raw_with_archetypes(raw, requested_key, expected, card_db, None)
 }
 
 #[cfg(test)]
@@ -1326,7 +1265,7 @@ fn decode_cloud_slice_raw(
     key: &str,
     card_db: &CardDb,
 ) -> Result<DecodedCloudSlice, String> {
-    decode_cloud_slice_raw_with_expected(raw, key, None, card_db)
+    decode_cloud_slice_raw_with_archetypes(raw, key, None, card_db, None)
 }
 
 fn build_slice_response(
@@ -1351,6 +1290,7 @@ fn build_slice_response(
         format: decoded.format,
         rank: decoded.rank,
         period: decoded.period,
+        period_label: decoded.period_label,
         configured: false,
         base_url: String::new(),
         logical_day_key: logical,
@@ -1366,7 +1306,6 @@ fn build_slice_response(
         stale,
         error: None,
         decks: decoded.decks,
-        tiers: decoded.tiers,
     }
 }
 
@@ -1378,6 +1317,7 @@ fn empty_slice_response(key: &str, now_secs: i64, error: Option<String>) -> Meta
         format: format_from_key(key),
         rank: rank_from_key(key),
         period: period_from_key(key),
+        period_label: None,
         configured: false,
         base_url: String::new(),
         logical_day_key: logical_day_key(now_secs),
@@ -1389,28 +1329,74 @@ fn empty_slice_response(key: &str, now_secs: i64, error: Option<String>) -> Meta
         stale: true,
         error,
         decks: None,
-        tiers: None,
     }
 }
 
-/// AI priors can only read built-in slices with metadata matching the active source.
+/// Include legacy decks only when declared by the active source’s validated manifest.
+pub(crate) fn prior_descriptors(root: &Path, base: &str) -> Vec<MetaCloudSlice> {
+    let mut slices = default_meta_slices();
+    let dir = meta_cloud_cache_subdir(root, base);
+    if let Some(manifest) = read_manifest_cache(&dir, base, now_unix_secs()).0 {
+        for slice in manifest.slices {
+            if !slices.iter().any(|s| s.key == slice.key) {
+                slices.push(slice);
+            }
+        }
+    }
+    slices
+}
+
 pub(crate) fn prior_slice(
     root: &Path,
     base: &str,
     key: &str,
     db: &CardDb,
 ) -> Option<MetaSliceResponse> {
-    let expected = default_slice_descriptor(key)?;
+    validate_slice_key(key).ok()?;
     let dir = meta_cloud_cache_subdir(root, base);
-    read_cached_slice(&dir, base, key, Some(&expected), db, now_unix_secs()).ok()
+    let expected = default_slice_descriptor(key)
+        .or_else(|| find_manifest_slice(&dir, base, key, now_unix_secs()))?;
+    let archetypes = read_archetypes_cache(&dir, base).0.map(|p| p.names);
+    read_cached_slice_with_archetypes(
+        &dir,
+        base,
+        key,
+        Some(&expected),
+        db,
+        archetypes.as_ref(),
+        now_unix_secs(),
+    )
+    .ok()
 }
 
-fn read_cached_slice(
+// Weak and strong validators compare by opaque value for GET. Keep the original
+// header (including quotes) on disk and on the wire.
+fn normalized_etag(raw: &str) -> Option<&str> {
+    let tag = raw.trim();
+    let value = tag
+        .strip_prefix("W/")
+        .or_else(|| tag.strip_prefix("w/"))
+        .unwrap_or(tag)
+        .trim()
+        .trim_matches('"')
+        .trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn manifest_slice_changed(desc: &MetaCloudSlice, meta: &MetaCacheMeta) -> bool {
+    let expected = desc.etag.as_deref().and_then(normalized_etag);
+    let cached = meta.etag.as_deref().and_then(normalized_etag);
+    expected.zip(cached).is_some_and(|(a, b)| a != b)
+        || (desc.updated_at > 0 && desc.updated_at > meta.updated_at)
+}
+
+fn read_cached_slice_with_archetypes(
     cache_dir: &Path,
     base: &str,
     key: &str,
     expected: Option<&MetaCloudSlice>,
     card_db: &CardDb,
+    archetypes: Option<&HashMap<String, String>>,
     now_secs: i64,
 ) -> Result<MetaSliceResponse, String> {
     let meta = read_cache_meta(&slice_meta_file(cache_dir, key))
@@ -1420,18 +1406,44 @@ fn read_cached_slice(
     }
     let raw = std::fs::read_to_string(slice_file(cache_dir, key))
         .map_err(|_| "尚未缓存该分片".to_string())?;
-    let decoded = decode_cloud_slice_raw_with_expected(&raw, key, expected, card_db)?;
-    Ok(build_slice_response(
+    let mut decoded =
+        decode_cloud_slice_raw_with_archetypes(&raw, key, expected, card_db, archetypes)?;
+    let changed = expected.is_some_and(|desc| manifest_slice_changed(desc, &meta));
+    decoded.period_label = decoded.period_label.or(meta.period_label);
+    let mut response = build_slice_response(
         decoded,
         key,
         Some(meta.checked_day.as_str()),
         now_secs,
         true,
         false,
-    ))
+    );
+    response.stale |= changed;
+    Ok(response)
+}
+
+#[cfg(test)]
+fn read_cached_slice(
+    cache_dir: &Path,
+    base: &str,
+    key: &str,
+    expected: Option<&MetaCloudSlice>,
+    card_db: &CardDb,
+    now_secs: i64,
+) -> Result<MetaSliceResponse, String> {
+    read_cached_slice_with_archetypes(cache_dir, base, key, expected, card_db, None, now_secs)
 }
 
 // ==================== HTTP & cache refresh ====================
+
+// No word boundaries: an error code or identifier can be joined to the host by "_".
+pub(crate) static META_ENDPOINT: once_cell::sync::Lazy<regex::Regex> =
+    once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(
+            r"(?i)data\.hearthlens\.cn|hearthlens-data|workers\.dev",
+        )
+        .unwrap()
+    });
 
 /// Strip any URL, host or service-domain fragment from a message that will be
 /// shown to the user. Defense-in-depth: user-facing errors must never reveal the
@@ -1444,9 +1456,20 @@ pub fn sanitize_meta_error_message(input: &str) -> String {
         regex::Regex::new(r"(?i)\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\b").unwrap()
     });
     let mut out = URL_RE.replace_all(input, "云端数据服务").into_owned();
-    out = out.replace("hearthlens-data", "云端数据服务");
-    out = out.replace("952716224", "");
-    out = HOST_RE.replace_all(&out, "云端数据服务").into_owned();
+    out = META_ENDPOINT.replace_all(&out, "云端数据服务").into_owned();
+    out = HOST_RE
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let token = &caps[0];
+            // Preserve decimal values and three-part patch numbers, but not IPv4 addresses.
+            if token.matches('.').count() <= 2
+                && token.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            {
+                token.to_owned()
+            } else {
+                "云端数据服务".to_owned()
+            }
+        })
+        .into_owned();
     out = out.replace("http://", "").replace("https://", "");
     let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
     // Avoid noisy stacked replacements like "云端数据服务云端数据服务".
@@ -1555,8 +1578,8 @@ async fn http_get_conditional_resilient(
 }
 
 fn parse_manifest_body(body: &str) -> Result<MetaCloudManifest, String> {
-    let raw: RawManifest = serde_json::from_str(body)
-        .map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
+    let raw: RawManifest =
+        serde_json::from_str(body).map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
     if raw.schema_version != 1 {
         return Err("云端 manifest schemaVersion 不受支持（仅支持 1）".to_string());
     }
@@ -1573,14 +1596,18 @@ fn parse_manifest_body(body: &str) -> Result<MetaCloudManifest, String> {
     }
     let mut slices: Vec<MetaCloudSlice> = Vec::with_capacity(raw.slices.len());
     for value in raw.slices {
+        if !value
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("decks"))
+        {
+            continue;
+        }
         let rs: RawManifestSlice = serde_json::from_value(value)
             .map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
         let key = rs.key.trim().to_string();
         validate_slice_key(&key)?;
         let kind = rs.kind.trim().to_ascii_lowercase();
-        if kind != "decks" && kind != "meta" {
-            return Err(format!("云端 manifest 分片 kind 不合法: {kind}"));
-        }
         let inferred_kind = kind_from_key(&key);
         if !inferred_kind.is_empty() && inferred_kind != kind {
             return Err(format!("云端 manifest 分片 kind 与 key 不一致: {key}"));
@@ -1612,19 +1639,347 @@ fn parse_manifest_body(body: &str) -> Result<MetaCloudManifest, String> {
             format: rs.format,
             rank,
             period,
+            period_label: rs.period_label,
             count: rs.count.unwrap_or(0),
             updated_at: rs.updated_at.unwrap_or(0),
             etag: rs.etag,
             path,
         });
     }
+    if slices.is_empty() {
+        slices = default_meta_slices();
+    }
+    let archetypes_etag = raw
+        .archetypes_etag
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()));
     Ok(MetaCloudManifest {
         schema_version: 1,
         source,
         day_key,
         updated_at: raw.updated_at,
+        archetypes_etag,
         slices,
     })
+}
+
+fn parse_archetypes_body(body: &str) -> Result<CloudArchetypesPayload, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| "云端词典数据格式异常，请稍后重试".to_string())?;
+    if value.get("schemaVersion").and_then(|v| v.as_u64()) != Some(1) {
+        return Err("云端词典 schemaVersion 不受支持（仅支持 1）".to_string());
+    }
+    let updated_at = match value.get("updatedAt") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(v) => match v.as_i64() {
+            Some(n) if n >= 0 => n,
+            _ => return Err("云端词典 updatedAt 不合法".to_string()),
+        },
+    };
+    let etag = value
+        .get("etag")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()));
+    let names_obj = value
+        .get("names")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "云端词典缺少 names 对象".to_string())?;
+    let mut names = HashMap::with_capacity(names_obj.len());
+    for (raw_k, raw_v) in names_obj {
+        let Some(val_str) = raw_v.as_str() else {
+            continue;
+        };
+        if raw_k.chars().any(|c| c.is_control()) || val_str.chars().any(|c| c.is_control()) {
+            continue;
+        }
+        let key = normalize_archetype_key(raw_k);
+        let val = val_str.trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        names.insert(key, val.to_string());
+    }
+    Ok(CloudArchetypesPayload {
+        schema_version: 1,
+        updated_at,
+        etag,
+        names,
+    })
+}
+
+fn base_archetypes_response(
+    base: &str,
+    payload: Option<CloudArchetypesPayload>,
+    etag: Option<String>,
+    updated_at: Option<i64>,
+    from_cache: bool,
+    not_modified: bool,
+    error: Option<String>,
+) -> MetaArchetypesResponse {
+    let has_cache = payload.is_some();
+    let names = payload.map(|p| p.names).unwrap_or_default();
+    MetaArchetypesResponse {
+        configured: !base.is_empty(),
+        base_url: base.to_string(),
+        etag,
+        updated_at: updated_at.filter(|&u| u > 0),
+        names,
+        from_cache,
+        not_modified,
+        has_cache,
+        error: error.map(|e| sanitize_meta_error_message(&e)),
+    }
+}
+
+fn read_archetypes_cache(
+    cache_dir: &Path,
+    base: &str,
+) -> (Option<CloudArchetypesPayload>, Option<MetaCacheMeta>) {
+    let meta = match read_cache_meta(&archetypes_meta_file(cache_dir)) {
+        Some(m) if m.api_base_url == base => m,
+        _ => return (None, None),
+    };
+    let payload = std::fs::read_to_string(archetypes_file(cache_dir))
+        .ok()
+        .and_then(|raw| parse_archetypes_body(&raw).ok());
+    (payload, Some(meta))
+}
+
+fn archetypes_fallback(
+    base: &str,
+    cache_dir: &Path,
+    prefix: &str,
+    detail: &str,
+) -> MetaArchetypesResponse {
+    let (cached, meta) = read_archetypes_cache(cache_dir, base);
+    let has = cached.is_some();
+    let etag = meta
+        .as_ref()
+        .and_then(|m| m.etag.clone())
+        .filter(|s| normalized_etag(s).is_some())
+        .or_else(|| cached.as_ref().and_then(|p| p.etag.clone()));
+    let updated_at = meta
+        .as_ref()
+        .map(|m| m.updated_at)
+        .unwrap_or(0)
+        .max(cached.as_ref().map(|p| p.updated_at).unwrap_or(0));
+    let msg = sanitize_meta_error_message(&if has {
+        format!("{prefix}，已回退本地缓存：{detail}")
+    } else {
+        format!("{prefix}：{detail}")
+    });
+    base_archetypes_response(
+        base,
+        cached,
+        etag,
+        (updated_at > 0).then_some(updated_at),
+        has,
+        false,
+        Some(msg),
+    )
+}
+
+fn apply_archetypes_outcome(
+    cache_dir: &Path,
+    base: &str,
+    cached_payload: Option<CloudArchetypesPayload>,
+    cached_meta: Option<MetaCacheMeta>,
+    fetched: Result<HttpBodyOutcome, String>,
+    now: i64,
+) -> MetaArchetypesResponse {
+    match fetched {
+        Ok(HttpBodyOutcome::NotModified { etag: resp_etag }) => {
+            if let Some(payload) = cached_payload {
+                let mut meta = cached_meta.unwrap_or_default();
+                if !meta.api_base_url.is_empty() && meta.api_base_url != base {
+                    return archetypes_fallback(
+                        base,
+                        cache_dir,
+                        "缓存来源不匹配",
+                        "local archetypes belongs to another source",
+                    );
+                }
+                meta.api_base_url = base.to_string();
+                meta.checked_day = logical_day_key(now);
+                meta.fetched_at = now;
+                meta.updated_at = meta.updated_at.max(payload.updated_at);
+                meta.etag = resp_etag
+                    .filter(|tag| {
+                        normalized_etag(tag).is_some() && !tag.chars().any(|c| c.is_control())
+                    })
+                    .or(meta.etag.filter(|tag| normalized_etag(tag).is_some()))
+                    .or_else(|| {
+                        payload
+                            .etag
+                            .clone()
+                            .filter(|tag| normalized_etag(tag).is_some())
+                    });
+                let _ = write_cache_meta(&archetypes_meta_file(cache_dir), &meta);
+                let updated_at = meta.updated_at;
+                return base_archetypes_response(
+                    base,
+                    Some(payload),
+                    meta.etag,
+                    (updated_at > 0).then_some(updated_at),
+                    true,
+                    true,
+                    None,
+                );
+            }
+            base_archetypes_response(
+                base,
+                None,
+                None,
+                None,
+                false,
+                false,
+                Some("云端返回 304 但本地没有可复用缓存".to_string()),
+            )
+        }
+        Ok(HttpBodyOutcome::Modified {
+            body,
+            etag: resp_etag,
+        }) => match parse_archetypes_body(&body) {
+            Ok(mut payload) => {
+                let final_etag = resp_etag
+                    .filter(|tag| {
+                        normalized_etag(tag).is_some() && !tag.chars().any(|c| c.is_control())
+                    })
+                    .or_else(|| {
+                        payload
+                            .etag
+                            .clone()
+                            .filter(|tag| normalized_etag(tag).is_some())
+                    });
+                payload.etag = final_etag.clone();
+                let json = match serde_json::to_vec(&payload) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        return archetypes_fallback(
+                            base,
+                            cache_dir,
+                            "云端词典数据格式异常",
+                            &e.to_string(),
+                        );
+                    }
+                };
+                if let Err(e) = write_atomic(&archetypes_file(cache_dir), &json) {
+                    return archetypes_fallback(base, cache_dir, "写入本地词典缓存失败", &e);
+                }
+                let checked = logical_day_key(now);
+                let meta = MetaCacheMeta {
+                    period_label: None,
+                    etag: final_etag.clone(),
+                    day_key: checked.clone(),
+                    checked_day: checked,
+                    fetched_at: now,
+                    updated_at: payload.updated_at,
+                    source_url: None,
+                    api_base_url: base.to_string(),
+                };
+                // Metadata is written only after the body file was atomically stored.
+                let _ = write_cache_meta(&archetypes_meta_file(cache_dir), &meta);
+                let updated_at = payload.updated_at;
+                base_archetypes_response(
+                    base,
+                    Some(payload),
+                    final_etag,
+                    (updated_at > 0).then_some(updated_at),
+                    false,
+                    false,
+                    None,
+                )
+            }
+            Err(e) => archetypes_fallback(base, cache_dir, "云端词典数据格式异常", &e),
+        },
+        Err(e) => archetypes_fallback(base, cache_dir, "云端词典刷新失败", &e),
+    }
+}
+
+async fn get_archetypes_in_dir(dir: &Path, base: &str) -> MetaArchetypesResponse {
+    let _io = io_lock(dir.join("archetypes")).await;
+    let (cached, meta) = read_archetypes_cache(dir, base);
+    let has = cached.is_some();
+    let etag = meta
+        .as_ref()
+        .and_then(|m| m.etag.clone())
+        .filter(|s| normalized_etag(s).is_some())
+        .or_else(|| cached.as_ref().and_then(|p| p.etag.clone()));
+    let updated_at = meta
+        .as_ref()
+        .map(|m| m.updated_at)
+        .unwrap_or(0)
+        .max(cached.as_ref().map(|p| p.updated_at).unwrap_or(0));
+    base_archetypes_response(
+        base,
+        cached,
+        etag,
+        (updated_at > 0).then_some(updated_at),
+        has,
+        false,
+        None,
+    )
+}
+
+async fn refresh_archetypes_in_dir(dir: &Path, base: &str, now: i64) -> MetaArchetypesResponse {
+    let lock_key = dir.join("archetypes");
+    let _refresh = refresh_lock(lock_key.clone()).await;
+
+    let (cached_payload, cached_meta) = {
+        let _io = io_lock(lock_key.clone()).await;
+        read_archetypes_cache(dir, base)
+    };
+    let has_cache = cached_payload.is_some();
+    let etag = if has_cache {
+        cached_meta
+            .as_ref()
+            .filter(|m| m.api_base_url == base)
+            .and_then(|m| m.etag.clone())
+            .filter(|s| normalized_etag(s).is_some())
+            .or_else(|| {
+                cached_payload
+                    .as_ref()
+                    .and_then(|p| p.etag.clone())
+                    .filter(|s| normalized_etag(s).is_some())
+            })
+    } else {
+        None
+    };
+    let url = format!("{base}/v1/archetypes.json");
+
+    // HTTP request runs without holding io_lock so concurrent local reads never stall.
+    let fetched = match build_http_client() {
+        Ok(client) => {
+            http_get_conditional_resilient(&client, &url, etag.as_deref(), has_cache).await
+        }
+        Err(e) => Err(e),
+    };
+    let _io = io_lock(lock_key).await;
+    apply_archetypes_outcome(dir, base, cached_payload, cached_meta, fetched, now)
+}
+
+pub async fn get_meta_cloud_archetypes(app: &AppHandle) -> MetaArchetypesResponse {
+    let (base, base_err) = match resolve_base_setting(app) {
+        Ok(b) => (b, None),
+        Err(e) => (String::new(), Some(e)),
+    };
+    if base.is_empty() {
+        return base_archetypes_response("", None, None, None, false, false, base_err);
+    }
+    let dir = meta_cloud_dir_for_base(app, &base);
+    get_archetypes_in_dir(&dir, &base).await
+}
+
+pub async fn refresh_meta_cloud_archetypes(app: &AppHandle) -> MetaArchetypesResponse {
+    let now = now_unix_secs();
+    let base = match resolve_base_setting(app) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => return base_archetypes_response("", None, None, None, false, false, None),
+        Err(e) => return base_archetypes_response("", None, None, None, false, false, Some(e)),
+    };
+    let dir = meta_cloud_dir_for_base(app, &base);
+    refresh_archetypes_in_dir(&dir, &base, now).await
 }
 
 fn manifest_day_fresh(checked_day: &str, manifest_day: &str, now_secs: i64) -> bool {
@@ -1691,6 +2046,13 @@ fn manifest_fallback(
     base_manifest_response(base, cached, has, stale, Some(msg), now_secs)
 }
 
+async fn get_manifest_in_dir(dir: &Path, base: &str, now: i64) -> MetaManifestResponse {
+    let _io = io_lock(dir.join("manifest")).await;
+    let (manifest, _meta, stale) = read_manifest_cache(dir, base, now);
+    let has_cache = manifest.is_some();
+    base_manifest_response(base, manifest, has_cache, stale, None, now)
+}
+
 pub async fn get_meta_cloud_manifest(app: &AppHandle) -> MetaManifestResponse {
     let now = now_unix_secs();
     let (base, base_err) = match resolve_base_setting(app) {
@@ -1701,10 +2063,7 @@ pub async fn get_meta_cloud_manifest(app: &AppHandle) -> MetaManifestResponse {
         return base_manifest_response("", None, false, true, base_err, now);
     }
     let dir = meta_cloud_dir_for_base(app, &base);
-    let _guard = cache_guard(dir.join("manifest")).await;
-    let (manifest, _meta, stale) = read_manifest_cache(&dir, &base, now);
-    let has_cache = manifest.is_some();
-    base_manifest_response(&base, manifest, has_cache, stale, None, now)
+    get_manifest_in_dir(&dir, &base, now).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1770,6 +2129,7 @@ fn apply_manifest_outcome(
                     }
                     let checked = logical_day_key(now);
                     let meta = MetaCacheMeta {
+                        period_label: None,
                         etag: resp_etag,
                         day_key: manifest.day_key.clone(),
                         checked_day: checked.clone(),
@@ -1790,17 +2150,15 @@ fn apply_manifest_outcome(
     }
 }
 
-pub async fn refresh_meta_cloud_manifest(app: &AppHandle) -> MetaManifestResponse {
-    let now = now_unix_secs();
-    let base = match resolve_base_setting(app) {
-        Ok(b) if !b.is_empty() => b,
-        Ok(_) => return base_manifest_response("", None, false, true, None, now),
-        Err(e) => return base_manifest_response("", None, false, true, Some(e), now),
-    };
-    let dir = meta_cloud_dir_for_base(app, &base);
-    let _guard = cache_guard(dir.join("manifest")).await;
+async fn refresh_manifest_in_dir(dir: &Path, base: &str, now: i64) -> MetaManifestResponse {
+    let lock_key = dir.join("manifest");
+    let _refresh = refresh_lock(lock_key.clone()).await;
 
-    let (cached_manifest, cached_meta, _) = read_manifest_cache(&dir, &base, now);
+    let (cached_manifest, cached_meta) = {
+        let _io = io_lock(lock_key.clone()).await;
+        let (manifest, meta, _) = read_manifest_cache(dir, base, now);
+        (manifest, meta)
+    };
     let has_cache = cached_manifest.is_some();
     let etag = if has_cache {
         cached_meta
@@ -1813,13 +2171,26 @@ pub async fn refresh_meta_cloud_manifest(app: &AppHandle) -> MetaManifestRespons
     };
     let url = format!("{base}/v1/manifest.json");
 
+    // HTTP request runs without holding io_lock so concurrent cache reads never stall.
     let fetched = match build_http_client() {
         Ok(client) => {
             http_get_conditional_resilient(&client, &url, etag.as_deref(), has_cache).await
         }
         Err(e) => Err(e),
     };
-    apply_manifest_outcome(&dir, &base, cached_manifest, cached_meta, fetched, now)
+    let _io = io_lock(lock_key).await;
+    apply_manifest_outcome(dir, base, cached_manifest, cached_meta, fetched, now)
+}
+
+pub async fn refresh_meta_cloud_manifest(app: &AppHandle) -> MetaManifestResponse {
+    let now = now_unix_secs();
+    let base = match resolve_base_setting(app) {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => return base_manifest_response("", None, false, true, None, now),
+        Err(e) => return base_manifest_response("", None, false, true, Some(e), now),
+    };
+    let dir = meta_cloud_dir_for_base(app, &base);
+    refresh_manifest_in_dir(&dir, &base, now).await
 }
 
 async fn fetch_slice_http(
@@ -1842,7 +2213,7 @@ fn slice_fallback(
 ) -> MetaSliceResponse {
     match cached {
         Some(mut resp) => {
-            let has_data = resp.decks.is_some() || resp.tiers.is_some();
+            let has_data = resp.decks.is_some();
             resp.error = Some(sanitize_meta_error_message(&if has_data {
                 format!("{prefix}，已回退本地缓存：{detail}")
             } else {
@@ -1856,7 +2227,7 @@ fn slice_fallback(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_slice_outcome(
+fn apply_slice_outcome_with_archetypes(
     cache_dir: &Path,
     base: &str,
     key: &str,
@@ -1866,8 +2237,13 @@ fn apply_slice_outcome(
     expected: Option<&MetaCloudSlice>,
     fetched: Result<HttpBodyOutcome, String>,
     card_db: &CardDb,
+    archetypes: Option<&HashMap<String, String>>,
     now_secs: i64,
 ) -> MetaSliceResponse {
+    let manifest_updated_at = expected.map_or(0, |desc| desc.updated_at);
+    let manifest_tag = manifest_etag
+        .or_else(|| expected.and_then(|desc| desc.etag.as_deref()))
+        .filter(|tag| normalized_etag(tag).is_some());
     match fetched {
         Ok(HttpBodyOutcome::NotModified { etag: resp_etag }) => {
             let Some(mut resp) = cached_resp else {
@@ -1889,10 +2265,23 @@ fn apply_slice_outcome(
             }
             meta.api_base_url = base.to_string();
             meta.day_key = resp.day_key.clone().unwrap_or_default();
+            meta.period_label = resp.period_label.clone();
             meta.checked_day = logical_day_key(now_secs);
             meta.fetched_at = now_secs;
-            if let Some(tag) = resp_etag {
-                meta.etag = Some(tag);
+            // A 304 confirms the cached body. If the header is missing, retain the
+            // validator sent with the request so the next check uses that same body.
+            meta.etag = resp_etag
+                .filter(|tag| normalized_etag(tag).is_some())
+                .or(meta.etag.filter(|tag| normalized_etag(tag).is_some()))
+                .or_else(|| manifest_tag.map(str::to_owned));
+            let etag_mismatch = expected
+                .and_then(|desc| desc.etag.as_deref())
+                .and_then(normalized_etag)
+                .zip(meta.etag.as_deref().and_then(normalized_etag))
+                .is_some_and(|(a, b)| a != b);
+            meta.updated_at = meta.updated_at.max(resp.updated_at.unwrap_or_default());
+            if !etag_mismatch {
+                meta.updated_at = meta.updated_at.max(manifest_updated_at);
             }
             let _ = write_cache_meta(&slice_meta_file(cache_dir, key), &meta);
             let data_fresh = resp
@@ -1901,31 +2290,32 @@ fn apply_slice_outcome(
                 .map(|d| is_cache_day_fresh(d, now_secs))
                 .unwrap_or(false);
             let checked_fresh = is_cache_day_fresh(&meta.checked_day, now_secs);
-            resp.stale = !(data_fresh && checked_fresh);
+            let changed = expected.is_some_and(|desc| manifest_slice_changed(desc, &meta));
+            resp.stale = !(data_fresh && checked_fresh) || changed;
             resp.from_cache = true;
             resp.not_modified = true;
             resp.error = None;
             resp
         }
-        Ok(HttpBodyOutcome::Modified { body, etag: resp_etag }) => {
-            match decode_cloud_slice_raw_with_expected(&body, key, expected, card_db) {
+        Ok(HttpBodyOutcome::Modified {
+            body,
+            etag: resp_etag,
+        }) => {
+            match decode_cloud_slice_raw_with_archetypes(&body, key, expected, card_db, archetypes) {
                 Ok(decoded) => {
                     if let Err(e) = write_atomic(&slice_file(cache_dir, key), body.as_bytes()) {
-                        return slice_fallback(
-                            key,
-                            now_secs,
-                            cached_resp,
-                            "写入本地缓存失败",
-                            &e,
-                        );
+                        return slice_fallback(key, now_secs, cached_resp, "写入本地缓存失败", &e);
                     }
                     let checked = logical_day_key(now_secs);
                     let meta = MetaCacheMeta {
-                        etag: resp_etag.or_else(|| manifest_etag.map(|s| s.to_string())),
+                        period_label: decoded.period_label.clone(),
+                        etag: resp_etag
+                            .filter(|tag| normalized_etag(tag).is_some())
+                            .or_else(|| manifest_tag.map(str::to_owned)),
                         day_key: decoded.day_key.clone(),
                         checked_day: checked.clone(),
                         fetched_at: now_secs,
-                        updated_at: decoded.updated_at,
+                        updated_at: decoded.updated_at.max(manifest_updated_at),
                         source_url: Some(decoded.source_url.clone()),
                         api_base_url: base.to_string(),
                     };
@@ -1940,17 +2330,40 @@ fn apply_slice_outcome(
                         false,
                     )
                 }
-                Err(e) => slice_fallback(
-                    key,
-                    now_secs,
-                    cached_resp,
-                    "云端数据格式异常",
-                    &e,
-                ),
+                Err(e) => slice_fallback(key, now_secs, cached_resp, "云端数据格式异常", &e),
             }
         }
         Err(e) => slice_fallback(key, now_secs, cached_resp, "云端刷新失败", &e),
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn apply_slice_outcome(
+    cache_dir: &Path,
+    base: &str,
+    key: &str,
+    manifest_etag: Option<&str>,
+    cached_meta: Option<MetaCacheMeta>,
+    cached_resp: Option<MetaSliceResponse>,
+    expected: Option<&MetaCloudSlice>,
+    fetched: Result<HttpBodyOutcome, String>,
+    card_db: &CardDb,
+    now_secs: i64,
+) -> MetaSliceResponse {
+    apply_slice_outcome_with_archetypes(
+        cache_dir,
+        base,
+        key,
+        manifest_etag,
+        cached_meta,
+        cached_resp,
+        expected,
+        fetched,
+        card_db,
+        None,
+        now_secs,
+    )
 }
 
 fn apply_slice_to_state(app: &AppHandle, resp: &MetaSliceResponse) {
@@ -1961,15 +2374,58 @@ fn apply_slice_to_state(app: &AppHandle, resp: &MetaSliceResponse) {
         }
         merge_into_meta_catalog(app, &decks.decks);
     }
-    if let Some(tiers) = &resp.tiers {
-        let state = app.state::<AppState>();
-        *state.meta_tiers.lock().unwrap() = tiers.clone();
-    }
 }
 
 fn decorate_slice_response(resp: &mut MetaSliceResponse, base: &str) {
     resp.configured = !base.is_empty();
     resp.base_url = base.to_string();
+}
+
+async fn get_slice_in_dir(
+    dir: &Path,
+    base: &str,
+    key: &str,
+    card_db: &tokio::sync::RwLock<CardDb>,
+    now: i64,
+) -> MetaSliceResponse {
+    let expected_desc = {
+        let _manifest_io = io_lock(dir.join("manifest")).await;
+        match resolve_slice_descriptor_for_dir(dir, base, key, now) {
+            Ok(d) => d,
+            Err(e) => {
+                let mut resp = empty_slice_response(key, now, Some(e));
+                decorate_slice_response(&mut resp, base);
+                return resp;
+            }
+        }
+    };
+    // Acquire and release io_lock(archetypes) independently before card_db / slice io_lock.
+    let archetypes = {
+        let _arch_io = io_lock(dir.join("archetypes")).await;
+        read_archetypes_cache(dir, base).0.map(|p| p.names)
+    };
+    let db_guard = card_db.read().await;
+    let _io = io_lock(dir.join(key.to_ascii_lowercase())).await;
+    let mut resp = match read_cached_slice_with_archetypes(
+        dir,
+        base,
+        key,
+        Some(&expected_desc),
+        &db_guard,
+        archetypes.as_ref(),
+        now,
+    ) {
+        Ok(r) => r,
+        Err(e) => empty_slice_response(
+            key,
+            now,
+            if e == "尚未缓存该分片" { None } else { Some(e) },
+        ),
+    };
+    drop(_io);
+    drop(db_guard);
+    decorate_slice_response(&mut resp, base);
+    resp
 }
 
 pub async fn get_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceResponse {
@@ -1989,35 +2445,9 @@ pub async fn get_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceRespon
         return resp;
     }
     let dir = meta_cloud_dir_for_base(app, &base);
-    let _guard = cache_guard(dir.join(key.to_ascii_lowercase())).await;
-    let expected_desc = match resolve_slice_descriptor_for_dir(&dir, &base, key, now) {
-        Ok(d) => d,
-        Err(e) => {
-            let mut resp = empty_slice_response(key, now, Some(e));
-            decorate_slice_response(&mut resp, &base);
-            return resp;
-        }
-    };
     let db = app.state::<AppState>().card_db.clone();
-    let db_guard = db.read().await;
-    let mut resp = match read_cached_slice(
-        &dir,
-        &base,
-        key,
-        Some(&expected_desc),
-        &db_guard,
-        now,
-    ) {
-        Ok(r) => r,
-        Err(e) => empty_slice_response(
-            key,
-            now,
-            if e == "尚未缓存该分片" { None } else { Some(e) },
-        ),
-    };
-    drop(db_guard);
-    decorate_slice_response(&mut resp, &base);
-    if resp.decks.is_some() || resp.tiers.is_some() {
+    let resp = get_slice_in_dir(&dir, &base, key, &db, now).await;
+    if resp.decks.is_some() {
         apply_slice_to_state(app, &resp);
     }
     resp
@@ -2034,7 +2464,7 @@ fn find_manifest_slice(
 }
 
 /// Resolve the expected slice descriptor from the local manifest first, then from
-/// the six core built-in descriptors. Unknown keys are rejected until a manifest
+/// the twelve built-in descriptors. Unknown keys are rejected until a manifest
 /// explicitly declares them.
 fn resolve_slice_descriptor_for_dir(
     cache_dir: &Path,
@@ -2052,6 +2482,121 @@ fn resolve_slice_descriptor_for_dir(
     Err(format!(
         "未知分片 {key}：本地 manifest 尚未包含该分片，请先拉取包含它的 manifest"
     ))
+}
+
+async fn refresh_slice_in_dir_core(
+    dir: &Path,
+    base: &str,
+    key: &str,
+    card_db: &tokio::sync::RwLock<CardDb>,
+    now: i64,
+) -> MetaSliceResponse {
+    let slice_lock_key = dir.join(key.to_ascii_lowercase());
+    let _refresh = refresh_lock(slice_lock_key.clone()).await;
+
+    // Without a local manifest, the twelve slices still use their built-in
+    // descriptors; unknown keys are rejected until a manifest declares them.
+    let slice_desc = {
+        let _manifest_io = io_lock(dir.join("manifest")).await;
+        match resolve_slice_descriptor_for_dir(dir, base, key, now) {
+            Ok(d) => d,
+            Err(e) => {
+                let mut resp = empty_slice_response(key, now, Some(e));
+                decorate_slice_response(&mut resp, base);
+                return resp;
+            }
+        }
+    };
+    let expected_path = format!("/v1/snapshots/{key}.json");
+    let path = match normalize_slice_path(&slice_desc.path) {
+        Ok(p) if p == expected_path => p,
+        Ok(p) => {
+            drop(_refresh);
+            let mut resp = get_slice_in_dir(dir, base, key, card_db, now).await;
+            resp.error = Some(sanitize_meta_error_message(&format!(
+                "云端 manifest 分片路径非法：{p}"
+            )));
+            return resp;
+        }
+        Err(e) => {
+            drop(_refresh);
+            let mut resp = get_slice_in_dir(dir, base, key, card_db, now).await;
+            resp.error = Some(sanitize_meta_error_message(&format!(
+                "云端 manifest 分片路径非法：{e}"
+            )));
+            return resp;
+        }
+    };
+    let manifest_etag = slice_desc
+        .etag
+        .clone()
+        .filter(|s| normalized_etag(s).is_some());
+
+    // Acquire and release io_lock(archetypes) independently before card_db / slice io_lock.
+    let archetypes_before = {
+        let _arch_io = io_lock(dir.join("archetypes")).await;
+        read_archetypes_cache(dir, base).0.map(|p| p.names)
+    };
+
+    // Short cache read + decode under io_lock, released before the network await.
+    let (cached_meta, cached_resp) = {
+        let guard = card_db.read().await;
+        let _io = io_lock(slice_lock_key.clone()).await;
+        let resp = read_cached_slice_with_archetypes(
+            dir,
+            base,
+            key,
+            Some(&slice_desc),
+            &guard,
+            archetypes_before.as_ref(),
+            now,
+        )
+        .ok();
+        let meta = read_cache_meta(&slice_meta_file(dir, key))
+            .filter(|m| m.api_base_url == base);
+        (meta, resp)
+    };
+    // Only send If-None-Match when we own a locally decodable cached body and
+    // the ETag is stored alongside that body.
+    let etag = if cached_resp.is_some() {
+        cached_meta
+            .as_ref()
+            .filter(|m| m.api_base_url == base)
+            .and_then(|m| m.etag.clone())
+            .filter(|s| normalized_etag(s).is_some())
+    } else {
+        None
+    };
+
+    // HTTP request runs without holding io_lock or card_db lock.
+    let fetched = fetch_slice_http(base, &path, etag.as_deref(), cached_resp.is_some()).await;
+
+    // Re-read local archetypes cleanly before acquiring card_db / slice io_lock.
+    let archetypes_after = {
+        let _arch_io = io_lock(dir.join("archetypes")).await;
+        read_archetypes_cache(dir, base).0.map(|p| p.names)
+    };
+
+    // Short decode/apply + atomic write phase only.
+    let mut resp = {
+        let guard = card_db.read().await;
+        let _io = io_lock(slice_lock_key).await;
+        apply_slice_outcome_with_archetypes(
+            dir,
+            base,
+            key,
+            manifest_etag.as_deref(),
+            cached_meta,
+            cached_resp,
+            Some(&slice_desc),
+            fetched,
+            &guard,
+            archetypes_after.as_ref(),
+            now,
+        )
+    };
+    decorate_slice_response(&mut resp, base);
+    resp
 }
 
 pub async fn refresh_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceResponse {
@@ -2073,84 +2618,9 @@ pub async fn refresh_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceRe
         return resp;
     }
     let dir = meta_cloud_dir_for_base(app, &base);
-    let _guard = cache_guard(dir.join(key.to_ascii_lowercase())).await;
-
-    // Without a local manifest, the six core slices still use their built-in
-    // descriptors; unknown keys are rejected until a manifest declares them.
-    let slice_desc = match resolve_slice_descriptor_for_dir(&dir, &base, key, now) {
-        Ok(d) => d,
-        Err(e) => {
-            let mut resp = empty_slice_response(key, now, Some(e));
-            decorate_slice_response(&mut resp, &base);
-            return resp;
-        }
-    };
-    let expected_path = format!("/v1/snapshots/{key}.json");
-    let path = match normalize_slice_path(&slice_desc.path) {
-        Ok(p) if p == expected_path => p,
-        Ok(p) => {
-            drop(_guard);
-            let mut resp = get_meta_cloud_slice(app, key).await;
-            resp.error = Some(sanitize_meta_error_message(&format!(
-                "云端 manifest 分片路径非法：{p}"
-            )));
-            return resp;
-        }
-        Err(e) => {
-            drop(_guard);
-            let mut resp = get_meta_cloud_slice(app, key).await;
-            resp.error = Some(sanitize_meta_error_message(&format!(
-                "云端 manifest 分片路径非法：{e}"
-            )));
-            return resp;
-        }
-    };
-    let manifest_etag = slice_desc
-        .etag
-        .clone()
-        .filter(|s| !s.trim().is_empty());
-
     let db = app.state::<AppState>().card_db.clone();
-    // Short cache read + decode, never across the network await.
-    let (cached_meta, cached_resp) = {
-        let guard = db.read().await;
-        let resp = read_cached_slice(&dir, &base, key, Some(&slice_desc), &guard, now).ok();
-        let meta = read_cache_meta(&slice_meta_file(&dir, key))
-            .filter(|m| m.api_base_url == base);
-        (meta, resp)
-    };
-    // Only send If-None-Match when we own a locally decodable cached body and
-    // the ETag is stored alongside that body.
-    let etag = if cached_resp.is_some() {
-        cached_meta
-            .as_ref()
-            .filter(|m| m.api_base_url == base)
-            .and_then(|m| m.etag.clone())
-            .filter(|s| !s.trim().is_empty())
-    } else {
-        None
-    };
-
-    let fetched = fetch_slice_http(&base, &path, etag.as_deref(), cached_resp.is_some()).await;
-
-    // Short decode/apply phase only; the HTTP await above does not hold the lock.
-    let mut resp = {
-        let guard = db.read().await;
-        apply_slice_outcome(
-            &dir,
-            &base,
-            key,
-            manifest_etag.as_deref(),
-            cached_meta,
-            cached_resp,
-            Some(&slice_desc),
-            fetched,
-            &guard,
-            now,
-        )
-    };
-    decorate_slice_response(&mut resp, &base);
-    if resp.decks.is_some() || resp.tiers.is_some() {
+    let resp = refresh_slice_in_dir_core(&dir, &base, key, &db, now).await;
+    if resp.decks.is_some() {
         apply_slice_to_state(app, &resp);
     }
     resp
@@ -2167,35 +2637,54 @@ async fn refresh_slice_in_dir(
     card_db: &CardDb,
     now_secs: i64,
 ) -> MetaSliceResponse {
+    let slice_lock_key = cache_dir.join(key.to_ascii_lowercase());
+    let _refresh = refresh_lock(slice_lock_key.clone()).await;
     let resolved_expected: MetaCloudSlice = match expected {
         Some(d) => d.clone(),
-        None => match resolve_slice_descriptor_for_dir(cache_dir, base, key, now_secs) {
-            Ok(d) => d,
-            Err(e) => return empty_slice_response(key, now_secs, Some(e)),
-        },
+        None => {
+            let _manifest_io = io_lock(cache_dir.join("manifest")).await;
+            match resolve_slice_descriptor_for_dir(cache_dir, base, key, now_secs) {
+                Ok(d) => d,
+                Err(e) => return empty_slice_response(key, now_secs, Some(e)),
+            }
+        }
     };
-    let cached_meta =
-        read_cache_meta(&slice_meta_file(cache_dir, key)).filter(|m| m.api_base_url == base);
-    let cached_resp = read_cached_slice(
-        cache_dir,
-        base,
-        key,
-        Some(&resolved_expected),
-        card_db,
-        now_secs,
-    )
-    .ok();
+    let archetypes_before = {
+        let _arch_io = io_lock(cache_dir.join("archetypes")).await;
+        read_archetypes_cache(cache_dir, base).0.map(|p| p.names)
+    };
+    let (cached_meta, cached_resp) = {
+        let _io = io_lock(slice_lock_key.clone()).await;
+        let meta =
+            read_cache_meta(&slice_meta_file(cache_dir, key)).filter(|m| m.api_base_url == base);
+        let resp = read_cached_slice_with_archetypes(
+            cache_dir,
+            base,
+            key,
+            Some(&resolved_expected),
+            card_db,
+            archetypes_before.as_ref(),
+            now_secs,
+        )
+        .ok();
+        (meta, resp)
+    };
     let etag = if cached_resp.is_some() {
         cached_meta
             .as_ref()
             .and_then(|m| m.etag.clone())
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| normalized_etag(s).is_some())
     } else {
         None
     };
     let fetched =
         fetch_slice_http(base, path, etag.as_deref(), cached_resp.is_some()).await;
-    apply_slice_outcome(
+    let archetypes_after = {
+        let _arch_io = io_lock(cache_dir.join("archetypes")).await;
+        read_archetypes_cache(cache_dir, base).0.map(|p| p.names)
+    };
+    let _io = io_lock(slice_lock_key).await;
+    apply_slice_outcome_with_archetypes(
         cache_dir,
         base,
         key,
@@ -2205,6 +2694,7 @@ async fn refresh_slice_in_dir(
         Some(&resolved_expected),
         fetched,
         card_db,
+        archetypes_after.as_ref(),
         now_secs,
     )
 }
@@ -2506,10 +2996,10 @@ mod tests {
         serde_json::json!({
             "schemaVersion": 1,
             "kind": "decks",
-            "key": "standard_d5l_3d_decks",
+            "key": "standard_d5l_patch_decks",
             "format": 2,
-            "rank": "d5l",
-            "period": "3d",
+            "rank": "diamond_to_legend",
+            "period": "current_patch",
             "sourceUrl": "https://www.hsguru.com/decks?format=2",
             "dayKey": day_key,
             "updatedAt": 1_700_000_000_i64,
@@ -2537,39 +3027,6 @@ mod tests {
         .to_string()
     }
 
-    fn sample_meta_slice(day_key: &str) -> String {
-        serde_json::json!({
-            "schemaVersion": 1,
-            "kind": "meta",
-            "key": "standard_d5l_3d_meta",
-            "format": 2,
-            "rank": "d5l",
-            "period": "3d",
-            "sourceUrl": "https://www.hsguru.com/meta?format=2",
-            "dayKey": day_key,
-            "updatedAt": 1_700_000_100_i64,
-            "items": [
-                {
-                    "rawName": "Elemental Mage",
-                    "heroClass": "MAGE",
-                    "tier": "Tier 1",
-                    "winrate": 56.8,
-                    "popularity": 9.4,
-                    "games": 18420,
-                    "archetypeUrl": "https://www.hsguru.com/decks?format=2&archetype=Elemental+Mage"
-                },
-                {
-                    "rawName": "Rainbow Death Knight",
-                    "heroClass": "DEATHKNIGHT",
-                    "winrate": 52.1,
-                    "popularity": 11.2,
-                    "games": 22100
-                }
-            ]
-        })
-        .to_string()
-    }
-
     fn test_cache_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "hearthlens-meta-cloud-{}-{}",
@@ -2585,15 +3042,25 @@ mod tests {
         let (base,_)=spawn_http_server("HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",None);
         let resp = build_http_client().unwrap().get(base).send().await.unwrap();
         assert_eq!(resp.status(), 302);
-        let lock = cache_guard("a".into()).await;
-        let _other = cache_guard("b".into()).await;
+        let rlock = refresh_lock("a".into()).await;
+        let _rother = refresh_lock("b".into()).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), cache_guard("a".into()))
+            tokio::time::timeout(Duration::from_millis(10), refresh_lock("a".into()))
                 .await
                 .is_err()
         );
-        drop(lock);
-        let _again = cache_guard("a".into()).await;
+        // io_lock is independent of refresh_lock on the same key.
+        let ilock = io_lock("a".into()).await;
+        let _iother = io_lock("b".into()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), io_lock("a".into()))
+                .await
+                .is_err()
+        );
+        drop(ilock);
+        let _iagain = io_lock("a".into()).await;
+        drop(rlock);
+        let _ragain = refresh_lock("a".into()).await;
     }
 
     fn spawn_http_server(
@@ -2661,6 +3128,7 @@ mod tests {
             format,
             rank: rank.to_string(),
             period: period.to_string(),
+            period_label: None,
             count: 1,
             updated_at: 1_700_000_000,
             etag: Some("\"manifest-etag\"".to_string()),
@@ -2686,7 +3154,7 @@ mod tests {
     fn default_and_env_resolution_never_locked_by_legacy_settings() {
         assert_eq!(
             DEFAULT_META_API_BASE_URL,
-            "https://hearthlens-data.952716224.workers.dev"
+            "https://data.hearthlens.cn"
         );
         assert_eq!(
             resolve_meta_api_base_url_with_env("", None).unwrap(),
@@ -2778,7 +3246,7 @@ mod tests {
     #[test]
     fn slice_key_and_path_whitelist_rejects_traversal() {
         for ok in [
-            "/v1/snapshots/standard_d5l_3d_decks.json",
+            "/v1/snapshots/standard_d5l_patch_decks.json",
             "v1/snapshots/wild_d5l_3d_meta.json",
         ] {
             assert!(normalize_slice_path(ok).is_ok(), "must allow {ok}");
@@ -2793,22 +3261,111 @@ mod tests {
         ] {
             assert!(normalize_slice_path(bad).is_err(), "must reject {bad:?}");
         }
-        assert!(validate_slice_key("standard_d5l_3d_decks").is_ok());
+        assert!(validate_slice_key("standard_d5l_patch_decks").is_ok());
         assert!(validate_slice_key("../evil").is_err());
         assert!(validate_slice_key("a/b").is_err());
     }
 
     #[test]
-    fn cloud_deck_and_tier_slices_decode_locally() {
+    fn deck_manifest_ignores_retired_entries_and_defaults_to_twelve_slices() {
+        let mut body = serde_json::json!({
+            "schemaVersion": 1, "source": "hsguru", "dayKey": "2026-12-24",
+            "updatedAt": 123, "slices": [{"kind": "meta", "key": "../retired"}]
+        });
+        let slices = parse_manifest_body(&body.to_string()).unwrap().slices;
+        assert_eq!(slices.len(), 12);
+        for (mode, format) in [("standard", 2), ("wild", 1)] {
+            for (rank, code) in [
+                ("all", "all"),
+                ("diamond_to_legend", "d5l"),
+                ("top_legend", "top1k"),
+            ] {
+                for (period, range) in [("past_day", "1d"), ("current_patch", "patch")] {
+                    let key = format!("{mode}_{code}_{range}_decks");
+                    let s = slices.iter().find(|s| s.key == key).unwrap();
+                    assert_eq!(s.kind, "decks");
+                    assert_eq!(s.format, format);
+                    assert_eq!(s.rank, rank);
+                    assert_eq!(s.period, period);
+                    assert_eq!(s.path, format!("/v1/snapshots/{key}.json"));
+                }
+            }
+        }
+        let mut patch = default_slice("standard_d5l_patch_decks");
+        patch.period_label = Some("37.2.2".into());
+        body["slices"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(patch));
+        let mixed = parse_manifest_body(&body.to_string()).unwrap();
+        assert_eq!(mixed.slices.len(), 1);
+        assert_eq!(mixed.slices[0].period_label.as_deref(), Some("37.2.2"));
+    }
+
+    #[test]
+    fn empty_decks_preserve_patch_labels_through_network_and_cache() {
+        let dir = test_cache_dir("patch-label");
+        let db = CardDb::new(dir.join("cards"), "zhCN");
+        let base = "https://example.com";
+        let key = "standard_d5l_patch_decks";
+        let mut expected = default_slice(key);
+        expected.period_label = Some("manifest".into());
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&sample_decks_slice("2026-12-24")).unwrap();
+        raw["items"] = serde_json::json!([]);
+        let fallback =
+            decode_cloud_slice_raw_with_expected(&raw.to_string(), key, Some(&expected), &db).unwrap();
+        assert_eq!(fallback.period_label.as_deref(), Some("manifest"));
+        raw["periodLabel"] = serde_json::json!("37.2.2");
+        let response = apply_slice_outcome(
+            &dir,
+            base,
+            key,
+            None,
+            None,
+            None,
+            Some(&expected),
+            Ok(HttpBodyOutcome::Modified {
+                body: raw.to_string(),
+                etag: None,
+            }),
+            &db,
+            123,
+        );
+        assert_eq!(response.period_label.as_deref(), Some("37.2.2"));
+        assert!(response.error.is_none());
+        assert!(response.decks.unwrap().decks.is_empty());
+        assert_eq!(
+            read_cache_meta(&slice_meta_file(&dir, key))
+                .unwrap()
+                .period_label
+                .as_deref(),
+            Some("37.2.2")
+        );
+        let cached = read_cached_slice(&dir, base, key, None, &db, 123).unwrap();
+        assert_eq!(serde_json::json!(cached)["periodLabel"], "37.2.2");
+        assert!(serde_json::from_str::<MetaCacheMeta>("{}")
+            .unwrap()
+            .period_label
+            .is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cloud_decks_decode_locally_and_retired_slices_are_rejected() {
         let db = CardDb::new(test_cache_dir("decode"), "zhCN");
-        let decks = decode_cloud_slice_raw("", "standard_d5l_3d_decks", &db);
+        let decks = decode_cloud_slice_raw("", "standard_d5l_patch_decks", &db);
         assert!(decks.is_err());
 
         let raw = sample_decks_slice("2026-12-24");
-        let decoded = decode_cloud_slice_raw(&raw, "standard_d5l_3d_decks", &db).unwrap();
+        let decoded = decode_cloud_slice_raw(&raw, "standard_d5l_patch_decks", &db).unwrap();
         assert_eq!(decoded.kind, "decks");
         let snap = decoded.decks.unwrap();
-        assert_eq!(snap.decks.len(), 1, "invalid deck code must be filtered out");
+        assert_eq!(
+            snap.decks.len(),
+            1,
+            "invalid deck code must be filtered out"
+        );
         let d = &snap.decks[0];
         assert_eq!(d.name_zh, "元素法师");
         assert_eq!(d.hero_class, "MAGE");
@@ -2818,64 +3375,131 @@ mod tests {
         assert_eq!(d.mana_curve[4], 2);
         assert_eq!(d.hsguru_deck_id.as_deref(), Some("43673340"));
 
-        let meta = decode_cloud_slice_raw(
-            &sample_meta_slice("2026-12-24"),
-            "standard_d5l_3d_meta",
-            &db,
-        )
-        .unwrap();
-        let tiers = meta.tiers.unwrap();
-        assert_eq!(tiers.format, 2);
-        assert_eq!(tiers.archetypes.len(), 2);
-        assert_eq!(tiers.archetypes[0].name_zh, "元素法师");
-        assert_eq!(tiers.archetypes[0].hero_class, "MAGE");
-        assert_eq!(tiers.archetypes[0].tier, "T1");
-        assert_eq!(tiers.archetypes[1].name_zh, "彩虹死亡骑士");
-        assert_eq!(tiers.archetypes[1].hero_class, "DEATHKNIGHT");
-        assert_eq!(tiers.archetypes[1].tier, "T2");
+        let mut retired: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        retired["kind"] = serde_json::json!("meta");
+        retired["key"] = serde_json::json!("standard_d5l_3d_meta");
+        assert!(decode_cloud_slice_raw(&retired.to_string(), "standard_d5l_3d_meta", &db).is_err());
 
         // Strict schema validation rejects sparse / mismatched payloads.
-        assert!(decode_cloud_slice_raw("{\"schemaVersion\":1}", "standard_d5l_3d_decks", &db).is_err());
+        assert!(
+            decode_cloud_slice_raw("{\"schemaVersion\":1}", "standard_d5l_patch_decks", &db).is_err()
+        );
         let mut all_bad = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
-        all_bad["items"] = serde_json::json!([{ "deckCode": "INVALID_1" }, { "deckCode": "INVALID_2" }]);
-        assert!(decode_cloud_slice_raw(
-            &all_bad.to_string(),
-            "standard_d5l_3d_decks",
-            &db
-        )
-        .is_err());
+        all_bad["items"] =
+            serde_json::json!([{ "deckCode": "INVALID_1" }, { "deckCode": "INVALID_2" }]);
+        assert!(decode_cloud_slice_raw(&all_bad.to_string(), "standard_d5l_patch_decks", &db).is_err());
+        let mut malicious_key: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        malicious_key["key"] = serde_json::json!("ERR_DATA.HEARTHLENS.CN");
+        let error = decode_cloud_slice_raw(&malicious_key.to_string(), "standard_d5l_patch_decks", &db)
+            .err()
+            .unwrap();
+        assert_eq!(error, "云端分片 key 与请求不匹配");
+
         let mut wrong_key = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
         wrong_key["key"] = serde_json::json!("standard_top1k_3d_decks");
-        assert!(decode_cloud_slice_raw(
-            &wrong_key.to_string(),
-            "standard_d5l_3d_decks",
-            &db
-        )
-        .is_err());
+        assert!(
+            decode_cloud_slice_raw(&wrong_key.to_string(), "standard_d5l_patch_decks", &db).is_err()
+        );
         let mut wrong_kind = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
         wrong_kind["kind"] = serde_json::json!("meta");
-        assert!(decode_cloud_slice_raw(
-            &wrong_kind.to_string(),
-            "standard_d5l_3d_decks",
-            &db
-        )
-        .is_err());
+        assert!(
+            decode_cloud_slice_raw(&wrong_kind.to_string(), "standard_d5l_patch_decks", &db).is_err()
+        );
         let mut empty_items = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
         empty_items["items"] = serde_json::json!([]);
-        let empty_decoded = decode_cloud_slice_raw(
-            &empty_items.to_string(),
-            "standard_d5l_3d_decks",
-            &db,
-        )
-        .unwrap();
+        let empty_decoded =
+            decode_cloud_slice_raw(&empty_items.to_string(), "standard_d5l_patch_decks", &db).unwrap();
         assert_eq!(empty_decoded.decks.unwrap().decks.len(), 0);
+    }
+
+    #[test]
+    fn etags_ignore_weak_prefix_quotes_and_padding_but_keep_case() {
+        for raw in ["Tag", " \"Tag\" ", "W/\"Tag\"", " w/ \"Tag\" "] {
+            assert_eq!(normalized_etag(raw), Some("Tag"));
+        }
+        for empty in ["", "  ", "W/\"\"", "w/ "] {
+            assert_eq!(normalized_etag(empty), None);
+        }
+        let mut desc = default_slice("standard_d5l_patch_decks");
+        let meta = MetaCacheMeta {
+            etag: Some("W/\"Tag\"".into()),
+            ..Default::default()
+        };
+        for raw in ["", " w/\"Tag\" ", "Tag"] {
+            desc.etag = Some(raw.into());
+            assert!(!manifest_slice_changed(&desc, &meta));
+        }
+        desc.etag = Some("tag".into());
+        assert!(manifest_slice_changed(&desc, &meta));
+        assert!(!manifest_slice_changed(&desc, &MetaCacheMeta::default()));
+    }
+
+    #[tokio::test]
+    async fn same_day_manifest_changes_revalidate_and_persist_200_and_304() {
+        let dir = test_cache_dir("same-day");
+        let db = CardDb::new(dir.join("cards"), "zhCN");
+        let key = "standard_d5l_patch_decks";
+        let mut desc = default_slice(key);
+        let now = 1_700_000_000;
+        let day = logical_day_key(now);
+        let body = sample_decks_slice(&day);
+        let newer = body.replace("Elemental Mage", "Frost Mage");
+        let (base, seen) = spawn_http_sequence(vec![
+                http_ok_json(&body, Some("\"v1\"")),
+                http_ok_json(&newer, Some("W/\"v2\"")),
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ]);
+        let read = |d: &MetaCloudSlice| read_cached_slice(&dir, &base, key, Some(d), &db, now).unwrap();
+        desc.etag = Some("v1".into());
+        desc.updated_at = now;
+        let first =
+            refresh_slice_in_dir(&dir, &base, key, &desc.path, None, Some(&desc), &db, now).await;
+        assert!(!first.stale && first.error.is_none());
+        assert!(!read(&desc).stale);
+
+        desc.etag = Some("v2".into());
+        assert!(read(&desc).stale, "same-day ETag change");
+        let changed =
+            refresh_slice_in_dir(&dir, &base, key, &desc.path, None, Some(&desc), &db, now).await;
+        assert!(!changed.stale && !changed.not_modified && changed.error.is_none());
+        assert_eq!(changed.decks.unwrap().decks[0].raw_name, "Frost Mage");
+        assert!(!read(&desc).stale);
+
+        for increment in [1, 2] {
+            desc.updated_at = now + increment;
+            assert!(read(&desc).stale, "same-day timestamp change");
+            let checked = refresh_slice_in_dir(
+                &dir,
+                &base,
+                key,
+                &desc.path,
+                None,
+                Some(&desc),
+                &db,
+                now + increment,
+            )
+            .await;
+            assert!(checked.not_modified && !checked.stale && checked.error.is_none());
+            let meta = read_cache_meta(&slice_meta_file(&dir, key)).unwrap();
+            assert_eq!(meta.etag.as_deref(), Some("\"v2\""));
+            assert_eq!(meta.updated_at, desc.updated_at);
+            assert_eq!(meta.checked_day, day);
+            assert!(!read(&desc).stale);
+        }
+        let requests = seen.lock().unwrap();
+        assert!(!requests[0].contains("if-none-match"));
+        assert!(requests[1].contains("if-none-match: \"v1\""));
+        assert!(requests[2].contains("if-none-match: w/\"v2\""));
+        assert!(requests[3].contains("if-none-match: \"v2\""));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
     async fn slice_refresh_handles_etag_304_and_keeps_data_day_stale() {
         let cache_dir = test_cache_dir("etag304");
         let db = CardDb::new(cache_dir.join("cards"), "zhCN");
-        let key = "standard_d5l_3d_decks";
+        let key = "standard_d5l_patch_decks";
         let old_day = "2026-12-23";
         let (base, saw_etag) = spawn_http_server(
             "HTTP/1.1 304 Not Modified\r\nETag: \"etag-v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -2885,6 +3509,7 @@ mod tests {
         write_cache_meta(
             &slice_meta_file(&cache_dir, key),
             &MetaCacheMeta {
+                period_label: None,
                 etag: Some("\"etag-v1\"".to_string()),
                 day_key: old_day.to_string(),
                 checked_day: old_day.to_string(),
@@ -2903,7 +3528,7 @@ mod tests {
             &cache_dir,
             &base,
             key,
-            "/v1/snapshots/standard_d5l_3d_decks.json",
+            "/v1/snapshots/standard_d5l_patch_decks.json",
             None,
             None,
             &db,
@@ -2930,7 +3555,7 @@ mod tests {
     async fn slice_refresh_falls_back_to_existing_cache_when_offline() {
         let cache_dir = test_cache_dir("offline");
         let db = CardDb::new(cache_dir.join("cards"), "zhCN");
-        let key = "standard_d5l_3d_decks";
+        let key = "standard_d5l_patch_decks";
         let old_day = "2026-12-23";
 
         // Bind then drop to obtain a definitely closed local port.
@@ -2943,6 +3568,7 @@ mod tests {
         write_cache_meta(
             &slice_meta_file(&cache_dir, key),
             &MetaCacheMeta {
+                period_label: None,
                 etag: Some("\"etag-v1\"".to_string()),
                 day_key: old_day.to_string(),
                 checked_day: old_day.to_string(),
@@ -2961,7 +3587,7 @@ mod tests {
             &cache_dir,
             &base,
             key,
-            "/v1/snapshots/standard_d5l_3d_decks.json",
+            "/v1/snapshots/standard_d5l_patch_decks.json",
             None,
             None,
             &db,
@@ -2982,7 +3608,7 @@ mod tests {
     async fn cold_cache_never_sends_manifest_etag_and_retries_304_unconditionally() {
         let cache_dir = test_cache_dir("cold304");
         let db = CardDb::new(cache_dir.join("cards"), "zhCN");
-        let key = "standard_d5l_3d_decks";
+        let key = "standard_d5l_patch_decks";
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T09:00:00+08:00")
             .unwrap()
             .timestamp();
@@ -2992,12 +3618,12 @@ mod tests {
             "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ok,
         ]);
-        let desc = descriptor_for(key, "decks", 2, "d5l", "3d");
+        let desc = descriptor_for(key, "decks", 2, "diamond_to_legend", "current_patch");
         let resp = refresh_slice_in_dir(
             &cache_dir,
             &base,
             key,
-            "/v1/snapshots/standard_d5l_3d_decks.json",
+            "/v1/snapshots/standard_d5l_patch_decks.json",
             Some("\"manifest-etag\""),
             Some(&desc),
             &db,
@@ -3025,7 +3651,7 @@ mod tests {
     async fn abnormal_slice_responses_do_not_overwrite_good_cache() {
         let cache_dir = test_cache_dir("abnormal");
         let db = CardDb::new(cache_dir.join("cards"), "zhCN");
-        let key = "standard_d5l_3d_decks";
+        let key = "standard_d5l_patch_decks";
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T09:00:00+08:00")
             .unwrap()
             .timestamp();
@@ -3062,6 +3688,7 @@ mod tests {
         write_cache_meta(
             &slice_meta_file(&cache_dir, key),
             &MetaCacheMeta {
+                period_label: None,
                 etag: Some("\"good-etag\"".to_string()),
                 day_key: "2026-12-24".to_string(),
                 checked_day: "2026-12-24".to_string(),
@@ -3078,7 +3705,7 @@ mod tests {
                 &cache_dir,
                 &base,
                 key,
-                "/v1/snapshots/standard_d5l_3d_decks.json",
+                "/v1/snapshots/standard_d5l_patch_decks.json",
                 None,
                 None,
                 &db,
@@ -3107,7 +3734,7 @@ mod tests {
     async fn old_data_day_response_is_marked_stale() {
         let cache_dir = test_cache_dir("oldday");
         let db = CardDb::new(cache_dir.join("cards"), "zhCN");
-        let key = "standard_d5l_3d_decks";
+        let key = "standard_d5l_patch_decks";
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T09:00:00+08:00")
             .unwrap()
             .timestamp();
@@ -3118,7 +3745,7 @@ mod tests {
             &cache_dir,
             &base,
             key,
-            "/v1/snapshots/standard_d5l_3d_decks.json",
+            "/v1/snapshots/standard_d5l_patch_decks.json",
             None,
             None,
             &db,
@@ -3151,23 +3778,23 @@ mod tests {
             "updatedAt": 1_700_000_200_i64,
             "slices": [
                 {
-                    "key": "standard_d5l_3d_decks",
+                    "key": "standard_d5l_patch_decks",
                     "kind": "decks",
                     "format": 2,
-                    "rank": "d5l",
-                    "period": "3d",
+                    "rank": "diamond_to_legend",
+                    "period": "current_patch",
                     "count": 30,
                     "updatedAt": 1_700_000_000_i64,
                     "etag": "\"etag-v1\"",
-                    "path": "/v1/snapshots/standard_d5l_3d_decks.json"
+                    "path": "/v1/snapshots/standard_d5l_patch_decks.json"
                 }
             ]
         })
         .to_string();
         let manifest = parse_manifest_body(&body).unwrap();
         assert_eq!(manifest.slices.len(), 1);
-        assert_eq!(manifest.slices[0].key, "standard_d5l_3d_decks");
-        assert_eq!(manifest.slices[0].path, "/v1/snapshots/standard_d5l_3d_decks.json");
+        assert_eq!(manifest.slices[0].key, "standard_d5l_patch_decks");
+        assert_eq!(manifest.slices[0].path, "/v1/snapshots/standard_d5l_patch_decks.json");
 
         // `{}` / missing slices / mismatched path are rejected strictly.
         assert!(parse_manifest_body("{}").is_err());
@@ -3179,6 +3806,7 @@ mod tests {
         let json = serde_json::to_vec(&manifest).unwrap();
         write_atomic(&manifest_file(&cache_dir), &json).unwrap();
         let meta = MetaCacheMeta {
+            period_label: None,
             etag: Some("\"manifest-v1\"".to_string()),
             day_key: "2026-12-24".to_string(),
             checked_day: "2026-12-24".to_string(),
@@ -3219,7 +3847,7 @@ mod tests {
             .unwrap()
             .timestamp();
         let db = CardDb::new(root.join("cards"), "zhCN");
-        let key = "standard_d5l_3d_decks";
+        let key = "standard_d5l_patch_decks";
 
         let dir_a = meta_cloud_cache_subdir(&root, "https://meta-a.example.com");
         let dir_b = meta_cloud_cache_subdir(&root, "https://meta-b.example.com");
@@ -3234,6 +3862,7 @@ mod tests {
         write_cache_meta(
             &slice_meta_file(&dir_a, key),
             &MetaCacheMeta {
+                period_label: None,
                 etag: Some("\"etag-from-a\"".to_string()),
                 day_key: "2026-12-24".to_string(),
                 checked_day: "2026-12-24".to_string(),
@@ -3278,7 +3907,7 @@ mod tests {
             &dir_b_actual,
             &base_b,
             key,
-            "/v1/snapshots/standard_d5l_3d_decks.json",
+            "/v1/snapshots/standard_d5l_patch_decks.json",
             Some("\"etag-from-a\""),
             None,
             &db,
@@ -3305,7 +3934,7 @@ mod tests {
     async fn slice_descriptor_mismatch_without_manifest_is_rejected_and_preserves_cache() {
         let cache_dir = test_cache_dir("descriptor-mismatch");
         let db = CardDb::new(cache_dir.join("cards"), "zhCN");
-        let key = "standard_d5l_3d_decks";
+        let key = "standard_d5l_patch_decks";
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T09:00:00+08:00")
             .unwrap()
             .timestamp();
@@ -3326,6 +3955,7 @@ mod tests {
         write_cache_meta(
             &slice_meta_file(&cache_dir, key),
             &MetaCacheMeta {
+                period_label: None,
                 etag: Some("\"good-etag\"".to_string()),
                 day_key: "2026-12-24".to_string(),
                 checked_day: "2026-12-24".to_string(),
@@ -3337,13 +3967,13 @@ mod tests {
         )
         .unwrap();
 
-        // No local manifest: the built-in descriptor for standard_d5l_3d_decks must be used.
+        // No local manifest: the built-in descriptor for standard_d5l_patch_decks must be used.
         for _ in 0..2 {
             let resp = refresh_slice_in_dir(
                 &cache_dir,
                 &base,
                 key,
-                "/v1/snapshots/standard_d5l_3d_decks.json",
+                "/v1/snapshots/standard_d5l_patch_decks.json",
                 None,
                 None,
                 &db,
@@ -3375,14 +4005,14 @@ mod tests {
         let expected = resolve_slice_descriptor_for_dir(
             &cache_dir,
             base,
-            "standard_d5l_3d_decks",
+            "standard_d5l_patch_decks",
             now,
         )
         .unwrap();
         assert_eq!(expected.kind, "decks");
         assert_eq!(expected.format, 2);
-        assert_eq!(expected.rank, "d5l");
-        assert_eq!(expected.period, "3d");
+        assert_eq!(expected.rank, "diamond_to_legend");
+        assert_eq!(expected.period, "current_patch");
         assert!(resolve_slice_descriptor_for_dir(
             &cache_dir,
             base,
@@ -3397,7 +4027,7 @@ mod tests {
     fn cached_slice_descriptor_mismatch_is_rejected() {
         let cache_dir = test_cache_dir("cached-mismatch");
         let db = CardDb::new(cache_dir.join("cards"), "zhCN");
-        let key = "standard_d5l_3d_decks";
+        let key = "standard_d5l_patch_decks";
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T09:00:00+08:00")
             .unwrap()
             .timestamp();
@@ -3408,6 +4038,7 @@ mod tests {
         write_cache_meta(
             &slice_meta_file(&cache_dir, key),
             &MetaCacheMeta {
+                period_label: None,
                 etag: Some("\"cached\"".to_string()),
                 day_key: "2026-12-24".to_string(),
                 checked_day: "2026-12-24".to_string(),
@@ -3529,6 +4160,14 @@ mod tests {
 
     #[test]
     fn meta_error_sanitizer_strips_urls_domains_and_hosts() {
+        assert_eq!(
+            sanitize_meta_error_message("ERR_DATA.HEARTHLENS.CN 37.2.2"),
+            "ERR_云端数据服务 37.2.2"
+        );
+        assert_eq!(
+            sanitize_meta_error_message("ERR_WoRkErS.DeV_x 127.0.0.1"),
+            "ERR_云端数据服务_x 云端数据服务"
+        );
         let raw = format!(
             "网络请求失败: error sending request for url ({} /v1/manifest.json): connection failed",
             DEFAULT_META_API_BASE_URL
@@ -3536,6 +4175,7 @@ mod tests {
         let clean = sanitize_meta_error_message(&raw);
         for forbidden in [
             DEFAULT_META_API_BASE_URL,
+            "data.hearthlens.cn",
             "workers.dev",
             "hearthlens-data",
             "https://",
@@ -3558,6 +4198,7 @@ mod tests {
         assert!(msg.contains("HTTP 502"), "{msg}");
         for forbidden in [
             DEFAULT_META_API_BASE_URL,
+            "data.hearthlens.cn",
             "workers.dev",
             "hearthlens-data",
             "https://",
@@ -3578,27 +4219,38 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("HTTP 502"), "{err}");
-        for forbidden in [DEFAULT_META_API_BASE_URL, "workers.dev", "hearthlens-data", "https://", "http://"] {
+        for forbidden in [DEFAULT_META_API_BASE_URL, "data.hearthlens.cn", "workers.dev", "hearthlens-data", "https://", "http://"] {
             assert!(!err.contains(forbidden), "leaked {forbidden}: {err}");
         }
 
         // Connection failure -> classified friendly message, no URL even if reqwest embeds one.
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(120))
+        let connect_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
             .build()
             .unwrap();
-        let connect_err = client
-            .get(format!("{DEFAULT_META_API_BASE_URL}/v1/manifest.json"))
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let connect_err = connect_client
+            .get(format!("http://127.0.0.1:{closed_port}/v1/manifest.json"))
             .send()
             .await
             .unwrap_err();
+        assert!(connect_err.is_connect(), "expected connect error: {connect_err}");
         let connect_msg = sanitize_meta_error_message(&classify_meta_request_error(&connect_err));
-        assert!(!connect_msg.is_empty());
-        for forbidden in [DEFAULT_META_API_BASE_URL, "workers.dev", "hearthlens-data", "https://", "http://"] {
+        assert!(connect_msg.contains("无法连接"), "{connect_msg}");
+        for forbidden in [DEFAULT_META_API_BASE_URL, "data.hearthlens.cn", "workers.dev", "hearthlens-data", "127.0.0.1", "https://", "http://"] {
             assert!(!connect_msg.contains(forbidden), "leaked {forbidden}: {connect_msg}");
         }
 
         // Timeout against a local listener that accepts but never answers.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_millis(120))
+            .build()
+            .unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let _hold = std::thread::spawn(move || {
@@ -3614,7 +4266,7 @@ mod tests {
         assert!(timeout_err.is_timeout(), "expected timeout error");
         let timeout_msg = sanitize_meta_error_message(&classify_meta_request_error(&timeout_err));
         assert!(timeout_msg.contains("超时"), "{timeout_msg}");
-        for forbidden in [DEFAULT_META_API_BASE_URL, "workers.dev", "hearthlens-data", "https://", "http://"] {
+        for forbidden in [DEFAULT_META_API_BASE_URL, "data.hearthlens.cn", "workers.dev", "hearthlens-data", "https://", "http://"] {
             assert!(!timeout_msg.contains(forbidden), "leaked {forbidden}: {timeout_msg}");
         }
     }
@@ -3629,12 +4281,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hearthlens-meta-err-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let now = now_unix_secs();
-        let fetched = fetch_slice_http(&base, "/v1/snapshots/standard_d5l_3d_decks.json", None, false).await;
+        let fetched = fetch_slice_http(&base, "/v1/snapshots/standard_d5l_patch_decks.json", None, false).await;
         let db = CardDb::new("target/test_meta_err".into(), "zhCN");
         let resp = apply_slice_outcome(
             &dir,
             &base,
-            "standard_d5l_3d_decks",
+            "standard_d5l_patch_decks",
             None,
             None,
             None,
@@ -3645,10 +4297,525 @@ mod tests {
         );
         let err = resp.error.unwrap_or_default();
         assert!(err.contains("HTTP 502"), "{err}");
-        for forbidden in [DEFAULT_META_API_BASE_URL, "workers.dev", "hearthlens-data", "https://", "http://"] {
+        for forbidden in [DEFAULT_META_API_BASE_URL, "data.hearthlens.cn", "workers.dev", "hearthlens-data", "https://", "http://"] {
             assert!(!err.contains(forbidden), "leaked {forbidden}: {err}");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn slow_refresh_does_not_block_same_key_cache_reads() {
+        let cache_dir = test_cache_dir("slow-refresh-unblocked");
+        let db = Arc::new(tokio::sync::RwLock::new(CardDb::new(
+            cache_dir.join("cards"),
+            "zhCN",
+        )));
+        let key = "standard_d5l_patch_decks";
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let day = logical_day_key(now);
+
+        // Local slow HTTP server: notifies when a request arrives, then delays 500ms before 304.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let (arrived_tx, mut arrived_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let tx = arrived_tx.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let _ = tx.send(first_line);
+                    std::thread::sleep(Duration::from_millis(500));
+                    let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        // Seed both manifest and slice caches for this source.
+        let manifest_body = serde_json::json!({
+            "schemaVersion": 1,
+            "source": "hsguru",
+            "dayKey": day,
+            "updatedAt": now,
+            "slices": [{
+                "key": key,
+                "kind": "decks",
+                "format": 2,
+                "rank": "diamond_to_legend",
+                "period": "current_patch",
+                "count": 1,
+                "updatedAt": now,
+                "etag": "\"v1\"",
+                "path": format!("/v1/snapshots/{key}.json")
+            }]
+        })
+        .to_string();
+        let manifest = parse_manifest_body(&manifest_body).unwrap();
+        write_atomic(&manifest_file(&cache_dir), &serde_json::to_vec(&manifest).unwrap()).unwrap();
+        write_cache_meta(
+            &manifest_meta_file(&cache_dir),
+            &MetaCacheMeta {
+                period_label: None,
+                etag: Some("\"m-v1\"".to_string()),
+                day_key: day.clone(),
+                checked_day: day.clone(),
+                fetched_at: now,
+                updated_at: now,
+                source_url: None,
+                api_base_url: base.clone(),
+            },
+        )
+        .unwrap();
+        std::fs::write(slice_file(&cache_dir, key), sample_decks_slice(&day)).unwrap();
+        write_cache_meta(
+            &slice_meta_file(&cache_dir, key),
+            &MetaCacheMeta {
+                period_label: None,
+                etag: Some("\"v1\"".to_string()),
+                day_key: day.clone(),
+                checked_day: day.clone(),
+                fetched_at: now,
+                updated_at: now,
+                source_url: None,
+                api_base_url: base.clone(),
+            },
+        )
+        .unwrap();
+
+        // 1. Slow slice refresh in-flight -> same-key get_slice_in_dir must return immediately (< 150ms),
+        //    while a second concurrent same-key refresh must serialize behind refresh_lock.
+        let dir_s1 = cache_dir.clone();
+        let base_s1 = base.clone();
+        let db_s1 = db.clone();
+        let slice_refresh_1 = tokio::spawn(async move {
+            refresh_slice_in_dir_core(&dir_s1, &base_s1, key, &db_s1, now).await
+        });
+        let first_req = tokio::time::timeout(Duration::from_secs(2), arrived_rx.recv())
+            .await
+            .expect("slice refresh request must arrive")
+            .unwrap();
+        assert!(first_req.contains("/v1/snapshots/standard_d5l_patch_decks.json"), "{first_req}");
+
+        // Start a second refresh on the same key; it must NOT hit the server before #1 finishes.
+        let dir_s2 = cache_dir.clone();
+        let base_s2 = base.clone();
+        let db_s2 = db.clone();
+        let slice_refresh_2 = tokio::spawn(async move {
+            refresh_slice_in_dir_core(&dir_s2, &base_s2, key, &db_s2, now).await
+        });
+
+        let read_start = Instant::now();
+        let cached_slice = get_slice_in_dir(&cache_dir, &base, key, &db, now).await;
+        let read_elapsed = read_start.elapsed();
+        assert!(
+            read_elapsed < Duration::from_millis(150),
+            "same-key slice cache read blocked for {read_elapsed:?} during slow HTTP refresh"
+        );
+        assert!(cached_slice.from_cache && cached_slice.error.is_none());
+        assert_eq!(cached_slice.decks.as_ref().unwrap().decks.len(), 1);
+        // Second refresh must still be serialized on refresh_lock (not arrived yet).
+        assert!(
+            arrived_rx.try_recv().is_err(),
+            "concurrent same-key slice refreshes must be serialized by refresh_lock"
+        );
+
+        let r1 = slice_refresh_1.await.unwrap();
+        assert!(r1.not_modified && r1.error.is_none());
+        let second_req = tokio::time::timeout(Duration::from_secs(2), arrived_rx.recv())
+            .await
+            .expect("second slice refresh must proceed after first releases refresh_lock")
+            .unwrap();
+        assert!(second_req.contains("/v1/snapshots/standard_d5l_patch_decks.json"), "{second_req}");
+        let r2 = slice_refresh_2.await.unwrap();
+        assert!(r2.not_modified && r2.error.is_none());
+
+        // 2. Slow manifest refresh in-flight -> same-key get_manifest_in_dir must return immediately (< 150ms),
+        //    while a second concurrent manifest refresh must serialize behind refresh_lock.
+        let dir_m1 = cache_dir.clone();
+        let base_m1 = base.clone();
+        let manifest_refresh_1 =
+            tokio::spawn(async move { refresh_manifest_in_dir(&dir_m1, &base_m1, now).await });
+        let m_req_1 = tokio::time::timeout(Duration::from_secs(2), arrived_rx.recv())
+            .await
+            .expect("manifest refresh request must arrive")
+            .unwrap();
+        assert!(m_req_1.contains("/v1/manifest.json"), "{m_req_1}");
+
+        let dir_m2 = cache_dir.clone();
+        let base_m2 = base.clone();
+        let manifest_refresh_2 =
+            tokio::spawn(async move { refresh_manifest_in_dir(&dir_m2, &base_m2, now).await });
+
+        let m_read_start = Instant::now();
+        let cached_manifest = get_manifest_in_dir(&cache_dir, &base, now).await;
+        let m_read_elapsed = m_read_start.elapsed();
+        assert!(
+            m_read_elapsed < Duration::from_millis(150),
+            "same-key manifest cache read blocked for {m_read_elapsed:?} during slow HTTP refresh"
+        );
+        assert!(cached_manifest.from_cache && cached_manifest.error.is_none());
+        assert!(cached_manifest.manifest.is_some());
+        assert!(
+            arrived_rx.try_recv().is_err(),
+            "concurrent manifest refreshes must be serialized by refresh_lock"
+        );
+
+        let mr1 = manifest_refresh_1.await.unwrap();
+        assert!(mr1.from_cache && mr1.error.is_none());
+        let m_req_2 = tokio::time::timeout(Duration::from_secs(2), arrived_rx.recv())
+            .await
+            .expect("second manifest refresh must proceed after first releases refresh_lock")
+            .unwrap();
+        assert!(m_req_2.contains("/v1/manifest.json"), "{m_req_2}");
+        let mr2 = manifest_refresh_2.await.unwrap();
+        assert!(mr2.from_cache && mr2.error.is_none());
+
+        let _ = server_handle.join();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn slice_304_without_etag_keeps_old_etag_and_matches_read_stale_when_manifest_advanced() {
+        let dir = test_cache_dir("304-no-etag-stale");
+        let db = CardDb::new(dir.join("cards"), "zhCN");
+        let key = "standard_d5l_patch_decks";
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let day = logical_day_key(now);
+        let (base, saw_v2) = spawn_http_server(
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            Some("\"v2\""),
+        );
+
+        std::fs::write(slice_file(&dir, key), sample_decks_slice(&day)).unwrap();
+        write_cache_meta(
+            &slice_meta_file(&dir, key),
+            &MetaCacheMeta {
+                period_label: None,
+                etag: Some("\"v2\"".to_string()),
+                day_key: day.clone(),
+                checked_day: day.clone(),
+                fetched_at: now - 60,
+                updated_at: now - 60,
+                source_url: None,
+                api_base_url: base.clone(),
+            },
+        )
+        .unwrap();
+
+        // Manifest has advanced to v3, but server replies 304 without ETag header.
+        let mut desc = default_slice(key);
+        desc.etag = Some("\"v3\"".to_string());
+        desc.updated_at = now;
+
+        let resp = refresh_slice_in_dir(
+            &dir,
+            &base,
+            key,
+            &desc.path,
+            None,
+            Some(&desc),
+            &db,
+            now,
+        )
+        .await;
+        assert!(saw_v2.load(Ordering::SeqCst), "If-None-Match must send v2");
+        assert!(resp.not_modified && resp.from_cache && resp.error.is_none());
+        let meta = read_cache_meta(&slice_meta_file(&dir, key)).unwrap();
+        assert_eq!(
+            meta.etag.as_deref(),
+            Some("\"v2\""),
+            "must keep v2 instead of mislabeling cached body as v3"
+        );
+        let reread = read_cached_slice(&dir, &base, key, Some(&desc), &db, now).unwrap();
+        assert!(resp.stale, "304 without ETag while manifest is v3 must stay stale");
+        assert!(reread.stale, "subsequent cache read must also report stale");
+        assert_eq!(resp.stale, reread.stale);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archetype_key_normalization_and_translation_priority() {
+        assert_eq!(
+            normalize_archetype_key("  Elemental   MAGE\t\n "),
+            "elemental mage"
+        );
+        assert_eq!(normalize_archetype_key("   "), "");
+
+        let db = CardDb::new(test_cache_dir("arch-prio"), "zhCN");
+        let mut dict = HashMap::new();
+        dict.insert("elemental mage".to_string(), "人工元素法".to_string());
+        dict.insert("frost mage".to_string(), "国服冰法".to_string());
+
+        // Tier 1: manual dictionary exact match on raw_name beats rule fallback ("元素法师").
+        assert_eq!(
+            resolve_archetype_name("  Elemental   Mage ", None, "MAGE", 2, &db, Some(&dict)),
+            "人工元素法"
+        );
+        // Tier 1b: fallback to hsguru_archetype lookup when raw_name is unmatched.
+        assert_eq!(
+            resolve_archetype_name("Mystery List", Some("Frost   Mage"), "MAGE", 2, &db, Some(&dict)),
+            "国服冰法"
+        );
+        // Tier 2: built-in rule fallback when dictionary misses.
+        assert_eq!(
+            resolve_archetype_name("Elemental Mage", None, "MAGE", 2, &db, None),
+            "元素法师"
+        );
+        // Tier 3: retain raw English name when neither dictionary nor rules match.
+        assert_eq!(
+            resolve_archetype_name("ZzzUnknown Archetype", None, "MAGE", 2, &db, Some(&dict)),
+            "ZzzUnknown Archetype"
+        );
+    }
+
+    #[test]
+    fn archetypes_parse_validates_schema_names_and_filters_control_chars() {
+        assert!(parse_archetypes_body("{}").is_err());
+        assert!(parse_archetypes_body(r#"{"schemaVersion":2,"names":{}}"#).is_err());
+        assert!(parse_archetypes_body(r#"{"schemaVersion":1,"names":[]}"#).is_err());
+        assert!(parse_archetypes_body(r#"{"schemaVersion":1,"updatedAt":-5,"names":{}}"#).is_err());
+
+        let body = serde_json::json!({
+            "schemaVersion": 1,
+            "updatedAt": 1_700_000_500_i64,
+            "etag": "\"arch-v1\"",
+            "names": {
+                "  Elemental   Mage ": " 灌注元素法 ",
+                "bad\u{0000}key": "控制字符键",
+                "bad_val": "换行\n值",
+                "   ": "空键",
+                "empty_val": "   ",
+                "non_str": 123
+            }
+        })
+        .to_string();
+        let parsed = parse_archetypes_body(&body).unwrap();
+        assert_eq!(parsed.schema_version, 1);
+        assert_eq!(parsed.updated_at, 1_700_000_500);
+        assert_eq!(parsed.etag.as_deref(), Some("\"arch-v1\""));
+        assert_eq!(parsed.names.len(), 1);
+        assert_eq!(
+            parsed.names.get("elemental mage").map(String::as_str),
+            Some("灌注元素法")
+        );
+    }
+
+    #[test]
+    fn manifest_parses_with_and_without_archetypes_etag() {
+        let legacy = serde_json::json!({
+            "schemaVersion": 1,
+            "source": "hsguru",
+            "dayKey": "2026-12-24",
+            "updatedAt": 123,
+            "slices": []
+        })
+        .to_string();
+        let parsed_legacy = parse_manifest_body(&legacy).unwrap();
+        assert!(parsed_legacy.archetypes_etag.is_none());
+
+        let modern = serde_json::json!({
+            "schemaVersion": 1,
+            "source": "hsguru",
+            "dayKey": "2026-12-24",
+            "updatedAt": 123,
+            "archetypesEtag": " \"arch-v2\" ",
+            "slices": []
+        })
+        .to_string();
+        let parsed_modern = parse_manifest_body(&modern).unwrap();
+        assert_eq!(parsed_modern.archetypes_etag.as_deref(), Some("\"arch-v2\""));
+    }
+
+    #[tokio::test]
+    async fn archetypes_cache_200_304_fallback_and_slice_decode_integration() {
+        let dir = test_cache_dir("arch-flow");
+        let db = Arc::new(tokio::sync::RwLock::new(CardDb::new(
+            dir.join("cards"),
+            "zhCN",
+        )));
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let day = logical_day_key(now);
+        let arch_body_v1 = serde_json::json!({
+            "schemaVersion": 1,
+            "updatedAt": now,
+            "etag": "\"arch-v1\"",
+            "names": {
+                "Elemental Mage": "国服元素法"
+            }
+        })
+        .to_string();
+        let (base, seen) = spawn_http_sequence(vec![
+            http_ok_json(&arch_body_v1, Some("\"arch-v1\"")),
+            "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ]);
+
+        // Cold cache read: no error, has_cache = false.
+        let cold = get_archetypes_in_dir(&dir, &base).await;
+        assert!(!cold.has_cache && cold.names.is_empty() && cold.error.is_none());
+
+        // 200 OK stores atomically and populates names.
+        let first = refresh_archetypes_in_dir(&dir, &base, now).await;
+        assert!(first.has_cache && !first.from_cache && !first.not_modified && first.error.is_none());
+        assert_eq!(first.etag.as_deref(), Some("\"arch-v1\""));
+        assert_eq!(first.names.get("elemental mage").map(String::as_str), Some("国服元素法"));
+
+        // Local read returns cached dictionary.
+        let cached = get_archetypes_in_dir(&dir, &base).await;
+        assert!(cached.has_cache && cached.from_cache && cached.error.is_none());
+        assert_eq!(cached.names.get("elemental mage").map(String::as_str), Some("国服元素法"));
+
+        // Decoding a cached slice automatically applies the local manual archetype dictionary.
+        let key = "standard_d5l_patch_decks";
+        std::fs::write(slice_file(&dir, key), sample_decks_slice(&day)).unwrap();
+        write_cache_meta(
+            &slice_meta_file(&dir, key),
+            &MetaCacheMeta {
+                period_label: None,
+                etag: Some("\"s1\"".to_string()),
+                day_key: day.clone(),
+                checked_day: day,
+                fetched_at: now,
+                updated_at: now,
+                source_url: None,
+                api_base_url: base.clone(),
+            },
+        )
+        .unwrap();
+        let slice = get_slice_in_dir(&dir, &base, key, &db, now).await;
+        assert_eq!(slice.decks.unwrap().decks[0].name_zh, "国服元素法");
+
+        // 304 without response ETag retains validated old ETag and reuses local cache.
+        let revalidated = refresh_archetypes_in_dir(&dir, &base, now + 60).await;
+        assert!(revalidated.has_cache && revalidated.from_cache && revalidated.not_modified && revalidated.error.is_none());
+        assert_eq!(revalidated.etag.as_deref(), Some("\"arch-v1\""));
+        assert_eq!(revalidated.names.get("elemental mage").map(String::as_str), Some("国服元素法"));
+
+        // 502 falls back to existing cache with sanitized error (no host leak).
+        let failed = refresh_archetypes_in_dir(&dir, &base, now + 120).await;
+        assert!(failed.has_cache && failed.from_cache);
+        assert_eq!(failed.names.get("elemental mage").map(String::as_str), Some("国服元素法"));
+        let err = failed.error.unwrap_or_default();
+        assert!(err.contains("已回退本地缓存"), "{err}");
+        for forbidden in [DEFAULT_META_API_BASE_URL, "data.hearthlens.cn", "workers.dev", "hearthlens-data", "127.0.0.1", "http://"] {
+            assert!(!err.contains(forbidden), "leaked {forbidden}: {err}");
+        }
+
+        let reqs = seen.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(!reqs[0].contains("if-none-match"));
+        assert!(reqs[1].contains("if-none-match: \"arch-v1\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slow_archetypes_refresh_does_not_block_same_key_cache_reads() {
+        let dir = test_cache_dir("slow-arch-unblocked");
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00+08:00")
+            .unwrap()
+            .timestamp();
+        let day = logical_day_key(now);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let (arrived_tx, mut arrived_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let server_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let tx = arrived_tx.clone();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+                    let _ = tx.send(first_line);
+                    std::thread::sleep(Duration::from_millis(500));
+                    let resp = "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        let payload = CloudArchetypesPayload {
+            schema_version: 1,
+            updated_at: now,
+            etag: Some("\"arch-v1\"".to_string()),
+            names: HashMap::from([("elemental mage".to_string(), "慢网测试法".to_string())]),
+        };
+        write_atomic(&archetypes_file(&dir), &serde_json::to_vec(&payload).unwrap()).unwrap();
+        write_cache_meta(
+            &archetypes_meta_file(&dir),
+            &MetaCacheMeta {
+                period_label: None,
+                etag: Some("\"arch-v1\"".to_string()),
+                day_key: day.clone(),
+                checked_day: day,
+                fetched_at: now,
+                updated_at: now,
+                source_url: None,
+                api_base_url: base.clone(),
+            },
+        )
+        .unwrap();
+
+        let dir1 = dir.clone();
+        let base1 = base.clone();
+        let refresh1 = tokio::spawn(async move { refresh_archetypes_in_dir(&dir1, &base1, now).await });
+        let req1 = tokio::time::timeout(Duration::from_secs(2), arrived_rx.recv())
+            .await
+            .expect("first archetypes request must arrive")
+            .unwrap();
+        assert!(req1.contains("/v1/archetypes.json"), "{req1}");
+
+        // Second concurrent refresh must serialize behind refresh_lock.
+        let dir2 = dir.clone();
+        let base2 = base.clone();
+        let refresh2 = tokio::spawn(async move { refresh_archetypes_in_dir(&dir2, &base2, now).await });
+
+        let read_start = Instant::now();
+        let cached = get_archetypes_in_dir(&dir, &base).await;
+        let read_elapsed = read_start.elapsed();
+        assert!(
+            read_elapsed < Duration::from_millis(150),
+            "archetypes cache read blocked for {read_elapsed:?} during slow HTTP refresh"
+        );
+        assert!(cached.has_cache && cached.from_cache && cached.error.is_none());
+        assert_eq!(cached.names.get("elemental mage").map(String::as_str), Some("慢网测试法"));
+        assert!(
+            arrived_rx.try_recv().is_err(),
+            "concurrent archetypes refreshes must serialize on refresh_lock"
+        );
+
+        let r1 = refresh1.await.unwrap();
+        assert!(r1.not_modified && r1.error.is_none());
+        let req2 = tokio::time::timeout(Duration::from_secs(2), arrived_rx.recv())
+            .await
+            .expect("second archetypes request must proceed after first releases refresh_lock")
+            .unwrap();
+        assert!(req2.contains("/v1/archetypes.json"), "{req2}");
+        let r2 = refresh2.await.unwrap();
+        assert!(r2.not_modified && r2.error.is_none());
+
+        let _ = server_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

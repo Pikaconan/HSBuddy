@@ -29,7 +29,7 @@ description: HearthLens project guardrails, Windows/Tauri packaging invariants, 
 
 ## 4. 环境卡组纯 HTTP 云端架构
 - **禁止回退内嵌子 WebView2**：环境卡组必须保持纯 HTTP 直连 HearthLens-Data（Cloudflare Worker + KV）只读 JSON 契约（`/v1/manifest.json` 与 `/v1/snapshots/{sliceKey}.json`），不得重新引入内嵌子 WebView 构建、注入脚本、自定义协议动作或 Cloudflare 验证状态机。
-- **默认数据源与 URL 校验**：正式默认数据源固化 `DEFAULT_META_API_BASE_URL = https://hearthlens-data.952716224.workers.dev`，仅允许 `HEARTHLENS_META_API_URL` 环境变量覆盖（开发调试用）；旧 `settings.meta_api_base_url` 字段保留反序列化兼容但不再生效，避免 UI 入口隐藏后锁死旧地址。URL 仅允许 `https://`（本地开发例外 `http://127.0.0.1` / `http://localhost`），拒绝凭据、查询串/片段、空白控制字符与路径穿越；`sliceKey` 与 manifest `path` 必须经过白名单字符与防穿越校验。
+- **默认数据源与 URL 校验**：正式默认数据源固化 `DEFAULT_META_API_BASE_URL = https://data.hearthlens.cn`，仅允许 `HEARTHLENS_META_API_URL` 环境变量覆盖（开发调试用）；旧 `settings.meta_api_base_url` 字段保留反序列化兼容但不再生效，避免 UI 入口隐藏后锁死旧地址。URL 仅允许 `https://`（本地开发例外 `http://127.0.0.1` / `http://localhost`），拒绝凭据、查询串/片段、空白控制字符与路径穿越；`sliceKey` 与 manifest `path` 必须经过白名单字符与防穿越校验。
 - **缓存与逻辑日**：缓存目录为 `%LocalAppData%\com.hearthlens.tracker\cache\meta_cloud\`；逻辑日按 UTC+8 每日 08:00 切日；当日缓存优先 0ms 返回，手动刷新发送 `If-None-Match` 并正确处理 `304`；网络失败绝不清空已有缓存，必须回退本地并给出清晰提示。
 - **老设置兼容**：`AppSettings` 移除旧 `meta_last_url` / `meta_enhanced_style` / `meta_translate_zh` 后不得使用 `deny_unknown_fields`，旧库 JSON 中残留的 `metaLastUrl` / `metaEnhancedStyle` / `metaTranslateZh` 等键须静默忽略。
 - **外链白名单**：前端外链统一走受控 `open_external_url` 命令，仅放行已知 HTTPS 目标（GitHub 仓库子路径、HearthstoneJSON、HSGuru 只读页面、HearthPilot），禁止 `window.open` 裸跳转。

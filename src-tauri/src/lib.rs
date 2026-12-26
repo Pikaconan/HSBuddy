@@ -37,7 +37,7 @@ use crate::game_state::GameState;
 use crate::game_updates::GameSummary;
 use crate::ai_advisor::AiAdvisorManager;
 use crate::hearthpilot::HearthPilotManager;
-use crate::models::{AppSettings, Deck, MetaDecksSnapshot, MetaTierSnapshot};
+use crate::models::{AppSettings, Deck, MetaDecksSnapshot};
 use crate::pending::{flush_pending_matches, PendingQueue};
 use crate::recorder::{FpsMonitorManager, RecorderManager};
 use crate::recording_session::finalize_active_recording_sync;
@@ -60,7 +60,6 @@ pub struct AppState {
     pub(crate) pending: Mutex<PendingQueue>,
     pub last_meta_copied_code: Arc<Mutex<Option<(String, Instant)>>>,
     pub meta_decks: Arc<Mutex<MetaDecksSnapshot>>,
-    pub meta_tiers: Arc<Mutex<MetaTierSnapshot>>,
     pub hearthpilot: Arc<Mutex<HearthPilotManager>>,
     pub ai_advisor: Arc<Mutex<AiAdvisorManager>>,
 }
@@ -298,7 +297,6 @@ pub fn run() {
         pending: Mutex::new(pending),
         last_meta_copied_code: Arc::new(Mutex::new(None)),
         meta_decks: Arc::new(Mutex::new(MetaDecksSnapshot::default())),
-        meta_tiers: Arc::new(Mutex::new(MetaTierSnapshot::default())),
         hearthpilot: Arc::new(Mutex::new(HearthPilotManager::default())),
         ai_advisor: Arc::new(Mutex::new(AiAdvisorManager::default())),
     };
@@ -380,6 +378,8 @@ pub fn run() {
             commands::meta::refresh_meta_cloud_manifest,
             commands::meta::get_meta_cloud_slice,
             commands::meta::refresh_meta_cloud_slice,
+            commands::meta::get_meta_cloud_archetypes,
+            commands::meta::refresh_meta_cloud_archetypes,
             commands::meta::meta_copy_deck,
             commands::meta::meta_import_deck,
             commands::meta::set_mulligan_rank,
