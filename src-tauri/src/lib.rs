@@ -1,3 +1,4 @@
+pub mod ai_advisor;
 pub mod app_log;
 mod background;
 pub mod bnet_account;
@@ -34,6 +35,7 @@ use crate::card_db::CardDb;
 use crate::commands::settings::apply_main_window_theme;
 use crate::game_state::GameState;
 use crate::game_updates::GameSummary;
+use crate::ai_advisor::AiAdvisorManager;
 use crate::hearthpilot::HearthPilotManager;
 use crate::models::{AppSettings, Deck, MetaDecksSnapshot, MetaTierSnapshot};
 use crate::pending::{flush_pending_matches, PendingQueue};
@@ -60,6 +62,7 @@ pub struct AppState {
     pub meta_decks: Arc<Mutex<MetaDecksSnapshot>>,
     pub meta_tiers: Arc<Mutex<MetaTierSnapshot>>,
     pub hearthpilot: Arc<Mutex<HearthPilotManager>>,
+    pub ai_advisor: Arc<Mutex<AiAdvisorManager>>,
 }
 
 impl AppState {
@@ -297,6 +300,7 @@ pub fn run() {
         meta_decks: Arc::new(Mutex::new(MetaDecksSnapshot::default())),
         meta_tiers: Arc::new(Mutex::new(MetaTierSnapshot::default())),
         hearthpilot: Arc::new(Mutex::new(HearthPilotManager::default())),
+        ai_advisor: Arc::new(Mutex::new(AiAdvisorManager::default())),
     };
     // Immediately flush any persisted pending writes from a previous crashed/locked exit
     flush_pending_matches(&state, None);
@@ -352,6 +356,7 @@ pub fn run() {
             commands::matches::get_daily_report,
             commands::settings::get_settings,
             commands::settings::patch_settings,
+            commands::settings::list_counter_definitions,
             commands::settings::manage_overlay_profile,
             commands::settings::save_settings,
             commands::overlay::get_overlay_visible,
@@ -409,6 +414,13 @@ pub fn run() {
             commands::plugins::pick_local_path_cmd,
             commands::plugins::open_plugin_url_cmd,
             commands::plugins::open_external_url,
+            commands::plugins::test_ai_advisor_connection,
+            commands::plugins::ask_ai_advisor_live,
+            commands::plugins::cancel_ai_advisor_live,
+            commands::plugins::cancel_ai_advisor_review,
+            commands::plugins::generate_match_ai_review,
+            commands::plugins::get_match_ai_review,
+            commands::plugins::list_reviewable_matches,
         ])
         .build(tauri::generate_context!())
         .expect("error while building HearthLens Tauri application");

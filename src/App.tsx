@@ -12,7 +12,6 @@ import {
   Globe,
   Info,
   Layers,
-  Lock,
   Monitor,
   Moon,
   Plug,
@@ -20,7 +19,6 @@ import {
   Settings,
   Sparkles,
   Sun,
-  Unlock,
   Users,
 } from "lucide-react";
 import { api, events } from "./lib/tauri";
@@ -55,6 +53,9 @@ import { AboutPage } from "./components/AboutPage";
 import { formatTime } from "./components/ReplayVideoModal";
 
 type TabId = "decks" | "cards" | "meta" | "stats" | "accounts" | "plugins" | "settings" | "about";
+
+type SidebarGameSummary = GameSummary & { phase?: string; turn?: number };
+
 
 class TabErrorBoundary extends React.Component<
   { children: React.ReactNode; resetKey: string },
@@ -111,7 +112,7 @@ export const App: React.FC = () => {
   const [statsDeck, setStatsDeck] = useState<Pick<Deck, "id" | "name"> | null>(null);
   const [focusDeckId, setFocusDeckId] = useState<string | null>(null);
   const [decks, setDecks] = useState<Deck[]>([]);
-  const [gameState, setGameState] = useState<GameSummary | null>(null);
+  const [gameState, setGameState] = useState<SidebarGameSummary | null>(null);
   const gameSubscription = useRef<ReturnType<typeof subscribeGame<GameSummary>> | null>(null);
   const [stats, setStats] = useState<MatchStatsOverview | null>(null);
   const [matches, setMatches] = useState<MatchRecord[]>([]);
@@ -148,6 +149,30 @@ export const App: React.FC = () => {
     }
   }, [settings?.themeMode]);
 
+  // Main window receives compact game summaries; while a match is active fetch
+  // the full snapshot at 1s cadence to show mulligan/turn progress in the sidebar.
+  useEffect(() => {
+    if (!(gameState?.inGame && hearthstoneRunning)) return;
+    let cancelled = false;
+    const syncSnapshot = async () => {
+      try {
+        const snap = await api.getGameState();
+        if (cancelled) return;
+        setGameState((prev) =>
+          prev ? { ...prev, phase: snap.phase, turn: snap.turn } : prev
+        );
+      } catch {
+        // ignore transient snapshot failures
+      }
+    };
+    void syncSnapshot();
+    const timer = window.setInterval(() => void syncSnapshot(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [gameState?.inGame, hearthstoneRunning]);
+
   const handleThemeModeChange = useCallback(
     async (nextMode: ThemeMode) => {
       if (settings) {
@@ -183,7 +208,9 @@ export const App: React.FC = () => {
 
   const loadInitialData = useCallback(async () => {
     gameSubscription.current?.close();
-    const game = subscribeGame(events.onGameSummary, api.getGameSummary, setGameState);
+    const game = subscribeGame(events.onGameSummary, api.getGameSummary, (summary) => {
+      setGameState(summary as SidebarGameSummary);
+    });
     gameSubscription.current = game;
     settingsSubscription.current?.close();
     const prefs = subscribeGame(events.onSettingsUpdated, api.getSettings, setSettings);
@@ -261,19 +288,6 @@ export const App: React.FC = () => {
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
   }, [loadInitialData, refreshDecks, refreshMatches]);
-
-  const isOverlayLocked = settings?.overlayLocked ?? true;
-  const canToggleOverlayLock = !isOverlayLocked || hearthstoneRunning;
-
-  const toggleOverlayLock = async () => {
-    if (!canToggleOverlayLock) return;
-    try {
-      const next = await api.setOverlayLocked(!isOverlayLocked);
-      setSettings(next);
-    } catch (err) {
-      console.error("Failed to toggle overlay lock:", err);
-    }
-  };
 
   const handleOnboardingSyncCardDb = async () => {
     if (syncingOnboardingDb) return;
@@ -362,37 +376,6 @@ export const App: React.FC = () => {
 
         {/* Bottom Controls */}
         <div className="space-y-2.5 border-t border-[var(--border)] pt-3.5">
-          {/* Overlay Unlock Drag Control */}
-          <button
-            onClick={toggleOverlayLock}
-            disabled={!canToggleOverlayLock}
-            title={
-              !canToggleOverlayLock
-                ? "请先启动《炉石传说》后再解锁浮窗拖拽"
-                : isOverlayLocked
-                  ? "解锁并立即切至炉石游戏画面调整浮窗位置"
-                  : "锁定浮窗恢复鼠标穿透"
-            }
-            className={`flex w-full items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
-              !canToggleOverlayLock
-                ? "border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text-tertiary)] opacity-60 cursor-not-allowed font-medium"
-                : isOverlayLocked
-                  ? "apple-btn-primary border-transparent shadow-sm"
-                  : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-            }`}
-          >
-            {isOverlayLocked ? (
-              <>
-                <Lock className="h-3.5 w-3.5" />
-                {hearthstoneRunning ? "解锁浮窗拖拽" : "解锁拖拽（需先开游戏）"}
-              </>
-            ) : (
-              <>
-                <Unlock className="h-3.5 w-3.5" /> 锁定浮窗穿透
-              </>
-            )}
-          </button>
-
           {/* Compact 3-way Theme Segmented Switcher */}
           <div
             className="grid grid-cols-3 gap-0.5 rounded-xl bg-[var(--bg-subtle)] p-1 border border-[var(--border)]"
@@ -422,18 +405,23 @@ export const App: React.FC = () => {
             })}
           </div>
 
-          <div className="px-1 pt-0.5 text-[10px] text-[var(--text-tertiary)] flex items-center justify-between">
-            <span>日志状态</span>
-            <span
-              className={
-                logConfig?.configured
-                  ? "font-medium text-emerald-600 dark:text-emerald-400"
-                  : "font-medium text-amber-600 dark:text-amber-400"
-              }
+          {logConfig && !logConfig.configured && (
+            <button
+              type="button"
+              onClick={() => {
+                setStatsDeck(null);
+                setFocusDeckId(null);
+                setTab("settings");
+              }}
+              className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-amber-500/35 bg-amber-500/12 px-3 py-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-200 hover:bg-amber-500/20 transition"
             >
-              {logConfig?.configured ? "已就绪" : "待配置"}
-            </span>
-          </div>
+              <span className="flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                日志待配置
+              </span>
+              <span className="text-[10px] opacity-80">去设置 →</span>
+            </button>
+          )}
 
           {recorderStatus?.recording && (
             <button
@@ -447,25 +435,65 @@ export const App: React.FC = () => {
               <span className="font-mono">{formatTime(recorderStatus.elapsedSec)}</span>
             </button>
           )}
+
+          {/* Single-line Hearthstone live status card */}
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[11px]">
+            {gameState?.inGame ? (
+              <>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent)] animate-pulse" />
+                  <span className="font-semibold text-[var(--text-primary)]">对局中</span>
+                </span>
+                <span className="shrink-0 font-mono text-[10px] text-[var(--accent-text)]">
+                  {gameState?.phase === "MULLIGAN"
+                    ? "换牌阶段"
+                    : (gameState?.turn ?? 0) > 0
+                      ? `第 ${gameState?.turn} 回合`
+                      : "进行中"}
+                </span>
+              </>
+            ) : hearthstoneRunning ? (
+              <>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                  <span className="font-medium text-[var(--text-primary)]">炉石运行中</span>
+                </span>
+                <span className="shrink-0 text-[10px] text-[var(--text-tertiary)]">等待对局</span>
+              </>
+            ) : (
+              <>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-slate-400/70" />
+                  <span className="font-medium text-[var(--text-secondary)]">炉石未运行</span>
+                </span>
+                <span className="shrink-0 text-[10px] text-[var(--text-tertiary)]">等待启动</span>
+              </>
+            )}
+          </div>
         </div>
+
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-6">
+      <main
+        className={`flex-1 overflow-y-auto p-6 ${
+          tab === "decks" ? "lg:flex lg:flex-col lg:overflow-hidden lg:min-h-0" : ""
+        }`}
+      >
         {storageWarning && (
-          <div role="alert" className="mb-3 rounded-xl bg-amber-500/15 px-4 py-2 text-xs text-amber-700 dark:text-amber-300">
+          <div role="alert" className="mb-3 shrink-0 rounded-xl bg-amber-500/15 px-4 py-2 text-xs text-amber-700 dark:text-amber-300">
             {storageWarning}
           </div>
         )}
         {saveError && (
-          <div role="alert" className="mb-3 flex justify-between rounded-xl bg-rose-500/15 px-4 py-2 text-xs">
+          <div role="alert" className="mb-3 flex shrink-0 justify-between rounded-xl bg-rose-500/15 px-4 py-2 text-xs">
             设置保存失败，请检查本地数据目录或稍后重试。
             <button type="button" onClick={() => setSaveError(false)}>关闭</button>
           </div>
         )}
         {/* Startup partial-failure feedback banner (C12) */}
         {initErrors.length > 0 && (
-          <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs">
+          <div className="mb-4 flex shrink-0 items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 text-xs">
             <div className="min-w-0 text-amber-600 dark:text-amber-300">
               <span className="font-semibold">部分模块初始化失败：</span>
               <span className="break-all">{initErrors.join("；")}</span>
@@ -493,7 +521,7 @@ export const App: React.FC = () => {
         {!gameState?.inGame &&
           gameState?.suggestedDeckId &&
           gameState.suggestedDeckId !== gameState.activeDeckId && (
-            <div className="mb-4 flex items-center justify-between rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-xs">
+            <div className="mb-4 flex shrink-0 items-center justify-between rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-2.5 text-xs">
               <div className="flex items-center gap-2 text-[var(--accent-text)] font-medium">
                 <Sparkles className="h-4 w-4 text-[var(--accent)]" />
                 检测到本局抽牌与已存卡组「{gameState.suggestedDeckName}」高度匹配
@@ -540,12 +568,7 @@ export const App: React.FC = () => {
             />
           )}
           {tab === "meta" && (
-            <MetaBrowser
-              settings={settings}
-              inGame={Boolean(gameState?.inGame)}
-              onSettingsChanged={setSettings}
-              onDecksChanged={refreshDecks}
-            />
+            <MetaBrowser />
           )}
           {tab === "stats" && (
             <MatchStats
@@ -585,9 +608,7 @@ export const App: React.FC = () => {
               onStorageSummaryRefresh={refreshRecordingSummary}
             />
           )}
-          {tab === "about" && (
-            <AboutPage logConfig={logConfig} cardDb={cardDb} />
-          )}
+          {tab === "about" && <AboutPage />}
         </TabErrorBoundary>
       </main>
 

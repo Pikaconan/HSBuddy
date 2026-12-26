@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+pub mod ai_context;
 mod board;
 mod decks;
 mod rewind;
@@ -236,6 +237,8 @@ pub struct GameState {
     turn_changed_awaiting_player: bool,
     player_changed_awaiting_turn: bool,
     pub match_recorded: bool,
+    /// Monotonic sequence incremented only for genuine new games (never reconnects).
+    pub match_sequence: u64,
     pub secret_engine: SecretEngine,
 }
 
@@ -311,6 +314,7 @@ impl Default for GameState {
             turn_changed_awaiting_player: false,
             player_changed_awaiting_turn: false,
             match_recorded: false,
+            match_sequence: 0,
             secret_engine: SecretEngine::default(),
         }
     }
@@ -555,6 +559,9 @@ impl GameState {
         // neither recorded a result NOR returned to a non-gameplay lobby scene (HUB/TOURNAMENT/etc.).
         let is_reconnect =
             !self.match_recorded && !self.left_match_for_lobby && self.started_at.is_some();
+        if !is_reconnect {
+            self.match_sequence = self.match_sequence.wrapping_add(1);
+        }
         self.left_match_for_lobby = false;
         let prev_started_at = if is_reconnect { self.started_at } else { None };
         let prev_started_log = if is_reconnect {
@@ -9049,6 +9056,22 @@ mod tests {
                 .value,
             "1只"
         );
+    }
+
+
+    #[test]
+    fn match_sequence_increments_only_for_genuine_new_games() {
+        let mut gs = GameState::default();
+        assert_eq!(gs.match_sequence, 0);
+        gs.reset_for_new_game();
+        assert_eq!(gs.match_sequence, 1);
+        // Same ongoing match without a lobby exit / recorded result = reconnect.
+        gs.reset_for_new_game();
+        assert_eq!(gs.match_sequence, 1);
+        // Returning to HUB then starting a new game increments the sequence.
+        gs.apply_scene_transition(Some("GAMEPLAY"), "HUB".to_string());
+        gs.reset_for_new_game();
+        assert_eq!(gs.match_sequence, 2);
     }
 
 }

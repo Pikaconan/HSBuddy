@@ -1,6 +1,6 @@
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<(), String> {
     // Read the version after acquiring the writer lock. On any early return
@@ -13,7 +13,11 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), String> {
         .map_err(|e| format!("读取数据库版本失败：{e}"))?;
     match version {
         SCHEMA_VERSION => return Ok(()),
-        0 => upgrade_unversioned(&tx).map_err(|e| format!("数据库迁移 0 → 1 失败：{e}"))?,
+        0 => {
+            upgrade_unversioned(&tx).map_err(|e| format!("数据库迁移 0 → 1 失败：{e}"))?;
+            upgrade_v1_to_v2(&tx).map_err(|e| format!("数据库迁移 1 → 2 失败：{e}"))?;
+        }
+        1 => upgrade_v1_to_v2(&tx).map_err(|e| format!("数据库迁移 1 → 2 失败：{e}"))?,
         other => {
             return Err(format!(
                 "不支持的数据库版本 {other}，当前支持版本 {SCHEMA_VERSION}"
@@ -23,6 +27,10 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), String> {
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(|e| format!("写入数据库版本失败：{e}"))?;
     tx.commit().map_err(|e| format!("提交数据库迁移失败：{e}"))
+}
+
+fn upgrade_v1_to_v2(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute_batch(include_str!("schema_v2.sql"))
 }
 
 fn upgrade_unversioned(tx: &Transaction<'_>) -> rusqlite::Result<()> {

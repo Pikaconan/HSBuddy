@@ -1189,13 +1189,13 @@ fn decode_cloud_slice_raw_with_expected(
     expected: Option<&MetaCloudSlice>,
     card_db: &CardDb,
 ) -> Result<DecodedCloudSlice, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("云端 JSON 解析失败: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
     if value.get("schemaVersion").and_then(|v| v.as_u64()) != Some(1) {
         return Err("云端数据 schemaVersion 不受支持（仅支持 1）".to_string());
     }
-    let payload: CloudSlicePayload =
-        serde_json::from_value(value).map_err(|e| format!("云端分片结构无效: {e}"))?;
+    let payload: CloudSlicePayload = serde_json::from_value(value)
+        .map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
     if payload.schema_version != 1 {
         return Err("云端数据 schemaVersion 不受支持（仅支持 1）".to_string());
     }
@@ -1366,6 +1366,7 @@ fn build_slice_response(
 }
 
 fn empty_slice_response(key: &str, now_secs: i64, error: Option<String>) -> MetaSliceResponse {
+    let error = error.map(|e| sanitize_meta_error_message(&e));
     MetaSliceResponse {
         slice_key: key.to_string(),
         kind: kind_from_key(key),
@@ -1415,15 +1416,59 @@ fn read_cached_slice(
 
 // ==================== HTTP & cache refresh ====================
 
+/// Strip any URL, host or service-domain fragment from a message that will be
+/// shown to the user. Defense-in-depth: user-facing errors must never reveal the
+/// hard-coded cloud endpoints (or env override hosts).
+pub fn sanitize_meta_error_message(input: &str) -> String {
+    static URL_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r#"(?i)https?://[^\s，。；;\"'<>）)]+"#).unwrap()
+    });
+    static HOST_RE: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"(?i)\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\b").unwrap()
+    });
+    let mut out = URL_RE.replace_all(input, "云端数据服务").into_owned();
+    out = out.replace("hearthlens-data", "云端数据服务");
+    out = out.replace("952716224", "");
+    out = HOST_RE.replace_all(&out, "云端数据服务").into_owned();
+    out = out.replace("http://", "").replace("https://", "");
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Avoid noisy stacked replacements like "云端数据服务云端数据服务".
+    let mut cleaned = collapsed;
+    while cleaned.contains("云端数据服务云端数据服务") {
+        cleaned = cleaned.replace("云端数据服务云端数据服务", "云端数据服务");
+    }
+    if cleaned.chars().count() > 240 {
+        cleaned = cleaned.chars().take(239).collect::<String>() + "…";
+    }
+    cleaned.trim().to_string()
+}
+
+fn classify_meta_request_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "云端环境数据请求超时，请检查网络后重试".to_string()
+    } else if err.is_connect() {
+        "无法连接云端环境数据服务，请检查网络或代理设置后重试".to_string()
+    } else if err.is_decode() {
+        "云端环境数据格式异常，请稍后重试".to_string()
+    } else {
+        "云端环境数据请求失败，请稍后重试".to_string()
+    }
+}
+
+fn classify_meta_http_status_error(status: u16) -> String {
+    format!("云端环境数据服务返回异常（HTTP {status}）")
+}
+
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(5))
         .user_agent(format!("HearthLens/{}", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+        .map_err(|_| "初始化网络客户端失败，请稍后重试".to_string())
 }
 
+#[derive(Debug)]
 enum HttpBodyOutcome {
     NotModified { etag: Option<String> },
     Modified { body: String, etag: Option<String> },
@@ -1438,7 +1483,10 @@ async fn http_get_conditional(
     if let Some(tag) = etag.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header(reqwest::header::IF_NONE_MATCH, tag);
     }
-    let resp = req.send().await.map_err(|e| format!("网络请求失败: {e}"))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| sanitize_meta_error_message(&classify_meta_request_error(&e)))?;
     let status = resp.status();
     let header_etag = resp
         .headers()
@@ -1451,12 +1499,17 @@ async fn http_get_conditional(
     }
     // Strictly accept only 200 OK; 206 Partial Content and other statuses are rejected.
     if status != reqwest::StatusCode::OK {
-        return Err(format!("云端服务返回非预期 HTTP {}", status.as_u16()));
+        return Err(sanitize_meta_error_message(&classify_meta_http_status_error(
+            status.as_u16(),
+        )));
     }
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("读取云端响应失败: {e}"))?;
+    let body = resp.text().await.map_err(|e| {
+        if e.is_timeout() {
+            "云端环境数据请求超时，请检查网络后重试".to_string()
+        } else {
+            "读取云端环境数据失败，请稍后重试".to_string()
+        }
+    })?;
     Ok(HttpBodyOutcome::Modified {
         body,
         etag: header_etag,
@@ -1484,8 +1537,8 @@ async fn http_get_conditional_resilient(
 }
 
 fn parse_manifest_body(body: &str) -> Result<MetaCloudManifest, String> {
-    let raw: RawManifest =
-        serde_json::from_str(body).map_err(|e| format!("云端 manifest 结构无效: {e}"))?;
+    let raw: RawManifest = serde_json::from_str(body)
+        .map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
     if raw.schema_version != 1 {
         return Err("云端 manifest schemaVersion 不受支持（仅支持 1）".to_string());
     }
@@ -1502,8 +1555,8 @@ fn parse_manifest_body(body: &str) -> Result<MetaCloudManifest, String> {
     }
     let mut slices: Vec<MetaCloudSlice> = Vec::with_capacity(raw.slices.len());
     for value in raw.slices {
-        let rs: RawManifestSlice =
-            serde_json::from_value(value).map_err(|e| format!("云端 manifest 分片字段缺失: {e}"))?;
+        let rs: RawManifestSlice = serde_json::from_value(value)
+            .map_err(|_| "云端环境数据格式异常，请稍后重试".to_string())?;
         let key = rs.key.trim().to_string();
         validate_slice_key(&key)?;
         let kind = rs.kind.trim().to_ascii_lowercase();
@@ -1580,7 +1633,7 @@ fn base_manifest_response(
         manifest,
         from_cache,
         stale,
-        error,
+        error: error.map(|e| sanitize_meta_error_message(&e)),
     }
 }
 
@@ -1612,11 +1665,11 @@ fn manifest_fallback(
 ) -> MetaManifestResponse {
     let (cached, _m, stale) = read_manifest_cache(cache_dir, base, now_secs);
     let has = cached.is_some();
-    let msg = if has {
+    let msg = sanitize_meta_error_message(&if has {
         format!("{prefix}，已回退本地缓存：{detail}")
     } else {
         format!("{prefix}：{detail}")
-    };
+    });
     base_manifest_response(base, cached, has, stale, Some(msg), now_secs)
 }
 
@@ -1770,11 +1823,11 @@ fn slice_fallback(
     match cached {
         Some(mut resp) => {
             let has_data = resp.decks.is_some() || resp.tiers.is_some();
-            resp.error = Some(if has_data {
+            resp.error = Some(sanitize_meta_error_message(&if has_data {
                 format!("{prefix}，已回退本地缓存：{detail}")
             } else {
                 format!("{prefix}：{detail}")
-            });
+            }));
             resp.from_cache = has_data;
             resp
         }
@@ -2015,12 +2068,16 @@ pub async fn refresh_meta_cloud_slice(app: &AppHandle, key: &str) -> MetaSliceRe
         Ok(p) if p == expected_path => p,
         Ok(p) => {
             let mut resp = get_meta_cloud_slice(app, key).await;
-            resp.error = Some(format!("云端 manifest 分片路径非法：{p}"));
+            resp.error = Some(sanitize_meta_error_message(&format!(
+                "云端 manifest 分片路径非法：{p}"
+            )));
             return resp;
         }
         Err(e) => {
             let mut resp = get_meta_cloud_slice(app, key).await;
-            resp.error = Some(format!("云端 manifest 分片路径非法：{e}"));
+            resp.error = Some(sanitize_meta_error_message(&format!(
+                "云端 manifest 分片路径非法：{e}"
+            )));
             return resp;
         }
     };
@@ -3471,4 +3528,129 @@ mod tests {
         assert_eq!(matched.0.as_deref(), Some("43673340"));
         assert_eq!(matched.1.as_deref(), Some("C'Thun Druid"));
     }
+
+    #[test]
+    fn meta_error_sanitizer_strips_urls_domains_and_hosts() {
+        let raw = format!(
+            "网络请求失败: error sending request for url ({} /v1/manifest.json): connection failed",
+            DEFAULT_META_API_BASE_URL
+        );
+        let clean = sanitize_meta_error_message(&raw);
+        for forbidden in [
+            DEFAULT_META_API_BASE_URL,
+            "workers.dev",
+            "hearthlens-data",
+            "https://",
+            "http://",
+        ] {
+            assert!(!clean.contains(forbidden), "leaked {forbidden}: {clean}");
+        }
+        let env = sanitize_meta_error_message(
+            "请求 http://127.0.0.1:8787/v1/x 与 https://env.example.com/path 失败",
+        );
+        assert!(!env.contains("http://"));
+        assert!(!env.contains("https://"));
+        assert!(!env.contains("example.com"));
+        assert!(!env.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn meta_http_status_errors_never_include_domain_or_url() {
+        let msg = sanitize_meta_error_message(&classify_meta_http_status_error(502));
+        assert!(msg.contains("HTTP 502"), "{msg}");
+        for forbidden in [
+            DEFAULT_META_API_BASE_URL,
+            "workers.dev",
+            "hearthlens-data",
+            "https://",
+            "http://",
+        ] {
+            assert!(!msg.contains(forbidden), "{msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn meta_request_errors_classify_timeout_connect_and_http_502_without_urls() {
+        // HTTP 502 from a local mock server -> fixed status message, no host.
+        let (base, _) = spawn_http_server(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            None,
+        );
+        let err = http_get_conditional(&build_http_client().unwrap(), &format!("{base}/v1/manifest.json"), None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 502"), "{err}");
+        for forbidden in [DEFAULT_META_API_BASE_URL, "workers.dev", "hearthlens-data", "https://", "http://"] {
+            assert!(!err.contains(forbidden), "leaked {forbidden}: {err}");
+        }
+
+        // Connection failure -> classified friendly message, no URL even if reqwest embeds one.
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(120))
+            .build()
+            .unwrap();
+        let connect_err = client
+            .get(format!("{DEFAULT_META_API_BASE_URL}/v1/manifest.json"))
+            .send()
+            .await
+            .unwrap_err();
+        let connect_msg = sanitize_meta_error_message(&classify_meta_request_error(&connect_err));
+        assert!(!connect_msg.is_empty());
+        for forbidden in [DEFAULT_META_API_BASE_URL, "workers.dev", "hearthlens-data", "https://", "http://"] {
+            assert!(!connect_msg.contains(forbidden), "leaked {forbidden}: {connect_msg}");
+        }
+
+        // Timeout against a local listener that accepts but never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            }
+        });
+        let timeout_err = client
+            .get(format!("http://{addr}/v1/manifest.json"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(timeout_err.is_timeout(), "expected timeout error");
+        let timeout_msg = sanitize_meta_error_message(&classify_meta_request_error(&timeout_err));
+        assert!(timeout_msg.contains("超时"), "{timeout_msg}");
+        for forbidden in [DEFAULT_META_API_BASE_URL, "workers.dev", "hearthlens-data", "https://", "http://"] {
+            assert!(!timeout_msg.contains(forbidden), "leaked {forbidden}: {timeout_msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_and_slice_errors_never_include_fixed_domain() {
+        // 502 on manifest refresh falls back with sanitized error.
+        let (base, _) = spawn_http_server(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            None,
+        );
+        let dir = std::env::temp_dir().join(format!("hearthlens-meta-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = now_unix_secs();
+        let fetched = fetch_slice_http(&base, "/v1/snapshots/standard_d5l_3d_decks.json", None, false).await;
+        let db = CardDb::new("target/test_meta_err".into(), "zhCN");
+        let resp = apply_slice_outcome(
+            &dir,
+            &base,
+            "standard_d5l_3d_decks",
+            None,
+            None,
+            None,
+            None,
+            fetched,
+            &db,
+            now,
+        );
+        let err = resp.error.unwrap_or_default();
+        assert!(err.contains("HTTP 502"), "{err}");
+        for forbidden in [DEFAULT_META_API_BASE_URL, "workers.dev", "hearthlens-data", "https://", "http://"] {
+            assert!(!err.contains(forbidden), "leaked {forbidden}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }

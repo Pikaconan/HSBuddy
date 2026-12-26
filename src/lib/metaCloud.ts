@@ -11,6 +11,29 @@ export const DEFAULT_META_SLICES: MetaCloudSlice[] = [
   { key: "wild_d5l_3d_meta", kind: "meta", format: 1, rank: "d5l", period: "3d", count: 0, updatedAt: 0, etag: null, path: "/v1/snapshots/wild_d5l_3d_meta.json" },
 ];
 
+
+/**
+ * Defense-in-depth mask for user-facing meta cloud errors/notices/toasts.
+ * Strips URLs, hosts and service domains so the hard-coded endpoint can never
+ * leak into the UI (even if a backend or IPC error embeds it).
+ */
+export function sanitizeMetaErrorMessage(message?: string | null): string {
+  if (!message) return "";
+  let text = String(message);
+  text = text.replace(/https?:\/\/[^\s"'<>，。；;）)]+/gi, "云端数据服务");
+  text = text.replace(/\bworkers\.dev\b/gi, "云端数据服务");
+  text = text.replace(/\bhearthlens-data\b/gi, "云端数据服务");
+  text = text.replace(/\b952716224\b/g, "");
+  // Remaining dotted hostnames (e.g. env override hosts).
+  text = text.replace(/\b[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\b/gi, "云端数据服务");
+  text = text.replace(/https?:\/\//gi, "");
+  text = text.replace(/\s+/g, " ").trim();
+  while (text.includes("云端数据服务云端数据服务")) {
+    text = text.replace(/云端数据服务云端数据服务/g, "云端数据服务");
+  }
+  return text;
+}
+
 export function isValidSliceKey(key: string): boolean {
   return key.length > 0 && key.length <= 96 && !key.includes("..") && /^[A-Za-z0-9_-]+$/.test(key);
 }

@@ -5,8 +5,6 @@ import {
   Copy,
   Database,
   ExternalLink,
-  FileSearch,
-  FolderOpen,
   Globe,
   Lock,
   Plug,
@@ -17,15 +15,9 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../lib/tauri";
-import type { CardDbStatus, LogConfigStatus } from "../types/tracker";
 import { BrandLogo } from "./BrandLogo";
 
 declare const __APP_VERSION__: string;
-
-interface AboutPageProps {
-  logConfig: LogConfigStatus | null;
-  cardDb: CardDbStatus | null;
-}
 
 const FALLBACK_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "";
 
@@ -72,15 +64,7 @@ const CREDITS = [
   },
 ];
 
-function detectPlatform(): string {
-  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
-  if (/Windows/i.test(ua)) return "Windows";
-  if (/Mac OS X|Macintosh/i.test(ua)) return "macOS";
-  if (/Linux/i.test(ua)) return "Linux";
-  return "未知平台";
-}
-
-export const AboutPage: React.FC<AboutPageProps> = ({ logConfig, cardDb }) => {
+export const AboutPage: React.FC = () => {
   const [version, setVersion] = useState<string>(FALLBACK_VERSION);
   const [copied, setCopied] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -136,21 +120,7 @@ export const AboutPage: React.FC<AboutPageProps> = ({ logConfig, cardDb }) => {
     }
   }, []);
 
-  const openLogs = useCallback(async () => {
-    try {
-      await api.openLogsFolder();
-      setNotice(null);
-    } catch (err) {
-      setNotice({ kind: "err", text: `打开日志目录失败：${String(err)}` });
-    }
-  }, []);
-
   const versionLabel = version ? `v${version}` : "v—";
-  const cardDbSummary = cardDb
-    ? `${cardDb.cardCount} 张 (${cardDb.locale})`
-    : "未加载";
-  const logSummary = logConfig?.configured ? "已就绪" : "待配置";
-  const diagnosticSummary = `HearthLens ${versionLabel} | 卡牌库: ${cardDbSummary} | 日志配置: ${logSummary} | 平台: ${detectPlatform()}`;
 
   return (
     <div className="mx-auto max-w-4xl space-y-6 pb-8">
@@ -320,43 +290,6 @@ export const AboutPage: React.FC<AboutPageProps> = ({ logConfig, cardDb }) => {
             </div>
           </div>
 
-          <div className="apple-subtle rounded-xl p-4 space-y-3">
-            <div className="flex items-center gap-2">
-              <FileSearch className="h-4 w-4 text-[var(--accent)]" />
-              <div className="text-xs font-semibold text-[var(--text-primary)]">快速诊断辅助</div>
-            </div>
-            <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)] break-all">
-              {diagnosticSummary}
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => void openLogs()}
-                className="apple-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-medium"
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                打开运行日志目录
-              </button>
-              <button
-                type="button"
-                onClick={() => void copyText(diagnosticSummary, "diag")}
-                className="apple-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-medium"
-              >
-                {copied === "diag" ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-emerald-500" /> 已复制
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" /> 复制诊断摘要
-                  </>
-                )}
-              </button>
-            </div>
-            <p className="text-[11px] leading-relaxed text-[var(--text-tertiary)]">
-              诊断摘要仅包含版本、卡牌库数量与语言、日志配置状态及操作系统平台，不包含用户名、本机路径、战网昵称或邮箱。
-            </p>
-          </div>
         </div>
       </section>
 

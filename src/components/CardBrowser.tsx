@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   BookOpen,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Database,
@@ -128,6 +130,8 @@ export const CardBrowser: React.FC<Props> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [syncingDb, setSyncingDb] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const syncNoticeTimerRef = useRef<number | null>(null);
   const [failedRenderIds, setFailedRenderIds] = useState<Record<string, boolean>>({});
   const [selectedCard, setSelectedCard] = useState<CardBrowserItem | null>(null);
   const [showBackToTop, setShowBackToTop] = useState(false);
@@ -135,6 +139,15 @@ export const CardBrowser: React.FC<Props> = ({
   const querySeqRef = useRef(0);
   const facetSeqRef = useRef(0);
   const topAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(
+    () => () => {
+      if (syncNoticeTimerRef.current !== null) {
+        window.clearTimeout(syncNoticeTimerRef.current);
+      }
+    },
+    []
+  );
 
   // Track nearest scrollable container (<main>) to show floating Back-to-Top button
   useEffect(() => {
@@ -403,11 +416,26 @@ export const CardBrowser: React.FC<Props> = ({
     if (syncingDb) return;
     setSyncingDb(true);
     setError(null);
+    setSyncNotice(null);
+    if (syncNoticeTimerRef.current !== null) {
+      window.clearTimeout(syncNoticeTimerRef.current);
+      syncNoticeTimerRef.current = null;
+    }
     try {
       const status = await api.syncCardDb(locale);
       onCardDbChanged(status);
+      setSyncNotice({
+        kind: "ok",
+        text: `卡牌数据已同步：共 ${status.cardCount} 张（${status.locale}）`,
+      });
+      syncNoticeTimerRef.current = window.setTimeout(() => {
+        setSyncNotice((cur) =>
+          cur && cur.kind === "ok" ? null : cur
+        );
+        syncNoticeTimerRef.current = null;
+      }, 4500);
     } catch (err) {
-      setError(`同步卡牌库失败：${String(err)}`);
+      setSyncNotice({ kind: "err", text: `同步卡牌数据失败：${String(err)}` });
     } finally {
       setSyncingDb(false);
     }
@@ -449,7 +477,17 @@ export const CardBrowser: React.FC<Props> = ({
             按职业、费用、扩展包、种族、派系、关键字、符文与攻血自由检索，点击卡牌查看完整详情与卡组引用
           </p>
         </div>
-        <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+        <div className="flex flex-wrap items-center justify-end gap-2 text-xs text-[var(--text-secondary)]">
+          <button
+            type="button"
+            disabled={syncingDb}
+            onClick={() => void handleSyncCardDb()}
+            title="从 HearthstoneJSON 同步最新全量卡牌数据"
+            className="apple-btn-secondary inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncingDb ? "animate-spin" : ""}`} />
+            {syncingDb ? "同步中..." : "同步最新卡牌"}
+          </button>
           <span className="rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-1.5 font-medium">
             当前范围共{" "}
             <span className="font-mono font-bold text-[var(--text-primary)]">
@@ -459,6 +497,40 @@ export const CardBrowser: React.FC<Props> = ({
           </span>
         </div>
       </div>
+
+      {syncNotice && (
+        <div
+          role={syncNotice.kind === "err" ? "alert" : "status"}
+          className={`flex items-start justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs ${
+            syncNotice.kind === "ok"
+              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200"
+              : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-200"
+          }`}
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            {syncNotice.kind === "ok" ? (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+            )}
+            <span className="break-all leading-relaxed">{syncNotice.text}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭同步提示"
+            onClick={() => {
+              setSyncNotice(null);
+              if (syncNoticeTimerRef.current !== null) {
+                window.clearTimeout(syncNoticeTimerRef.current);
+                syncNoticeTimerRef.current = null;
+              }
+            }}
+            className="shrink-0 rounded p-0.5 opacity-70 hover:opacity-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Unsynced Seed DB Banner */}
       {isSeedDb && (
@@ -477,7 +549,7 @@ export const CardBrowser: React.FC<Props> = ({
             className="apple-btn-primary inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 font-semibold disabled:opacity-60"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncingDb ? "animate-spin" : ""}`} />
-            {syncingDb ? "正在同步..." : "立即同步卡牌库"}
+            {syncingDb ? "同步中..." : "立即同步卡牌库"}
           </button>
         </div>
       )}

@@ -759,6 +759,10 @@ fn default_hearthpilot_panel_pos() -> PanelPosition {
     PanelPosition { x: 268.0, y: 180.0 }
 }
 
+fn default_ai_advisor_panel_pos() -> PanelPosition {
+    PanelPosition { x: 620.0, y: 180.0 }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayLayout {
@@ -784,6 +788,8 @@ pub struct OverlayLayout {
     pub mulligan_guide: PanelPosition,
     #[serde(default = "default_hearthpilot_panel_pos")]
     pub hearthpilot_panel: PanelPosition,
+    #[serde(default = "default_ai_advisor_panel_pos")]
+    pub ai_advisor_panel: PanelPosition,
 }
 
 impl Default for OverlayLayout {
@@ -802,6 +808,7 @@ impl Default for OverlayLayout {
             discover_pool: default_discover_pool_pos(),
             mulligan_guide: default_mulligan_guide_pos(),
             hearthpilot_panel: default_hearthpilot_panel_pos(),
+            ai_advisor_panel: default_ai_advisor_panel_pos(),
         }
     }
 }
@@ -894,6 +901,8 @@ pub struct AppSettings {
     pub show_highlander_alert: bool,
     #[serde(default = "default_true")]
     pub show_counters: bool,
+    #[serde(default)]
+    pub disabled_counters: Vec<String>,
     #[serde(default = "default_true")]
     pub show_discover_pool: bool,
     #[serde(default = "default_true")]
@@ -918,6 +927,20 @@ pub struct AppSettings {
     pub hearthpilot_python_path: String,
     #[serde(default = "default_hearthpilot_device")]
     pub hearthpilot_device: String, // "auto" | "cuda" | "cpu"
+    #[serde(default)]
+    pub ai_advisor_enabled: bool,
+    #[serde(default)]
+    pub ai_advisor_base_url: String,
+    #[serde(default)]
+    pub ai_advisor_api_key: String,
+    #[serde(default)]
+    pub ai_advisor_live_model: String,
+    #[serde(default)]
+    pub ai_advisor_review_model: String,
+    #[serde(default)]
+    pub ai_advisor_extra_prompt: String,
+    #[serde(default = "default_true")]
+    pub ai_advisor_include_meta: bool,
     pub layout: OverlayLayout,
 }
 
@@ -954,6 +977,7 @@ impl Default for AppSettings {
             show_deck_order: true,
             show_highlander_alert: true,
             show_counters: true,
+            disabled_counters: Vec::new(),
             show_discover_pool: true,
             show_related_cards: true,
             show_mulligan_guide: true,
@@ -966,9 +990,99 @@ impl Default for AppSettings {
             hearthpilot_root: String::new(),
             hearthpilot_python_path: String::new(),
             hearthpilot_device: default_hearthpilot_device(),
+            ai_advisor_enabled: false,
+            ai_advisor_base_url: String::new(),
+            ai_advisor_api_key: String::new(),
+            ai_advisor_live_model: String::new(),
+            ai_advisor_review_model: String::new(),
+            ai_advisor_extra_prompt: String::new(),
+            ai_advisor_include_meta: true,
             layout: OverlayLayout::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiAdvisorConnectionResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiAdvisorLiveResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub prompt_tokens: Option<i64>,
+    #[serde(default)]
+    pub completion_tokens: Option<i64>,
+    #[serde(default)]
+    pub turn: i32,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchAiReview {
+    pub match_id: String,
+    pub model: String,
+    pub review_markdown: String,
+    #[serde(default)]
+    pub prompt_tokens: Option<i64>,
+    #[serde(default)]
+    pub completion_tokens: Option<i64>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewableMatchItem {
+    pub match_id: String,
+    pub result: String,
+    pub player_class: String,
+    pub opponent_class: String,
+    pub game_format: String,
+    pub turns: i32,
+    pub played_at: i64,
+    #[serde(default)]
+    pub deck_name: Option<String>,
+    #[serde(default)]
+    pub went_first: bool,
+    #[serde(default)]
+    pub has_timeline: bool,
+    #[serde(default)]
+    pub has_review: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchTimelineRecord {
+    pub match_id: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub player_class: String,
+    #[serde(default)]
+    pub opponent_class: String,
+    pub timeline_json: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

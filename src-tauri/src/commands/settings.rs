@@ -63,7 +63,30 @@ fn apply_settings_patch(
         }
         base_obj.insert(k.clone(), v.clone());
     }
-    serde_json::from_value::<AppSettings>(base_val).map_err(|e| format!("无效的设置字段: {}", e))
+    let mut parsed =
+        serde_json::from_value::<AppSettings>(base_val).map_err(|e| format!("无效的设置字段: {}", e))?;
+    normalize_ai_settings(&mut parsed)?;
+    normalize_counter_settings(&mut parsed);
+    Ok(parsed)
+}
+
+/// Normalize disabled counter ids against the authoritative catalog.
+pub(crate) fn normalize_counter_settings(settings: &mut AppSettings) {
+    settings.disabled_counters =
+        crate::counters::normalize_disabled_counters(&settings.disabled_counters);
+}
+
+/// Validate AI advisor settings at every persistence boundary (front + back).
+pub(crate) fn normalize_ai_settings(settings: &mut AppSettings) -> Result<(), String> {
+    let raw_url = settings.ai_advisor_base_url.trim().to_string();
+    if raw_url.is_empty() {
+        settings.ai_advisor_base_url.clear();
+    } else {
+        settings.ai_advisor_base_url = crate::ai_advisor::validate_ai_base_url(&raw_url)?;
+    }
+    settings.ai_advisor_extra_prompt =
+        crate::ai_advisor::truncate_extra_prompt(settings.ai_advisor_extra_prompt.trim());
+    Ok(())
 }
 
 #[tauri::command]
@@ -72,22 +95,29 @@ pub(crate) async fn patch_settings(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<AppSettings, String> {
-    let (merged, theme_changed, lock_changed, hp_disabled) = {
+    let (merged, theme_changed, lock_changed, hp_disabled, ai_disabled) = {
         let mut guard = state.settings.lock().unwrap();
         let next = apply_settings_patch(&guard, &patch)?;
         let theme_changed = next.theme_mode != guard.theme_mode;
         let lock_changed = next.overlay_locked != guard.overlay_locked;
         let hp_disabled = guard.hearthpilot_enabled && !next.hearthpilot_enabled;
+        let ai_disabled = guard.ai_advisor_enabled && !next.ai_advisor_enabled;
         let next = state
             .storage
             .lock()
             .unwrap()
             .commit_settings(&mut guard, next)?;
-        (next, theme_changed, lock_changed, hp_disabled)
+        (next, theme_changed, lock_changed, hp_disabled, ai_disabled)
     };
 
     if hp_disabled {
         state.hearthpilot.lock().unwrap().stop(Some(&app));
+    }
+    if ai_disabled {
+        let mut mgr = state.ai_advisor.lock().unwrap();
+        mgr.cancel_live();
+        mgr.cancel_review();
+        mgr.clear_timeline();
     }
 
     if theme_changed {
@@ -132,7 +162,7 @@ pub(crate) async fn save_settings(
     // B3: `active_deck_id` is exclusively owned by deck-selection commands (`set_active_deck`,
     // `delete_deck`, `Decks.log`, `meta_import_deck`). Never let a stale theme/layout settings
     // snapshot overwrite the authoritative `active_deck_id`.
-    let merged = {
+    let (merged, ai_disabled) = {
         let mut guard = state.settings.lock().unwrap();
         let mut next = settings;
         next.active_deck_id = guard.active_deck_id.clone();
@@ -140,19 +170,35 @@ pub(crate) async fn save_settings(
         if next.layout_epoch != guard.layout_epoch {
             return Err("浮窗方案已切换，请使用最新设置".into());
         }
-        state
+        normalize_ai_settings(&mut next)?;
+        normalize_counter_settings(&mut next);
+        let ai_disabled = guard.ai_advisor_enabled && !next.ai_advisor_enabled;
+        let next = state
             .storage
             .lock()
             .unwrap()
-            .commit_settings(&mut guard, next)?
+            .commit_settings(&mut guard, next)?;
+        (next, ai_disabled)
     };
 
+    if ai_disabled {
+        let mut mgr = state.ai_advisor.lock().unwrap();
+        mgr.cancel_live();
+        mgr.cancel_review();
+        mgr.clear_timeline();
+    }
     apply_main_window_theme(&app, &merged.theme_mode);
     if let Some(overlay) = app.get_webview_window("overlay") {
         let _ = overlay.set_ignore_cursor_events(merged.overlay_locked);
     }
     let _ = app.emit("overlay-settings-updated", &merged);
     Ok(merged)
+}
+
+#[tauri::command]
+pub(crate) async fn list_counter_definitions(
+) -> Result<Vec<crate::counters::CounterDefinition>, String> {
+    Ok(crate::counters::counter_definitions())
 }
 
 #[cfg(test)]
@@ -287,4 +333,131 @@ mod tests {
         assert_eq!(after_drag.layout.opponent_panel.x, 800.0);
         assert_eq!(after_drag.layout.opponent_panel.y, 120.0);
     }
+
+    #[test]
+    fn legacy_settings_default_ai_advisor_fields_and_validate_url() {
+        let mut raw = serde_json::to_value(AppSettings::default()).unwrap();
+        let obj = raw.as_object_mut().unwrap();
+        for key in [
+            "aiAdvisorEnabled",
+            "aiAdvisorBaseUrl",
+            "aiAdvisorApiKey",
+            "aiAdvisorLiveModel",
+            "aiAdvisorReviewModel",
+            "aiAdvisorExtraPrompt",
+            "aiAdvisorIncludeMeta",
+        ] {
+            obj.remove(key);
+        }
+        if let Some(layout) = obj.get_mut("layout").and_then(|v| v.as_object_mut()) {
+            layout.remove("aiAdvisorPanel");
+            layout.remove("hearthpilotPanel");
+        }
+        let parsed: AppSettings = serde_json::from_value(raw).unwrap();
+        assert!(!parsed.ai_advisor_enabled);
+        assert_eq!(parsed.ai_advisor_base_url, "");
+        assert_eq!(parsed.ai_advisor_api_key, "");
+        assert_eq!(parsed.ai_advisor_live_model, "");
+        assert_eq!(parsed.ai_advisor_review_model, "");
+        assert_eq!(parsed.ai_advisor_extra_prompt, "");
+        assert!(parsed.ai_advisor_include_meta);
+        assert!(parsed.layout.ai_advisor_panel.x > 0.0);
+        assert!(parsed.layout.hearthpilot_panel.x > 0.0);
+
+        // Invalid URLs are rejected before persistence.
+        for bad in [
+            "http://api.example.com/v1",
+            "https://user:pass@api.example.com/v1",
+            "https://api.example.com/v1?x=1",
+            "https://api.example.com/v1#frag",
+            "https://api.example.com/v1/../x",
+        ] {
+            let err = apply_settings_patch(&parsed, &serde_json::json!({ "aiAdvisorBaseUrl": bad }))
+                .unwrap_err();
+            assert!(
+                ["Base URL", "回环", "凭据", "查询参数", "片段", "路径穿越", "仅允许", "localhost"]
+                    .iter()
+                    .any(|needle| err.contains(needle)),
+                "unexpected error: {err}"
+            );
+        }
+        // Loopback http and https are accepted and normalized; extra prompt is capped at 600 chars.
+        let ok = apply_settings_patch(
+            &parsed,
+            &serde_json::json!({
+                "aiAdvisorBaseUrl": "https://api.deepseek.com/v1/",
+                "aiAdvisorExtraPrompt": "字".repeat(800),
+                "aiAdvisorEnabled": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok.ai_advisor_base_url, "https://api.deepseek.com/v1");
+        assert_eq!(ok.ai_advisor_extra_prompt.chars().count(), 600);
+        assert!(ok.ai_advisor_enabled);
+        let local = apply_settings_patch(
+            &ok,
+            &serde_json::json!({ "aiAdvisorBaseUrl": "http://127.0.0.1:11434/v1" }),
+        )
+        .unwrap();
+        assert_eq!(local.ai_advisor_base_url, "http://127.0.0.1:11434/v1");
+    }
+
+
+    #[test]
+    fn disabled_counters_legacy_defaults_and_normalization() {
+        // Old settings JSON without disabledCounters deserializes to empty (= all enabled).
+        let mut raw = serde_json::to_value(AppSettings::default()).unwrap();
+        raw.as_object_mut().unwrap().remove("disabledCounters");
+        let parsed: AppSettings = serde_json::from_value(raw).unwrap();
+        assert!(parsed.disabled_counters.is_empty());
+
+        // Unknown keys remain ignored and legacy fields are still accepted.
+        let mut with_legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        with_legacy.as_object_mut().unwrap().remove("disabledCounters");
+        with_legacy["metaLastUrl"] = serde_json::json!("https://old.example");
+        let parsed2: AppSettings = serde_json::from_value(with_legacy).unwrap();
+        assert!(parsed2.disabled_counters.is_empty());
+
+        // Patch normalization: trim, drop unknown/empty/duplicates, preserve order.
+        let patched = apply_settings_patch(
+            &parsed,
+            &serde_json::json!({
+                "disabledCounters": [
+                    " cthun ",
+                    "not_a_counter",
+                    "corpses",
+                    "",
+                    "cthun",
+                    "corpses",
+                    "  ",
+                    "jade_guardians"
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            patched.disabled_counters,
+            vec!["cthun", "corpses", "jade_guardians"]
+        );
+
+        // Every catalog id is accepted and stays in order.
+        let all_ids: Vec<String> = crate::counters::COUNTER_CATALOG
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+        let patched_all = apply_settings_patch(
+            &parsed,
+            &serde_json::json!({ "disabledCounters": all_ids }),
+        )
+        .unwrap();
+        assert_eq!(patched_all.disabled_counters, all_ids);
+
+        // Catalog has 41 unique ids and definitions command returns JSON-friendly camelCase.
+        assert_eq!(all_ids.len(), 41);
+        let defs = crate::counters::counter_definitions();
+        let value = serde_json::to_value(&defs[0]).unwrap();
+        assert!(value.get("categoryLabel").is_some());
+        assert!(value.get("description").is_some());
+    }
+
 }

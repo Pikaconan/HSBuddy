@@ -31,6 +31,7 @@ import { PlayerPanel } from "./PlayerPanel";
 import { OpponentPanel } from "./OpponentPanel";
 import { BoardPanels } from "./BoardPanels";
 import { HearthPilotPanel } from "./HearthPilotPanel";
+import { AiAdvisorPanel } from "./AiAdvisorPanel";
 import { HoverPreview } from "./HoverPreview";
 
 export const OverlayApp: React.FC = () => {
@@ -574,6 +575,10 @@ export const OverlayApp: React.FC = () => {
     x: 268,
     y: Math.max(120, Math.round(window.innerHeight * 0.22)),
   };
+  const defaultAiAdvisorPos: PanelPosition = {
+    x: Math.max(16, window.innerWidth - 380),
+    y: 180,
+  };
 
   const baseLayout: Required<OverlayLayout> = settings?.layout
     ? {
@@ -587,6 +592,7 @@ export const OverlayApp: React.FC = () => {
         discoverPool: settings.layout.discoverPool ?? defaultDiscoverPoolPos,
         mulliganGuide: settings.layout.mulliganGuide ?? defaultMulliganGuidePos,
         hearthpilotPanel: settings.layout.hearthpilotPanel ?? defaultHearthPilotPos,
+        aiAdvisorPanel: settings.layout.aiAdvisorPanel ?? defaultAiAdvisorPos,
       }
     : {
         playerDeck: { x: Math.max(16, window.innerWidth - 260), y: 40 },
@@ -602,6 +608,7 @@ export const OverlayApp: React.FC = () => {
         discoverPool: defaultDiscoverPoolPos,
         mulliganGuide: defaultMulliganGuidePos,
         hearthpilotPanel: defaultHearthPilotPos,
+        aiAdvisorPanel: defaultAiAdvisorPos,
       };
 
   const layout = { ...baseLayout, ...draft };
@@ -655,6 +662,10 @@ export const OverlayApp: React.FC = () => {
       hearthpilotPanel: {
         x: 268,
         y: Math.max(120, Math.round(window.innerHeight * 0.22)),
+      },
+      aiAdvisorPanel: {
+        x: Math.max(16, window.innerWidth - 380),
+        y: 180,
       },
     };
     pending.current = defaultLayout;
@@ -740,6 +751,7 @@ export const OverlayApp: React.FC = () => {
           controls={controls}
           state={state}
           showCounters={settings?.showCounters ?? true}
+          disabledCounters={settings?.disabledCounters ?? []}
           registerTarget={registerTarget}
           registerScrollContainer={registerScrollContainer}
         />
@@ -766,6 +778,14 @@ export const OverlayApp: React.FC = () => {
         state={state}
         settings={settings}
         hpState={hpState}
+        visible={showGameplayPanels}
+        registerInteractiveTarget={registerInteractiveTarget}
+        registerScrollContainer={registerScrollContainer}
+      />
+      <AiAdvisorPanel
+        controls={controls}
+        state={state}
+        settings={settings}
         visible={showGameplayPanels}
         registerInteractiveTarget={registerInteractiveTarget}
         registerScrollContainer={registerScrollContainer}

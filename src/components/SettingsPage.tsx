@@ -20,6 +20,8 @@ import {
   X,
 } from "lucide-react";
 import { OverlayProfiles } from "./OverlayProfiles";
+import { CounterSettingsModal } from "./CounterSettingsModal";
+import { countEnabledCounters } from "../lib/counters";
 import { api } from "../lib/tauri";
 import {
   normalizeOverlayThemeMode,
@@ -28,6 +30,7 @@ import {
 import type {
   AppSettings,
   CardDbStatus,
+  CounterDefinition,
   FfmpegDetectResult,
   LogConfigStatus,
   OverlayThemeMode,
@@ -212,12 +215,27 @@ export const SettingsPage: React.FC<Props> = ({
   const [detectingFfmpeg, setDetectingFfmpeg] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [appLogPath, setAppLogPath] = useState<string>("");
+  const [counterDefs, setCounterDefs] = useState<CounterDefinition[]>([]);
+  const [counterModalOpen, setCounterModalOpen] = useState(false);
 
   useEffect(() => {
     api
       .getAppLogPath()
       .then(setAppLogPath)
       .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listCounterDefinitions()
+      .then((defs) => {
+        if (active) setCounterDefs(Array.isArray(defs) ? defs : []);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -294,6 +312,14 @@ export const SettingsPage: React.FC<Props> = ({
     const saved = await api.patchSettings(patch);
     onSettingsChanged(saved);
   };
+
+  const enabledCounterCount = countEnabledCounters(
+    counterDefs,
+    settings?.disabledCounters ?? []
+  );
+  const totalCounterCount = counterDefs.length;
+  const someCountersDisabled =
+    totalCounterCount > 0 && enabledCounterCount < totalCounterCount;
 
   const handleSaveRecordingDir = async () => {
     await updateSettings({ recordingDir: recordingDirDraft.trim() });
@@ -1014,10 +1040,33 @@ export const SettingsPage: React.FC<Props> = ({
               title="机制专属计数器（整合于回合计时条）"
               description="按需在回合计时浮窗下方整合展示克苏恩、兆示、死亡之翼减费、灌注、延系、亚煞极随从法力及疲劳伤害"
               right={
-                <ToggleSwitch
-                  checked={settings.showCounters ?? true}
-                  onChange={(v) => updateSettings({ showCounters: v })}
-                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCounterModalOpen(true)}
+                    title="逐个管理机制计数器开关"
+                    className="apple-btn-secondary inline-flex h-5 items-center gap-1 rounded-lg px-2 text-[10px] font-medium leading-none whitespace-nowrap cursor-pointer"
+                  >
+                    <Sliders className="h-3 w-3" />
+                    管理单项 (
+                    <span
+                      className={
+                        someCountersDisabled
+                          ? "font-semibold text-amber-600 dark:text-amber-300"
+                          : "font-semibold"
+                      }
+                    >
+                      {totalCounterCount > 0
+                        ? `${enabledCounterCount}/${totalCounterCount}`
+                        : "—/—"}
+                    </span>
+                    )
+                  </button>
+                  <ToggleSwitch
+                    checked={settings.showCounters ?? true}
+                    onChange={(v) => updateSettings({ showCounters: v })}
+                  />
+                </div>
               }
             />
             <SettingRow
@@ -1170,6 +1219,15 @@ export const SettingsPage: React.FC<Props> = ({
           </button>
         </div>
       </section>
+
+      {counterModalOpen && (
+        <CounterSettingsModal
+          settings={settings}
+          definitions={counterDefs}
+          onClose={() => setCounterModalOpen(false)}
+          onSettingsChanged={onSettingsChanged}
+        />
+      )}
     </div>
   );
 };

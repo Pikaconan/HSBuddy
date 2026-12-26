@@ -27,7 +27,14 @@ fn fresh_database_is_versioned_and_second_launch_does_no_ddl() {
     let dir = std::env::temp_dir().join(format!("hearthlens-migrate-{}", uuid::Uuid::new_v4()));
     let path = dir.join("test.db");
     let storage = Storage::open(&path).unwrap();
-    assert_eq!(scalar(&storage.conn, "PRAGMA user_version"), 1);
+    assert_eq!(scalar(&storage.conn, "PRAGMA user_version"), 2);
+    assert_eq!(
+        scalar(
+            &storage.conn,
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('match_timelines','match_ai_reviews','idx_match_timelines_created_at')"
+        ),
+        3
+    );
     let cookie = scalar(&storage.conn, "PRAGMA schema_version");
     drop(storage);
     let reopened = Storage::open(&path).unwrap();
@@ -176,7 +183,7 @@ fn conflicting_guide_rows_roll_back_all_changes_and_allow_retry() {
     db.execute("DELETE FROM mulligan_guides WHERE rowid=2", [])
         .unwrap();
     migrations::migrate(&mut db).unwrap();
-    assert_eq!(scalar(&db, "PRAGMA user_version"), 1);
+    assert_eq!(scalar(&db, "PRAGMA user_version"), 2);
     assert_eq!(scalar(&db, "SELECT count(*) FROM mulligan_guides"), 1);
 }
 
@@ -197,4 +204,73 @@ fn unsupported_schema_is_not_downgraded() {
     assert!(migrations::migrate(&mut db).unwrap_err().contains("99"));
     assert_eq!(scalar(&db, "PRAGMA user_version"), 99);
     assert_eq!(scalar(&db, "SELECT count(*) FROM sqlite_schema"), 0);
+}
+
+
+#[test]
+fn upgrade_from_v1_to_v2_preserves_all_data_and_is_idempotent() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    db.execute_batch(
+        "INSERT INTO decks VALUES ('d','fixture','MAGE',2,'code','[]',1,2,'42','arch','sig');
+         INSERT INTO matches VALUES ('m1','d','fixture','MAGE','DRUID',NULL,'STANDARD','WIN',1,5,50,100);
+         INSERT INTO mulligan_guides VALUES ('deck:42',2,'all','coin','ALL','42',NULL,'url','[]',123);
+         INSERT INTO recordings VALUES ('r1','m1','fixture.mp4',1024,50,1280,720,60,1,1,0,'[]',100);
+         INSERT INTO bnet_accounts (id,account_email,display_name,region,created_at,updated_at)
+             VALUES ('id','fixture@example.invalid','fixture','CN',1,1);
+         INSERT INTO news_cache VALUES ('official','url','http','[]',123);
+         INSERT INTO deleted_match_recording_intents VALUES ('old',1,12);
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    migrations::migrate(&mut db).unwrap();
+    assert_eq!(scalar(&db, "PRAGMA user_version"), 2);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('match_timelines','match_ai_reviews','idx_match_timelines_created_at')"
+        ),
+        3
+    );
+    assert_eq!(scalar(&db, "SELECT count(*) FROM decks"), 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM matches"), 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM mulligan_guides"), 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM recordings"), 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM bnet_accounts"), 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM news_cache"), 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM deleted_match_recording_intents"), 1);
+
+    // New tables accept writes and keep the expected columns.
+    db.execute_batch(
+        "INSERT INTO match_timelines (match_id, format, player_class, opponent_class, timeline_json, created_at)
+             VALUES ('m1','STANDARD','MAGE','DRUID','{}',100);
+         INSERT INTO match_ai_reviews (match_id, model, review_markdown, prompt_tokens, completion_tokens, created_at)
+             VALUES ('m1','model','## 本局总评',10,20,100);",
+    )
+    .unwrap();
+    let cookie = scalar(&db, "PRAGMA schema_version");
+    migrations::migrate(&mut db).unwrap();
+    assert_eq!(scalar(&db, "PRAGMA user_version"), 2);
+    assert_eq!(scalar(&db, "PRAGMA schema_version"), cookie);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM match_timelines"), 1);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM match_ai_reviews"), 1);
+}
+
+#[test]
+fn fresh_database_uses_both_migration_steps_from_version_zero() {
+    // schema_v1 pre-populated + user_version 0 should run 0 -> 1 -> 2 and land on 2.
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema_v1.sql")).unwrap();
+    db.execute_batch("INSERT INTO decks (id,name,hero_class,format,deck_code,cards_json,created_at,updated_at) VALUES ('d','fixture','MAGE',2,'code','[]',1,2);")
+        .unwrap();
+    migrations::migrate(&mut db).unwrap();
+    assert_eq!(scalar(&db, "PRAGMA user_version"), 2);
+    assert_eq!(scalar(&db, "SELECT count(*) FROM decks"), 1);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM sqlite_schema WHERE name='match_timelines'"
+        ),
+        1
+    );
 }

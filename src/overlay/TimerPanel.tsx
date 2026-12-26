@@ -1,4 +1,5 @@
 import { Flame, Timer } from "lucide-react";
+import { filterEnabledCounters } from "../lib/counters";
 import { type GameStateSnapshot, type MechanicCounter } from "../types/tracker";
 import { DraggablePanel, type PanelControls } from "./DraggablePanel";
 import { type OverlayTargets } from "./targets";
@@ -24,6 +25,7 @@ interface TimerPanelProps {
   controls: PanelControls;
   state: GameStateSnapshot | null;
   showCounters: boolean;
+  disabledCounters?: string[];
   registerTarget: OverlayTargets["registerTarget"];
   registerScrollContainer: OverlayTargets["registerScrollContainer"];
 }
@@ -32,6 +34,7 @@ export function TimerPanel({
   controls,
   state,
   showCounters,
+  disabledCounters,
   registerTarget,
   registerScrollContainer,
 }: TimerPanelProps) {
@@ -42,8 +45,12 @@ export function TimerPanel({
   const isRope = (state?.turnSecondsRemaining ?? 75) <= 15;
   const playerCounters = state?.playerCounters ?? [];
   const opponentCounters = state?.opponentCounters ?? [];
-  const visiblePlayerCounters = showCounters ? playerCounters : [];
-  const visibleOpponentCounters = showCounters ? opponentCounters : [];
+  const visiblePlayerCounters = showCounters
+    ? filterEnabledCounters(playerCounters, disabledCounters)
+    : [];
+  const visibleOpponentCounters = showCounters
+    ? filterEnabledCounters(opponentCounters, disabledCounters)
+    : [];
   const hasPlayer = visiblePlayerCounters.length > 0;
   const hasOpponent = visibleOpponentCounters.length > 0;
   const hasCounters = hasPlayer || hasOpponent;

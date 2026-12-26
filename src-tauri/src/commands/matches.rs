@@ -47,6 +47,8 @@ pub(crate) async fn delete_match(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    // Cancel any in-flight AI review for this match before deleting it.
+    state.ai_advisor.lock().unwrap().cancel_review_for_match(&id);
     pending::delete_match(&state, &app, &id, delete_recording.unwrap_or(false))?;
     let _ = app.emit("matches-updated", ());
     Ok(())

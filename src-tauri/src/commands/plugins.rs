@@ -2,6 +2,9 @@ use crate::hearthpilot::{
     build_active_deck_payload, check_environment, open_plugin_url, pick_local_path,
     HearthPilotEnvCheck, HearthPilotState,
 };
+use crate::models::{
+    AiAdvisorConnectionResult, AiAdvisorLiveResponse, MatchAiReview, ReviewableMatchItem,
+};
 use crate::{overlay_win32, AppState};
 use std::time::Duration;
 use tauri::{AppHandle, State};
@@ -156,4 +159,65 @@ pub(crate) async fn open_plugin_url_cmd(url: String) -> Result<(), String> {
 #[tauri::command]
 pub(crate) async fn open_external_url(url: String) -> Result<(), String> {
     crate::external_url::open_web_url(&url)
+}
+
+#[tauri::command]
+pub(crate) async fn test_ai_advisor_connection(
+    base_url: String,
+    api_key: String,
+    model: Option<String>,
+) -> Result<AiAdvisorConnectionResult, String> {
+    Ok(crate::ai_advisor::test_connection(&base_url, &api_key, model.as_deref()).await)
+}
+
+#[tauri::command]
+pub(crate) async fn ask_ai_advisor_live(
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<AiAdvisorLiveResponse, String> {
+    crate::ai_advisor::ask_live(&app, &state).await
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_ai_advisor_live(state: State<'_, AppState>) -> Result<(), String> {
+    crate::ai_advisor::cancel_live(&state);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_ai_advisor_review(
+    match_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    crate::ai_advisor::cancel_review(&state, match_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn generate_match_ai_review(
+    match_id: String,
+    force: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<MatchAiReview, String> {
+    crate::ai_advisor::generate_review(&state, &match_id, force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub(crate) async fn get_match_ai_review(
+    match_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<MatchAiReview>, String> {
+    state.storage.lock().unwrap().get_match_review(&match_id)
+}
+
+#[tauri::command]
+pub(crate) async fn list_reviewable_matches(
+    limit: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<ReviewableMatchItem>, String> {
+    state
+        .storage
+        .lock()
+        .unwrap()
+        .list_reviewable_matches(limit.unwrap_or(5))
 }

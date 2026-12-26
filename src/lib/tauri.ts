@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AiAdvisorConnectionResult,
+  AiAdvisorLiveResponse,
   AppSettings,
   BnetAccount,
   BnetPathDetectResult,
@@ -12,6 +14,7 @@ import type {
   CardInfo,
   CardPageResult,
   CardQueryFilter,
+  CounterDefinition,
   CursorPosEvent,
   DailyReportOverview,
   Deck,
@@ -24,6 +27,7 @@ import type {
   HearthPilotEnvCheck,
   HearthPilotState,
   LogConfigStatus,
+  MatchAiReview,
   MatchPageResult,
   MatchQueryFilter,
   MatchRecord,
@@ -39,6 +43,7 @@ import type {
   RecordingListItem,
   RecordingStorageSummary,
   ResolvedDeckCard,
+  ReviewableMatchItem,
 } from "../types/tracker";
 
 // All windows use the revision committed by SQLite. Within a window keep
@@ -90,6 +95,8 @@ export const api = {
 
   getPendingWarning: () => invoke<string | null>("get_pending_warning"),
   getSettings: () => invoke<AppSettings>("get_settings").then(newest),
+  listCounterDefinitions: () =>
+    invoke<CounterDefinition[]>("list_counter_definitions"),
   patchSettings: (
     patch: Omit<Partial<AppSettings>, "layout"> & {
       layout?: Partial<AppSettings["layout"]>;
@@ -273,6 +280,23 @@ export const api = {
     }),
   openPluginUrl: (url: string) => invoke<void>("open_plugin_url_cmd", { url }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  testAiAdvisorConnection: (baseUrl: string, apiKey: string, model?: string | null) =>
+    invoke<AiAdvisorConnectionResult>("test_ai_advisor_connection", {
+      baseUrl,
+      apiKey,
+      model: model || null,
+    }),
+  askAiAdvisorLive: () => invoke<AiAdvisorLiveResponse>("ask_ai_advisor_live"),
+  cancelAiAdvisorLive: () => invoke<void>("cancel_ai_advisor_live"),
+  cancelAiAdvisorReview: (matchId?: string | null) =>
+    invoke<void>("cancel_ai_advisor_review", { matchId: matchId ?? null }),
+  generateMatchAiReview: (matchId: string, force = false) =>
+    invoke<MatchAiReview>("generate_match_ai_review", { matchId, force }),
+  getMatchAiReview: (matchId: string) =>
+    invoke<MatchAiReview | null>("get_match_ai_review", { matchId }),
+  listReviewableMatches: (limit = 5) =>
+    invoke<ReviewableMatchItem[]>("list_reviewable_matches", { limit }),
 };
 
 export function installFrontendErrorLogging(windowTag: string): void {

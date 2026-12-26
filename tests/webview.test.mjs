@@ -13,6 +13,7 @@ import {
   rankLabel,
   resolveMetaApiBaseUrl,
   resolveMetaSlices,
+  sanitizeMetaErrorMessage,
   slicesForKind,
   validateMetaApiBaseUrl,
 } from "../src/lib/metaCloud.ts";
@@ -130,4 +131,26 @@ test("meta slice selection only exposes slices present in the manifest", () => {
     { key: "ok_meta", kind: "meta", format: 2, rank: "d5l", period: "3d", path: "/v1/snapshots/ok_meta.json" },
   ]);
   assert.deepEqual(dirty.map((s) => s.key), ["ok_meta"]);
+});
+
+
+test("meta cloud error messages are masked before rendering", () => {
+  const raw = `请求失败: error sending request for url (${DEFAULT_META_API_BASE_URL}/v1/manifest.json)`;
+  const clean = sanitizeMetaErrorMessage(raw);
+  for (const forbidden of [
+    DEFAULT_META_API_BASE_URL,
+    "workers.dev",
+    "hearthlens-data",
+    "https://",
+    "http://",
+  ]) {
+    assert.equal(clean.includes(forbidden), false, `leaked ${forbidden}: ${clean}`);
+  }
+  const env = sanitizeMetaErrorMessage("云端失败 https://override.example.com/api 与 http://127.0.0.1:8787/v1");
+  assert.equal(env.includes("https://"), false);
+  assert.equal(env.includes("http://"), false);
+  assert.equal(env.includes("example.com"), false);
+  assert.equal(env.includes("127.0.0.1"), false);
+  assert.equal(sanitizeMetaErrorMessage(""), "");
+  assert.equal(sanitizeMetaErrorMessage(null), "");
 });

@@ -196,6 +196,14 @@ export interface SideboardGroup {
   cards: ResolvedDeckCard[];
 }
 
+export interface CounterDefinition {
+  id: string;
+  label: string;
+  category: string;
+  categoryLabel: string;
+  description: string;
+}
+
 export interface MechanicCounter {
   id: string;
   label: string;
@@ -539,6 +547,7 @@ export interface OverlayLayout {
   discoverPool?: PanelPosition;
   mulliganGuide?: PanelPosition;
   hearthpilotPanel?: PanelPosition;
+  aiAdvisorPanel?: PanelPosition;
 }
 
 export type RecordingQuality = "ultra60" | "native60" | "1080p60";
@@ -584,6 +593,7 @@ export interface AppSettings {
   showDeckOrder?: boolean;
   showHighlanderAlert?: boolean;
   showCounters?: boolean;
+  disabledCounters?: string[];
   showDiscoverPool?: boolean;
   showRelatedCards?: boolean;
   showMulliganGuide?: boolean;
@@ -596,7 +606,58 @@ export interface AppSettings {
   hearthpilotRoot?: string;
   hearthpilotPythonPath?: string;
   hearthpilotDevice?: "auto" | "cuda" | "cpu" | string;
+  aiAdvisorEnabled?: boolean;
+  aiAdvisorBaseUrl?: string;
+  aiAdvisorApiKey?: string;
+  aiAdvisorLiveModel?: string;
+  aiAdvisorReviewModel?: string;
+  aiAdvisorExtraPrompt?: string;
+  aiAdvisorIncludeMeta?: boolean;
   layout: OverlayLayout;
+}
+
+export interface AiAdvisorConnectionResult {
+  ok: boolean;
+  latencyMs: number;
+  model?: string | null;
+  message: string;
+}
+
+export interface AiAdvisorLiveResponse {
+  ok: boolean;
+  cancelled?: boolean;
+  content?: string;
+  model?: string | null;
+  latencyMs?: number;
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  turn?: number;
+  phase?: string;
+  error?: string | null;
+}
+
+export interface MatchAiReview {
+  matchId: string;
+  model: string;
+  reviewMarkdown: string;
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  createdAt: number;
+  cached?: boolean;
+}
+
+export interface ReviewableMatchItem {
+  matchId: string;
+  result: "WIN" | "LOSS" | "TIE" | string;
+  playerClass: string;
+  opponentClass: string;
+  gameFormat: string;
+  turns: number;
+  playedAt: number;
+  deckName?: string | null;
+  wentFirst?: boolean;
+  hasTimeline?: boolean;
+  hasReview?: boolean;
 }
 
 export interface MetaActionToast {

@@ -8,13 +8,11 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
-  Download,
   ExternalLink,
   Flame,
   Layers,
   RefreshCw,
   Search,
-  Target,
   Trophy,
   X,
 } from "lucide-react";
@@ -26,26 +24,19 @@ import {
   pickSliceFor,
   rankLabel,
   resolveMetaSlices,
+  sanitizeMetaErrorMessage,
   slicesForKind,
 } from "../lib/metaCloud";
 import {
   CLASS_META,
   cardTileUrl,
   rarityAccent,
-  type AppSettings,
   type MetaActionToast,
   type MetaCloudSlice,
   type MetaDeckItem,
   type MetaManifestResponse,
   type MetaSliceResponse,
 } from "../types/tracker";
-
-interface Props {
-  settings: AppSettings | null;
-  inGame?: boolean;
-  onSettingsChanged: (s: AppSettings) => void;
-  onDecksChanged: () => void;
-}
 
 type SubTab = "decks" | "meta";
 type SortBy = "winrate" | "games" | "dust";
@@ -56,11 +47,7 @@ function uniqueValues<T>(values: T[]): T[] {
   return Array.from(new Set(values));
 }
 
-export const MetaBrowser: React.FC<Props> = ({
-  inGame = false,
-  onSettingsChanged,
-  onDecksChanged,
-}) => {
+export const MetaBrowser: React.FC = () => {
   const [subTab, setSubTab] = useState<SubTab>("decks");
   const [manifestResp, setManifestResp] = useState<MetaManifestResponse | null>(null);
   const [selectedSliceKey, setSelectedSliceKey] = useState<string | null>(null);
@@ -70,6 +57,17 @@ export const MetaBrowser: React.FC<Props> = ({
   const [refreshing, setRefreshing] = useState(false);
   const [notice, setNotice] = useState<{ tone: "info" | "err" | "ok"; text: string } | null>(null);
 
+  const [isTwoCol, setIsTwoCol] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    try {
+      if (typeof window.matchMedia === "function") {
+        return window.matchMedia("(min-width: 768px)").matches;
+      }
+    } catch {
+      // fall through to innerWidth fallback
+    }
+    return window.innerWidth >= 768;
+  });
   const [activeArchetypeFilter, setActiveArchetypeFilter] = useState<{
     nameZh: string;
     rawName: string;
@@ -100,11 +98,42 @@ export const MetaBrowser: React.FC<Props> = ({
     []
   );
 
-  // Listen to copy/import toasts and card DB readiness (re-decode cached slices when ready).
+  // Responsive two-column deck masonry: wide screens use two independent flex
+  // columns so expanding a card in one column never shifts the other column.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let mql: MediaQueryList | null = null;
+    try {
+      if (typeof window.matchMedia === "function") {
+        mql = window.matchMedia("(min-width: 768px)");
+      }
+    } catch {
+      mql = null;
+    }
+    const apply = (matches?: boolean) => {
+      if (typeof matches === "boolean") setIsTwoCol(matches);
+      else if (mql) setIsTwoCol(mql.matches);
+      else setIsTwoCol(window.innerWidth >= 768);
+    };
+    apply();
+    if (mql) {
+      const onChange = (event: MediaQueryListEvent) => apply(event.matches);
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onChange);
+        return () => mql.removeEventListener("change", onChange);
+      }
+      mql.addListener(onChange);
+      return () => mql.removeListener(onChange);
+    }
+    const onResize = () => apply();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  // Listen to action toasts and card DB readiness (re-decode cached slices when ready).
   useEffect(() => {
     const unlistenToast = events.onMetaActionToast((t) => {
       setToast(t);
-      if (t.kind === "import") onDecksChanged();
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       toastTimerRef.current = window.setTimeout(() => setToast(null), 6500);
     });
@@ -115,7 +144,7 @@ export const MetaBrowser: React.FC<Props> = ({
       void unlistenToast.then((fn) => fn());
       void unlistenCardDb.then((fn) => fn());
     };
-  }, [onDecksChanged]);
+  }, []);
 
   // Load cached manifest first (0ms), then auto-refresh when stale or missing.
   // Config edits are applied explicitly by the save/test handler below.
@@ -463,24 +492,6 @@ export const MetaBrowser: React.FC<Props> = ({
     }
   };
 
-  const handleImportDeck = async (deck: MetaDeckItem, setActive: boolean) => {
-    try {
-      await api.metaImportDeck(deck.deckCode, deck.nameZh, setActive);
-      onDecksChanged();
-    } catch (e) {
-      setNotice({ tone: "err", text: String(e) });
-    }
-  };
-
-  const handleSetActiveImportedDeck = async (deckId: string) => {
-    await api.setActiveDeck(deckId);
-    setToast({
-      kind: "copy",
-      title: "已切换为当前追踪卡组",
-      message: "对局开始后将自动在右侧浮窗追踪该套牌",
-    });
-  };
-
   // Never render stale response data belonging to a previously selected slice.
   const sliceMatchesSelection = Boolean(
     activeSlice &&
@@ -546,7 +557,7 @@ export const MetaBrowser: React.FC<Props> = ({
       if (classFilter !== "ALL" && a.heroClass.toUpperCase() !== classFilter) return false;
       if (minGamesFilter > 0 && (a.games ?? 0) < minGamesFilter) return false;
       if (!q) return true;
-      return (
+    return (
         a.nameZh.toLowerCase().includes(q) ||
         a.rawName.toLowerCase().includes(q) ||
         (CLASS_META[a.heroClass]?.zh ?? "").includes(q)
@@ -604,8 +615,10 @@ export const MetaBrowser: React.FC<Props> = ({
     "—";
   const updatedAt = sliceResp?.updatedAt ?? manifestResp?.manifest?.updatedAt ?? null;
   const sourceLabel = (() => {
-    const src = (manifestResp?.manifest?.source ?? "hsguru").toLowerCase();
-    return src === "hsguru" ? "HSGuru" : src;
+    const raw = manifestResp?.manifest?.source ?? "hsguru";
+    const src = raw.toLowerCase();
+    if (src === "hsguru") return "HSGuru";
+    return sanitizeMetaErrorMessage(raw) || "HSGuru";
   })();
   const statusChip = (() => {
     if (!configured && !manifestResp?.manifest && !sliceResp?.decks && !sliceResp?.tiers) {
@@ -622,6 +635,234 @@ export const MetaBrowser: React.FC<Props> = ({
     }
     return { label: "云端已同步", cls: "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]" };
   })();
+
+      const renderDeckCard = (deck: MetaDeckItem, idx: number) => {
+                    const cls = CLASS_META[deck.heroClass] ?? CLASS_META.NEUTRAL;
+                    const expanded = expandedDeckId === deck.id;
+                    const maxCurve = Math.max(1, ...deck.manaCurve);
+                    const wr = deck.winrate;
+                    const wrBadge =
+                      wr == null
+                        ? "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border)]"
+                        : wr >= 55
+                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35"
+                          : wr >= 50
+                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35"
+                            : "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35";
+
+                    return (
+                      <div
+                        key={deck.id}
+                        className="apple-card apple-card-hover rounded-2xl"
+                      >
+                        <div className="p-3 space-y-2.5">
+                          <div className="flex h-11 items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex h-5 min-w-0 items-center gap-1.5">
+                                <span
+                                  className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-bold leading-none ${cls.bg}`}
+                                >
+                                  {cls.zh}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                                    deck.format === 2
+                                      ? "border-sky-500/30 bg-sky-500/15 text-sky-700 dark:text-sky-300"
+                                      : "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  }`}
+                                >
+                                  {formatLabel(deck.format)}
+                                </span>
+                                <h3 className="min-w-0 truncate text-[13px] font-bold leading-5 text-[var(--text-primary)]">
+                                  {deck.nameZh}
+                                </h3>
+                              </div>
+                              <div className="h-4 truncate text-[10px] leading-4 text-[var(--text-tertiary)]">
+                                {deck.rawName && deck.rawName !== deck.nameZh
+                                  ? deck.rawName
+                                  : "\u00A0"}
+                              </div>
+                            </div>
+                            <div className="flex h-5 shrink-0 items-center">
+                              {wr != null && (
+                                <span
+                                  className={`rounded-lg border px-2 py-0.5 font-mono text-[13px] leading-none font-extrabold ${wrBadge}`}
+                                >
+                                  {wr.toFixed(1)}%
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="apple-subtle flex h-[48px] items-center justify-between gap-2 rounded-xl px-2.5 py-2">
+                            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] leading-4 text-[var(--text-secondary)]">
+                              {deck.games != null && (
+                                <span>
+                                  场次{" "}
+                                  <strong className="font-mono text-[var(--text-primary)]">
+                                    {deck.games.toLocaleString()}
+                                  </strong>
+                                </span>
+                              )}
+                              <span>
+                                尘耗{" "}
+                                <strong className="font-mono text-[var(--accent-text)]">
+                                  {deck.dustCost.toLocaleString()}
+                                </strong>
+                              </span>
+                              {deck.avgTurns != null && (
+                                <span>
+                                  均{" "}
+                                  <strong className="font-mono text-[var(--text-primary)]">
+                                    {deck.avgTurns.toFixed(1)}T
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+
+                            <div
+                              className="flex h-7 shrink-0 items-end gap-0.5"
+                              title="法力曲线 (0费 ~ 7+费)"
+                            >
+                              {deck.manaCurve.map((cnt, costIdx) => (
+                                <div
+                                  key={costIdx}
+                                  className="flex flex-col items-center justify-end h-full w-2.5"
+                                >
+                                  <div
+                                    className="w-full rounded-t bg-[var(--accent)] transition-all"
+                                    style={{
+                                      height: `${cnt > 0 ? Math.max(16, (cnt / maxCurve) * 100) : 6}%`,
+                                      opacity: cnt > 0 ? 0.88 : 0.16,
+                                    }}
+                                  />
+                                  <span className="text-[8px] font-mono text-[var(--text-tertiary)] leading-none mt-0.5">
+                                    {costIdx === 7 ? "7+" : costIdx}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="flex h-7 items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyDeck(deck)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1 text-[11px] font-medium text-[var(--accent-text)] hover:brightness-105 transition"
+                              >
+                                {copiedId === deck.id ? (
+                                  <>
+                                    <Check className="h-3.5 w-3.5 text-emerald-500" /> 已复制
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3.5 w-3.5" /> 复制代码
+                                  </>
+                                )}
+                              </button>
+
+                              {deck.deckUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOpenExternal(deck.deckUrl!)}
+                                  className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium"
+                                  title="在系统浏览器打开只读原卡组页面"
+                                >
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                  原页面
+                                </button>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => setExpandedDeckId(expanded ? null : deck.id)}
+                              className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px]"
+                            >
+                              <Layers className="h-3 w-3" />
+                              {expanded ? "收起卡表" : `卡表 (${deck.totalCards})`}
+                              {expanded ? (
+                                <ChevronUp className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                          </div>
+
+                          {expanded && (
+                            <div className="border-t border-[var(--border)] pt-3 space-y-2.5">
+                              <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                                {deck.cards.map((card) => (
+                                  <div
+                                    key={`${deck.id}-${card.cardId}`}
+                                    title={card.text || card.name}
+                                    className="relative flex items-center justify-between overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px]"
+                                  >
+                                    <div
+                                      className="pointer-events-none absolute inset-y-0 right-0 w-3/5 opacity-30 dark:opacity-40 bg-cover bg-center"
+                                      style={{ backgroundImage: `url(${cardTileUrl(card.cardId)})` }}
+                                    />
+                                    <div className="card-row-fade pointer-events-none absolute inset-0" />
+                                    <div className="relative flex items-center gap-1.5 min-w-0">
+                                      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded bg-[var(--accent)] text-[10px] font-bold text-white">
+                                        {card.cost}
+                                      </span>
+                                      <span
+                                        className="h-1.5 w-1.5 shrink-0 rounded-full ring-1 ring-black/10 dark:ring-white/15"
+                                        style={{ backgroundColor: rarityAccent(card.rarity) }}
+                                      />
+                                      <span className="truncate font-medium text-[var(--text-primary)]">
+                                        {card.name}
+                                      </span>
+                                    </div>
+                                    <span
+                                      className={`relative ml-1 rounded border border-[var(--border)] bg-[var(--bg-elevated)]/90 px-1.5 py-[1px] text-[10px] font-bold ${
+                                        card.rarity.toUpperCase() === "LEGENDARY" && card.count === 1
+                                          ? "text-amber-500"
+                                          : "text-[var(--text-primary)]"
+                                      }`}
+                                    >
+                                      {card.rarity.toUpperCase() === "LEGENDARY" && card.count === 1
+                                        ? "★"
+                                        : `×${card.count}`}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+
+                              {deck.sideboards && deck.sideboards.length > 0 && (
+                                <div className="space-y-1.5 rounded-xl border border-purple-500/25 bg-purple-500/8 p-2.5">
+                                  {deck.sideboards.map((sb) => (
+                                    <div key={sb.ownerDbfId} className="space-y-1">
+                                      <div className="text-[10px] font-semibold text-purple-700 dark:text-purple-300">
+                                        侧板 · {sb.ownerName}
+                                      </div>
+                                      <div className="grid grid-cols-1 gap-1 sm:grid-cols-3">
+                                        {sb.cards.map((sc) => (
+                                          <div
+                                            key={`${sb.ownerDbfId}-${sc.cardId}`}
+                                            className="flex items-center gap-1.5 rounded-lg border border-purple-500/20 bg-[var(--bg-elevated)] px-2 py-1 text-[10px]"
+                                          >
+                                            <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-purple-500/20 text-[9px] font-bold text-purple-700 dark:text-purple-200">
+                                              {sc.cost}
+                                            </span>
+                                            <span className="truncate text-[var(--text-primary)]">
+                                              {sc.name}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+  };
 
   return (
     <div className="mx-auto max-w-7xl space-y-4 pb-8">
@@ -673,7 +914,9 @@ export const MetaBrowser: React.FC<Props> = ({
                 : "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200"
           }`}
         >
-          <span className="break-all leading-relaxed">{notice.text}</span>
+          <span className="break-all leading-relaxed">
+            {sanitizeMetaErrorMessage(notice.text)}
+          </span>
           <button
             type="button"
             onClick={() => setNotice(null)}
@@ -787,19 +1030,14 @@ export const MetaBrowser: React.FC<Props> = ({
                 ) : (
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
                 )}
-                <span className="font-semibold shrink-0">{toast.title}</span>
-                <span className="truncate opacity-85">{toast.message}</span>
+                <span className="font-semibold shrink-0">
+                  {sanitizeMetaErrorMessage(toast.title)}
+                </span>
+                <span className="truncate opacity-85">
+                  {sanitizeMetaErrorMessage(toast.message)}
+                </span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {toast.kind === "import" && toast.deckId && (
-                  <button
-                    type="button"
-                    onClick={() => handleSetActiveImportedDeck(toast.deckId!)}
-                    className="apple-btn-primary rounded-lg px-2.5 py-1 text-[11px] font-semibold"
-                  >
-                    设为当前卡组
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => setToast(null)}
@@ -1033,47 +1271,43 @@ export const MetaBrowser: React.FC<Props> = ({
                     return (
                       <div
                         key={arch.id}
-                        className="apple-card apple-card-hover group overflow-hidden rounded-2xl"
+                        className="apple-card apple-card-hover rounded-2xl"
                       >
-                        <div
-                          className="h-1 w-full"
-                          style={{
-                            background: `linear-gradient(90deg, ${cls.color}, transparent 85%)`,
-                          }}
-                        />
-                        <div className="p-3.5 space-y-3">
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--text-secondary)] shrink-0">
+                        <div className="p-3 space-y-2.5">
+                          <div className="flex h-11 items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex h-5 min-w-0 items-center gap-1.5">
+                                <span className="shrink-0 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none text-[var(--text-secondary)]">
                                   #{idx + 1}
                                 </span>
                                 <span
-                                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold shrink-0 ${cls.bg}`}
+                                  className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10px] font-bold leading-none ${cls.bg}`}
                                 >
                                   {cls.zh}
                                 </span>
+                                <h3 className="min-w-0 truncate text-[13px] font-bold leading-5 text-[var(--text-primary)]">
+                                  {arch.nameZh}
+                                </h3>
                               </div>
-                              <h3 className="truncate text-sm font-bold text-[var(--text-primary)]">
-                                {arch.nameZh}
-                              </h3>
-                              {arch.rawName && arch.rawName !== arch.nameZh && (
-                                <div className="truncate text-[11px] text-[var(--text-tertiary)]">
-                                  {arch.rawName}
-                                </div>
+                              <div className="h-4 truncate text-[10px] leading-4 text-[var(--text-tertiary)]">
+                                {arch.rawName && arch.rawName !== arch.nameZh
+                                  ? arch.rawName
+                                  : "\u00A0"}
+                              </div>
+                            </div>
+                            <div className="flex h-5 shrink-0 items-center">
+                              {wr != null && (
+                                <span
+                                  className={`rounded-lg border px-2 py-0.5 font-mono text-[13px] leading-none font-extrabold ${wrBadge}`}
+                                >
+                                  {wr.toFixed(1)}%
+                                </span>
                               )}
                             </div>
-                            {wr != null && (
-                              <span
-                                className={`shrink-0 rounded-xl border px-2.5 py-1 font-mono text-sm font-extrabold ${wrBadge}`}
-                              >
-                                {wr.toFixed(1)}%
-                              </span>
-                            )}
                           </div>
 
-                          <div className="apple-subtle rounded-xl px-3 py-2 space-y-1.5">
-                            <div className="flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                          <div className="apple-subtle flex h-[48px] flex-col justify-center gap-1.5 rounded-xl px-2.5 py-2">
+                            <div className="flex items-center justify-between text-[11px] leading-4 text-[var(--text-secondary)]">
                               <span>
                                 出场率{" "}
                                 <strong className="font-mono text-[var(--text-primary)]">
@@ -1087,7 +1321,7 @@ export const MetaBrowser: React.FC<Props> = ({
                                 </strong>
                               </span>
                             </div>
-                            {popPct != null && (
+                            {popPct != null ? (
                               <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/8">
                                 <div
                                   className="h-full rounded-full transition-all"
@@ -1098,18 +1332,20 @@ export const MetaBrowser: React.FC<Props> = ({
                                   }}
                                 />
                               </div>
+                            ) : (
+                              <div className="h-1.5 w-full rounded-full bg-black/5 dark:bg-white/5" />
                             )}
                           </div>
 
-                          <div className="flex items-center justify-end gap-1.5">
+                          <div className="flex h-7 items-center justify-end gap-1.5">
                             {arch.archetypeUrl && (
                               <button
                                 type="button"
                                 onClick={() => void handleOpenExternal(arch.archetypeUrl!)}
-                                className="apple-btn-secondary inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-medium"
+                                className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium"
                                 title="在系统浏览器打开只读原型页面"
                               >
-                                <ExternalLink className="h-3 w-3" />
+                                <ExternalLink className="h-3.5 w-3.5" />
                                 原页面
                               </button>
                             )}
@@ -1134,7 +1370,7 @@ export const MetaBrowser: React.FC<Props> = ({
                                 );
                                 if (deckSlice) setSelectedSliceKey(deckSlice.key);
                               }}
-                              className="inline-flex items-center gap-1 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-text)] hover:brightness-105 transition"
+                              className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-semibold text-[var(--accent-text)] hover:brightness-105 transition"
                             >
                               查看热门构筑
                               <ChevronRight className="h-3.5 w-3.5" />
@@ -1318,265 +1554,24 @@ export const MetaBrowser: React.FC<Props> = ({
                   当前职业或搜索关键词下暂无匹配卡组
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-                  {filteredDecks.map((deck) => {
-                    const cls = CLASS_META[deck.heroClass] ?? CLASS_META.NEUTRAL;
-                    const expanded = expandedDeckId === deck.id;
-                    const maxCurve = Math.max(1, ...deck.manaCurve);
-                    const wr = deck.winrate;
-                    const wrBadge =
-                      wr == null
-                        ? "bg-[var(--bg-subtle)] text-[var(--text-secondary)] border-[var(--border)]"
-                        : wr >= 55
-                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35"
-                          : wr >= 50
-                            ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/35"
-                            : "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35";
-
-                    return (
-                      <div
-                        key={deck.id}
-                        className="apple-card apple-card-hover overflow-hidden rounded-2xl"
-                      >
-                        <div
-                          className="h-1 w-full"
-                          style={{
-                            background: `linear-gradient(90deg, ${cls.color}, transparent 85%)`,
-                          }}
-                        />
-                        <div className="p-4 space-y-3">
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span
-                                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${cls.bg}`}
-                                >
-                                  {cls.zh}
-                                </span>
-                                <span
-                                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
-                                    deck.format === 2
-                                      ? "border-sky-500/30 bg-sky-500/15 text-sky-700 dark:text-sky-300"
-                                      : "border-amber-500/30 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                                  }`}
-                                >
-                                  {formatLabel(deck.format)}
-                                </span>
-                                <h3 className="truncate text-sm font-bold text-[var(--text-primary)]">
-                                  {deck.nameZh}
-                                </h3>
-                              </div>
-                              {deck.rawName && deck.rawName !== deck.nameZh && (
-                                <div className="truncate text-[11px] text-[var(--text-tertiary)]">
-                                  {deck.rawName}
-                                </div>
-                              )}
-                            </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              {wr != null && (
-                                <span
-                                  className={`rounded-xl border px-2.5 py-1 font-mono text-sm font-extrabold ${wrBadge}`}
-                                >
-                                  {wr.toFixed(1)}%
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="apple-subtle flex items-end justify-between gap-3 rounded-xl px-3 py-2">
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
-                              {deck.games != null && (
-                                <span>
-                                  场次{" "}
-                                  <strong className="font-mono text-[var(--text-primary)]">
-                                    {deck.games.toLocaleString()}
-                                  </strong>
-                                </span>
-                              )}
-                              <span>
-                                尘耗{" "}
-                                <strong className="font-mono text-[var(--accent-text)]">
-                                  {deck.dustCost.toLocaleString()}
-                                </strong>
-                              </span>
-                              {deck.avgTurns != null && (
-                                <span>
-                                  均{" "}
-                                  <strong className="font-mono text-[var(--text-primary)]">
-                                    {deck.avgTurns.toFixed(1)}T
-                                  </strong>
-                                </span>
-                              )}
-                            </div>
-
-                            <div
-                              className="flex items-end gap-1 h-7 shrink-0"
-                              title="法力曲线 (0费 ~ 7+费)"
-                            >
-                              {deck.manaCurve.map((cnt, costIdx) => (
-                                <div
-                                  key={costIdx}
-                                  className="flex flex-col items-center justify-end h-full w-2.5"
-                                >
-                                  <div
-                                    className="w-full rounded-t bg-[var(--accent)] transition-all"
-                                    style={{
-                                      height: `${cnt > 0 ? Math.max(16, (cnt / maxCurve) * 100) : 6}%`,
-                                      opacity: cnt > 0 ? 0.88 : 0.16,
-                                    }}
-                                  />
-                                  <span className="text-[8px] font-mono text-[var(--text-tertiary)] leading-none mt-0.5">
-                                    {costIdx === 7 ? "7+" : costIdx}
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => void handleCopyDeck(deck)}
-                                className="inline-flex items-center gap-1 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs font-medium text-[var(--accent-text)] hover:brightness-105 transition"
-                              >
-                                {copiedId === deck.id ? (
-                                  <>
-                                    <Check className="h-3.5 w-3.5 text-emerald-500" /> 已复制
-                                  </>
-                                ) : (
-                                  <>
-                                    <Copy className="h-3.5 w-3.5" /> 复制代码
-                                  </>
-                                )}
-                              </button>
-
-                              <button
-                                type="button"
-                                onClick={() => void handleImportDeck(deck, false)}
-                                className="apple-btn-primary inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-semibold"
-                              >
-                                <Download className="h-3.5 w-3.5" />
-                                导入卡组库
-                              </button>
-
-                              <button
-                                type="button"
-                                disabled={inGame}
-                                onClick={() => void handleImportDeck(deck, true)}
-                                className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40 disabled:cursor-not-allowed transition"
-                                title={
-                                  inGame
-                                    ? "对局进行中不可切换追踪卡组（可使用左侧「导入卡组库」）"
-                                    : "静默导入并立即设为当前记牌器追踪卡组"
-                                }
-                              >
-                                <Target className="h-3.5 w-3.5" />
-                                导入并追踪
-                              </button>
-
-                              {deck.deckUrl && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleOpenExternal(deck.deckUrl!)}
-                                  className="apple-btn-secondary inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-medium"
-                                  title="在系统浏览器打开只读原卡组页面"
-                                >
-                                  <ExternalLink className="h-3.5 w-3.5" />
-                                  原页面
-                                </button>
-                              )}
-                            </div>
-
-                            <button
-                              type="button"
-                              onClick={() => setExpandedDeckId(expanded ? null : deck.id)}
-                              className="apple-btn-secondary inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs"
-                            >
-                              <Layers className="h-3.5 w-3.5" />
-                              {expanded ? "收起卡表" : `卡表 (${deck.totalCards})`}
-                              {expanded ? (
-                                <ChevronUp className="h-3.5 w-3.5" />
-                              ) : (
-                                <ChevronDown className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          </div>
-
-                          {expanded && (
-                            <div className="border-t border-[var(--border)] pt-3 space-y-2.5">
-                              <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
-                                {deck.cards.map((card) => (
-                                  <div
-                                    key={`${deck.id}-${card.cardId}`}
-                                    title={card.text || card.name}
-                                    className="relative flex items-center justify-between overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-1 text-[11px]"
-                                  >
-                                    <div
-                                      className="pointer-events-none absolute inset-y-0 right-0 w-3/5 opacity-30 dark:opacity-40 bg-cover bg-center"
-                                      style={{ backgroundImage: `url(${cardTileUrl(card.cardId)})` }}
-                                    />
-                                    <div className="card-row-fade pointer-events-none absolute inset-0" />
-                                    <div className="relative flex items-center gap-1.5 min-w-0">
-                                      <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded bg-[var(--accent)] text-[10px] font-bold text-white">
-                                        {card.cost}
-                                      </span>
-                                      <span
-                                        className="h-1.5 w-1.5 shrink-0 rounded-full ring-1 ring-black/10 dark:ring-white/15"
-                                        style={{ backgroundColor: rarityAccent(card.rarity) }}
-                                      />
-                                      <span className="truncate font-medium text-[var(--text-primary)]">
-                                        {card.name}
-                                      </span>
-                                    </div>
-                                    <span
-                                      className={`relative ml-1 rounded border border-[var(--border)] bg-[var(--bg-elevated)]/90 px-1.5 py-[1px] text-[10px] font-bold ${
-                                        card.rarity.toUpperCase() === "LEGENDARY" && card.count === 1
-                                          ? "text-amber-500"
-                                          : "text-[var(--text-primary)]"
-                                      }`}
-                                    >
-                                      {card.rarity.toUpperCase() === "LEGENDARY" && card.count === 1
-                                        ? "★"
-                                        : `×${card.count}`}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-
-                              {deck.sideboards && deck.sideboards.length > 0 && (
-                                <div className="space-y-1.5 rounded-xl border border-purple-500/25 bg-purple-500/8 p-2.5">
-                                  {deck.sideboards.map((sb) => (
-                                    <div key={sb.ownerDbfId} className="space-y-1">
-                                      <div className="text-[10px] font-semibold text-purple-700 dark:text-purple-300">
-                                        侧板 · {sb.ownerName}
-                                      </div>
-                                      <div className="grid grid-cols-1 gap-1 sm:grid-cols-3">
-                                        {sb.cards.map((sc) => (
-                                          <div
-                                            key={`${sb.ownerDbfId}-${sc.cardId}`}
-                                            className="flex items-center gap-1.5 rounded-lg border border-purple-500/20 bg-[var(--bg-elevated)] px-2 py-1 text-[10px]"
-                                          >
-                                            <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-purple-500/20 text-[9px] font-bold text-purple-700 dark:text-purple-200">
-                                              {sc.cost}
-                                            </span>
-                                            <span className="truncate text-[var(--text-primary)]">
-                                              {sc.name}
-                                            </span>
-                                          </div>
-                                        ))}
-                                      </div>
-                                    </div>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                isTwoCol ? (
+                  <div className="grid grid-cols-2 gap-3 items-start">
+                    <div className="flex flex-col gap-3 min-w-0">
+                      {filteredDecks.map((deck, idx) =>
+                        idx % 2 === 0 ? renderDeckCard(deck, idx) : null
+                      )}
+                    </div>
+                    <div className="flex flex-col gap-3 min-w-0">
+                      {filteredDecks.map((deck, idx) =>
+                        idx % 2 === 1 ? renderDeckCard(deck, idx) : null
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {filteredDecks.map((deck, idx) => renderDeckCard(deck, idx))}
+                  </div>
+                )
               )}
             </div>
           )}

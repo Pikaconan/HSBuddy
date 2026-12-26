@@ -2,6 +2,7 @@ use crate::card_db::CardDb;
 use crate::models::{CardInfo, Deck, MechanicCounter};
 use std::collections::{HashMap, HashSet};
 
+mod catalog;
 mod deathknight;
 mod fabled;
 mod generic;
@@ -16,6 +17,11 @@ pub use legacy::{
     active_herald_times, detect_cthun_ability_bit, is_active_herald_card, is_active_imbue_card,
     is_deathrattle_herald_card, is_deathrattle_imbue_card, is_deathwing_card,
     is_imbue_hero_power_card, is_kindred_card, is_ultraxion_card, is_yshaarj_card,
+};
+
+pub use catalog::{
+    counter_definitions, is_known_counter, normalize_disabled_counters, CounterDefinition,
+    COUNTER_CATALOG,
 };
 
 pub const NZOTH_BASE_COST: i32 = 15;

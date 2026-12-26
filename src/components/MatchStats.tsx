@@ -6,6 +6,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  BrainCircuit,
   Clock,
   Copy,
   Film,
@@ -34,8 +35,10 @@ import {
   type RecorderStatus,
   type RecordingListItem,
   type RecordingStorageSummary,
+  type ReviewableMatchItem,
 } from "../types/tracker";
 import { ReplayVideoModal, formatBytes, formatTime } from "./ReplayVideoModal";
+import { AiReviewModal } from "./AiReviewModal";
 
 type FormatFilter = "ALL" | "STANDARD" | "WILD" | "CASUAL" | "OTHER";
 type DateRangeFilter = "ALL" | "TODAY" | "7D" | "30D";
@@ -108,6 +111,9 @@ export const MatchStats: React.FC<Props> = ({
   const [deletingBusy, setDeletingBusy] = useState(false);
 
   const [activeReplayMatch, setActiveReplayMatch] = useState<MatchRecord | null>(null);
+  const [reviewableMatches, setReviewableMatches] = useState<Record<string, ReviewableMatchItem>>({});
+  const [aiAdvisorEnabled, setAiAdvisorEnabled] = useState(false);
+  const [activeAiReview, setActiveAiReview] = useState<ReviewableMatchItem | null>(null);
   const [rowMessage, setRowMessage] = useState<string | null>(null);
   const matchPageSeqRef = React.useRef(0);
   const recordingsSeqRef = React.useRef(0);
@@ -147,6 +153,25 @@ export const MatchStats: React.FC<Props> = ({
       }
     }
   }, [formatFilter, dateRangeFilter, deckFilter, resultFilter, initiative, opponent, page]);
+
+  const loadReviewables = useCallback(async () => {
+    try {
+      const [list, settings] = await Promise.all([
+        api.listReviewableMatches(500),
+        api.getSettings().catch(() => null),
+      ]);
+      const map: Record<string, ReviewableMatchItem> = {};
+      for (const item of list) map[item.matchId] = item;
+      setReviewableMatches(map);
+      setAiAdvisorEnabled(Boolean(settings?.aiAdvisorEnabled));
+    } catch {
+      // Older databases / disabled plugin: simply no AI review buttons.
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadReviewables();
+  }, [loadReviewables, matches]);
 
   const fetchAllRecordings = useCallback(async () => {
     const seq = ++recordingsSeqRef.current;
@@ -412,147 +437,165 @@ export const MatchStats: React.FC<Props> = ({
 
   return (
     <div ref={top} className="space-y-4 scroll-mt-6">
-      {/* Top Sub-Tab Bar: Overview / Match Records / Recordings */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)] p-1">
-          <button
-            type="button"
-            onClick={() => setSubTab("overview")}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all ${
-              subTab === "overview"
-                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <BarChart3 className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>战绩总览</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab("matches")}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all ${
-              subTab === "matches"
-                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Swords className="h-3.5 w-3.5 text-rose-500" />
-            <span>对局记录</span>
-            <span
-              className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-secondary)] ${
-                subTab === "matches" ? "bg-[var(--bg-subtle)]" : "bg-[var(--bg-elevated)]"
-              }`}
-            >
-              {totalFilteredCount}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab("recordings")}
-            className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all ${
-              subTab === "recordings"
-                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            <Film className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>录像管理</span>
-            <span
-              className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-secondary)] ${
-                subTab === "recordings" ? "bg-[var(--bg-subtle)]" : "bg-[var(--bg-elevated)]"
-              }`}
-            >
-              {allRecordings.length}
-            </span>
-            {unlinkedRecCount > 0 && (
-              <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
-                {unlinkedRecCount} 未绑定
-              </span>
-            )}
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          {recorderStatus?.recording && (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/12 px-2.5 py-1 font-medium text-rose-700 dark:text-rose-200">
-              <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
-              正在录制 {formatTime(recorderStatus.elapsedSec)} · {recorderStatus.width}×
-              {recorderStatus.height} {recorderStatus.fps}fps
-              {recorderStatus.codec
-                ? ` · ${recorderStatus.codec === "hevc" ? "HEVC" : "H.264"}`
-                : ""}
-              {recorderStatus.zeroCopy ? " · GPU零拷贝" : ""}
-              {recorderStatus.hasAudio ? " · 含音效" : ""}
-            </span>
-          )}
-          {subTab !== "overview" && storageSummary && (
-            <span className="apple-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[var(--text-secondary)]">
-              <Film className="h-3 w-3 text-[var(--accent)]" />
-              录像 {storageSummary.totalCount} 局（自动保留最近 {maxRecordingCount} 局
-              {storageSummary.pinnedCount > 0 ? `，含 ${storageSummary.pinnedCount} 收藏` : ""}）·{" "}
-              <strong className="text-[var(--text-primary)]">
-                {formatBytes(storageSummary.totalBytes)}
-              </strong>
-            </span>
-          )}
-          {subTab !== "overview" && (
+      {/* Unified compact toolbar: sub-tabs on the left, context actions on the right */}
+      <div className="space-y-2.5">
+        <div className="apple-card flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-2xl px-4 py-2.5">
+          <div className="inline-flex flex-wrap items-center gap-0.5 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
             <button
               type="button"
-              onClick={() => api.openRecordingsRoot()}
-              className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1"
-              title="打开录像存放目录"
+              onClick={() => setSubTab("overview")}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                subTab === "overview"
+                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
             >
-              <FolderOpen className="h-3 w-3" /> 录像目录
+              <BarChart3 className="h-3 w-3 text-[var(--accent)]" />
+              <span>战绩总览</span>
             </button>
-          )}
-        </div>
-      </div>
-
-      {/* Mode Filter Bar (shared by Overview & Match Records) */}
-      {(subTab === "overview" || subTab === "matches") && (
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-[var(--border)] bg-[var(--bg-subtle)] p-1">
-            {filterTabs.map((t) => {
-              const active = formatFilter === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => {
-                    setFormatFilter(t.id);
-                    setOpponent("ALL");
-                    setDeckFilter("ALL");
-                    setPage(1);
-                  }}
-                  className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium transition-all ${
-                    active
-                      ? "apple-btn-primary font-semibold shadow-xs"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <span>{t.label}</span>
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono ${
-                      active
-                        ? "bg-white/20 text-white"
-                        : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
-                    }`}
-                  >
-                    {t.count}
-                  </span>
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              onClick={() => setSubTab("matches")}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                subTab === "matches"
+                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Swords className="h-3 w-3 text-rose-500" />
+              <span>对局记录</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-secondary)] ${
+                  subTab === "matches" ? "bg-[var(--bg-subtle)]" : "bg-[var(--bg-elevated)]"
+                }`}
+              >
+                {totalFilteredCount}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab("recordings")}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-all ${
+                subTab === "recordings"
+                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-strong)] font-semibold"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Film className="h-3 w-3 text-[var(--accent)]" />
+              <span>录像管理</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono text-[var(--text-secondary)] ${
+                  subTab === "recordings" ? "bg-[var(--bg-subtle)]" : "bg-[var(--bg-elevated)]"
+                }`}
+              >
+                {allRecordings.length}
+              </span>
+              {unlinkedRecCount > 0 && (
+                <span className="rounded-full bg-amber-500/20 px-1.5 py-0.2 text-[10px] font-semibold text-amber-600 dark:text-amber-300">
+                  {unlinkedRecCount} 未绑定
+                </span>
+              )}
+            </button>
           </div>
 
-          {formatFilter !== "ALL" && (
-            <span className="text-xs text-[var(--text-secondary)]">
-              当前筛选：
-              <strong className="text-[var(--accent-text)]">{activeFormatLabel}</strong>
-            </span>
-          )}
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {(subTab === "overview" || subTab === "matches") ? (
+              <div className="inline-flex flex-wrap items-center gap-0.5 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
+                {filterTabs.map((t) => {
+                  const active = formatFilter === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => {
+                        setFormatFilter(t.id);
+                        setOpponent("ALL");
+                        setDeckFilter("ALL");
+                        setPage(1);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition-all ${
+                        active
+                          ? "apple-btn-primary font-semibold shadow-xs"
+                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <span>{t.label}</span>
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono ${
+                          active
+                            ? "bg-white/20 text-white"
+                            : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        {t.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <>
+                {storageSummary && (
+                  <span className="apple-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] text-[var(--text-secondary)]">
+                    <Film className="h-3 w-3 text-[var(--accent)]" />
+                    录像 {storageSummary.totalCount} 局（自动保留最近 {maxRecordingCount} 局
+                    {storageSummary.pinnedCount > 0 ? `，含 ${storageSummary.pinnedCount} 收藏` : ""}）·{" "}
+                    <strong className="text-[var(--text-primary)]">
+                      {formatBytes(storageSummary.totalBytes)}
+                    </strong>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => api.openRecordingsRoot()}
+                  className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px]"
+                  title="打开录像存放目录"
+                >
+                  <FolderOpen className="h-3 w-3" /> 录像目录
+                </button>
+              </>
+            )}
+          </div>
         </div>
-      )}
+
+        {/* Secondary status strip: recording state + quick recording storage shortcut (keeps main toolbar balanced) */}
+        {(recorderStatus?.recording || subTab === "matches") && (
+          <div className="flex flex-wrap items-center justify-end gap-2 text-[11px]">
+            {recorderStatus?.recording && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/12 px-2.5 py-1 font-medium text-rose-700 dark:text-rose-200">
+                <span className="h-2 w-2 rounded-full bg-rose-500 animate-pulse" />
+                正在录制 {formatTime(recorderStatus.elapsedSec)} · {recorderStatus.width}×
+                {recorderStatus.height} {recorderStatus.fps}fps
+                {recorderStatus.codec
+                  ? ` · ${recorderStatus.codec === "hevc" ? "HEVC" : "H.264"}`
+                  : ""}
+                {recorderStatus.zeroCopy ? " · GPU零拷贝" : ""}
+                {recorderStatus.hasAudio ? " · 含音效" : ""}
+              </span>
+            )}
+            {subTab === "matches" && storageSummary && (
+              <span className="apple-subtle inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[var(--text-secondary)]">
+                <Film className="h-3 w-3 text-[var(--accent)]" />
+                录像 {storageSummary.totalCount} 局（自动保留最近 {maxRecordingCount} 局
+                {storageSummary.pinnedCount > 0 ? `，含 ${storageSummary.pinnedCount} 收藏` : ""}）·{" "}
+                <strong className="text-[var(--text-primary)]">
+                  {formatBytes(storageSummary.totalBytes)}
+                </strong>
+              </span>
+            )}
+            {subTab === "matches" && (
+              <button
+                type="button"
+                onClick={() => api.openRecordingsRoot()}
+                className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2.5 py-1"
+                title="打开录像存放目录"
+              >
+                <FolderOpen className="h-3 w-3" /> 录像目录
+              </button>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Sub-Tab 1: Overview */}
       {subTab === "overview" && (
@@ -1429,13 +1472,37 @@ export const MatchStats: React.FC<Props> = ({
                               )}
                             </td>
                             <td className="py-2.5 text-right">
-                              <button
-                                onClick={() => handleRequestDeleteMatch(m)}
-                                className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-rose-500/12 hover:text-rose-500 transition"
-                                title="删除战绩记录"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              <div className="inline-flex items-center justify-end gap-1">
+                                {reviewableMatches[m.id] && (
+                                  <button
+                                    type="button"
+                                    disabled={!aiAdvisorEnabled && !reviewableMatches[m.id].hasReview}
+                                    onClick={() => setActiveAiReview(reviewableMatches[m.id])}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1 text-[11px] font-semibold text-[var(--accent-text)] hover:brightness-105 transition disabled:opacity-45 disabled:cursor-not-allowed"
+                                    title={
+                                      !aiAdvisorEnabled && !reviewableMatches[m.id].hasReview
+                                        ? "请先开启「AI 军师与战后复盘」插件后再生成复盘"
+                                        : reviewableMatches[m.id].hasReview
+                                          ? "只读查看已缓存的 AI 深度复盘"
+                                          : "生成并查看该局的 AI 深度复盘"
+                                    }
+                                  >
+                                    <BrainCircuit className="h-3 w-3" />
+                                    {reviewableMatches[m.id].hasReview
+                                      ? "查看复盘"
+                                      : aiAdvisorEnabled
+                                        ? "AI 复盘"
+                                        : "需先启用"}
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() => handleRequestDeleteMatch(m)}
+                                  className="rounded-lg p-1 text-[var(--text-tertiary)] hover:bg-rose-500/12 hover:text-rose-500 transition"
+                                  title="删除战绩记录"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -1782,6 +1849,21 @@ export const MatchStats: React.FC<Props> = ({
             onRefresh();
             void fetchMatchPage();
             void fetchAllRecordings();
+          }}
+        />
+      )}
+
+      {activeAiReview && (
+        <AiReviewModal
+          match={activeAiReview}
+          onClose={() => setActiveAiReview(null)}
+          onReviewUpdated={(matchId, hasReview) => {
+            setReviewableMatches((prev) =>
+              prev[matchId] ? { ...prev, [matchId]: { ...prev[matchId], hasReview } } : prev
+            );
+            setActiveAiReview((prev) =>
+              prev && prev.matchId === matchId ? { ...prev, hasReview } : prev
+            );
           }}
         />
       )}

@@ -1,9 +1,9 @@
 use crate::models::{
     AppSettings, BnetAccount, ClassMatchupStat, DailyReportItem, DailyReportOverview, Deck,
     DeckCardEntry, DeckStatSummary, DurationSummary, FormatStatSummary, HourlyStatItem,
-    MatchDeckOption, MatchPageResult, MatchQueryFilter, MatchRecord, MatchStatsOverview, MatchupBreakdown,
-    MulliganCardStat, MulliganGuide, RecordingInfo, RecordingListItem,
-    SessionSummary, TurnMarker,
+    MatchAiReview, MatchDeckOption, MatchPageResult, MatchQueryFilter, MatchRecord,
+    MatchStatsOverview, MatchTimelineRecord, MatchupBreakdown, MulliganCardStat, MulliganGuide,
+    RecordingInfo, RecordingListItem, ReviewableMatchItem, SessionSummary, TurnMarker,
 };
 use chrono::{Duration as ChronoDuration, Local, TimeZone, Timelike};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection};
@@ -38,6 +38,16 @@ pub fn compute_deck_signature(hero_class: &str, format: u32, cards: &[DeckCardEn
         }
     }
     out
+}
+
+fn delete_match_rows(conn: &Connection, id: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM match_ai_reviews WHERE match_id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM match_timelines WHERE match_id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM matches WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 mod migrations;
@@ -661,7 +671,7 @@ impl Storage {
             "UPDATE recordings SET match_id = NULL WHERE match_id = ?1"
         };
         tx.execute(sql, [id]).map_err(|e| e.to_string())?;
-        self.delete_match(id)?;
+        delete_match_rows(&tx, id)?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1364,10 +1374,235 @@ impl Storage {
     }
 
     pub fn delete_match(&self, id: &str) -> Result<(), String> {
-        self.conn
-            .execute("DELETE FROM matches WHERE id = ?1", params![id])
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        delete_match_rows(&tx, id)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Persist a desensitized per-match round timeline, retaining only the most
+    /// recent 50 entries (`created_at ASC` oldest evicted first).
+    pub fn save_match_timeline(&self, record: &MatchTimelineRecord) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO match_timelines (
+                match_id, format, player_class, opponent_class, timeline_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(match_id) DO UPDATE SET
+                format = excluded.format,
+                player_class = excluded.player_class,
+                opponent_class = excluded.opponent_class,
+                timeline_json = excluded.timeline_json,
+                created_at = excluded.created_at",
+            params![
+                record.match_id,
+                record.format,
+                record.player_class,
+                record.opponent_class,
+                record.timeline_json,
+                record.created_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM match_timelines", [], |row| row.get(0))
             .map_err(|e| e.to_string())?;
-        Ok(())
+        let excess = (count - 50).max(0);
+        if excess > 0 {
+            tx.execute(
+                "DELETE FROM match_timelines WHERE match_id IN (
+                    SELECT match_id FROM match_timelines
+                    ORDER BY created_at ASC, rowid ASC LIMIT ?1
+                 )",
+                params![excess],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn get_match_timeline(&self, match_id: &str) -> Result<Option<MatchTimelineRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT match_id, format, player_class, opponent_class, timeline_json, created_at
+                 FROM match_timelines WHERE match_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![match_id], |row| {
+                Ok(MatchTimelineRecord {
+                    match_id: row.get(0)?,
+                    format: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    player_class: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    opponent_class: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    timeline_json: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(row) => Ok(Some(row.map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_match_review(&self, review: &MatchAiReview) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        // Refuse orphan writes when the parent match was deleted while the
+        // review request was still in flight.
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM matches WHERE id = ?1",
+                params![review.match_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let deleted_intent: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM deleted_match_recording_intents WHERE match_id = ?1",
+                params![review.match_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if exists == 0 || deleted_intent > 0 {
+            return Err("对局记录不存在或已被删除，无法保存复盘".to_string());
+        }
+        tx.execute(
+            "INSERT INTO match_ai_reviews (
+                match_id, model, review_markdown, prompt_tokens, completion_tokens, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(match_id) DO UPDATE SET
+                model = excluded.model,
+                review_markdown = excluded.review_markdown,
+                prompt_tokens = excluded.prompt_tokens,
+                completion_tokens = excluded.completion_tokens,
+                created_at = excluded.created_at",
+            params![
+                review.match_id,
+                review.model,
+                review.review_markdown,
+                review.prompt_tokens,
+                review.completion_tokens,
+                review.created_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn get_match_review(&self, match_id: &str) -> Result<Option<MatchAiReview>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT match_id, model, review_markdown, prompt_tokens, completion_tokens, created_at
+                 FROM match_ai_reviews WHERE match_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![match_id], |row| {
+                Ok(MatchAiReview {
+                    match_id: row.get(0)?,
+                    model: row.get(1)?,
+                    review_markdown: row.get(2)?,
+                    prompt_tokens: row.get(3)?,
+                    completion_tokens: row.get(4)?,
+                    created_at: row.get(5)?,
+                    cached: true,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(row) => Ok(Some(row.map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_reviewable_match(
+        &self,
+        match_id: &str,
+    ) -> Result<Option<ReviewableMatchItem>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.id, m.result, m.player_class, m.opponent_class, m.game_format,
+                        m.turns, m.played_at, m.deck_name, m.went_first,
+                        EXISTS(SELECT 1 FROM match_timelines t WHERE t.match_id = m.id),
+                        EXISTS(SELECT 1 FROM match_ai_reviews r WHERE r.match_id = m.id)
+                 FROM matches m
+                 WHERE m.id = ?1
+                   AND (EXISTS(SELECT 1 FROM match_timelines t WHERE t.match_id = m.id)
+                        OR EXISTS(SELECT 1 FROM match_ai_reviews r WHERE r.match_id = m.id))",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![match_id], |row| {
+                Ok(ReviewableMatchItem {
+                    match_id: row.get(0)?,
+                    result: row.get(1)?,
+                    player_class: row.get(2)?,
+                    opponent_class: row.get(3)?,
+                    game_format: row.get(4)?,
+                    turns: row.get(5)?,
+                    played_at: row.get(6)?,
+                    deck_name: row.get(7)?,
+                    went_first: row.get::<_, i32>(8)? != 0,
+                    has_timeline: row.get::<_, i32>(9)? != 0,
+                    has_review: row.get::<_, i32>(10)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(row) => Ok(Some(row.map_err(|e| e.to_string())?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_reviewable_matches(&self, limit: usize) -> Result<Vec<ReviewableMatchItem>, String> {
+        let limit = limit.clamp(1, 500) as i64;
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.id, m.result, m.player_class, m.opponent_class, m.game_format,
+                        m.turns, m.played_at, m.deck_name, m.went_first,
+                        EXISTS(SELECT 1 FROM match_timelines t WHERE t.match_id = m.id),
+                        EXISTS(SELECT 1 FROM match_ai_reviews r WHERE r.match_id = m.id)
+                 FROM matches m
+                 WHERE EXISTS(SELECT 1 FROM match_timelines t WHERE t.match_id = m.id)
+                    OR EXISTS(SELECT 1 FROM match_ai_reviews r WHERE r.match_id = m.id)
+                 ORDER BY m.played_at DESC, m.id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                Ok(ReviewableMatchItem {
+                    match_id: row.get(0)?,
+                    result: row.get(1)?,
+                    player_class: row.get(2)?,
+                    opponent_class: row.get(3)?,
+                    game_format: row.get(4)?,
+                    turns: row.get(5)?,
+                    played_at: row.get(6)?,
+                    deck_name: row.get(7)?,
+                    went_first: row.get::<_, i32>(8)? != 0,
+                    has_timeline: row.get::<_, i32>(9)? != 0,
+                    has_review: row.get::<_, i32>(10)? != 0,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn match_has_timeline(&self, match_id: &str) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM match_timelines WHERE match_id = ?1)",
+                params![match_id],
+                |row| row.get::<_, i32>(0),
+            )
+            .map(|v| v != 0)
+            .map_err(|e| e.to_string())
     }
 
     pub fn compute_stats(&self, format_filter: Option<&str>) -> Result<MatchStatsOverview, String> {
@@ -2996,4 +3231,198 @@ mod tests {
         let err_missing = storage.insert_recording(&mk_rec("rec-orphan", Some("m-transient-missing")));
         assert!(err_missing.is_err(), "Missing parent without delete intent must NOT silently swallow FK error");
     }
+
+    fn match_record(id: &str, played_at: i64) -> MatchRecord {
+        MatchRecord {
+            id: id.into(),
+            deck_id: None,
+            deck_name: Some("Fixture Deck".into()),
+            player_class: "MAGE".into(),
+            opponent_class: "HUNTER".into(),
+            opponent_name: Some("Private#9999".into()),
+            game_format: "STANDARD".into(),
+            result: "WIN".into(),
+            went_first: true,
+            turns: 8,
+            duration_sec: 200,
+            played_at,
+            recording: None,
+        }
+    }
+
+    fn timeline_record(match_id: &str, created_at: i64) -> MatchTimelineRecord {
+        MatchTimelineRecord {
+            match_id: match_id.into(),
+            format: "STANDARD".into(),
+            player_class: "MAGE".into(),
+            opponent_class: "HUNTER".into(),
+            timeline_json: "{\"result\":\"WIN\"}".into(),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn match_timelines_retain_only_latest_50_by_created_at() {
+        let storage = Storage::open_in_memory().unwrap();
+        for i in 0..55 {
+            storage
+                .save_match_timeline(&timeline_record(&format!("t-{i}"), 1000 + i))
+                .unwrap();
+        }
+        let count: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM match_timelines", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 50);
+        // Oldest 5 (t-0..t-4) evicted, t-5..t-54 remain.
+        for i in 0..5 {
+            assert!(storage
+                .get_match_timeline(&format!("t-{i}"))
+                .unwrap()
+                .is_none());
+        }
+        for i in 5..55 {
+            assert!(storage
+                .get_match_timeline(&format!("t-{i}"))
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn delete_match_cascades_timelines_and_ai_reviews() {
+        let storage = Storage::open_in_memory().unwrap();
+        for i in 0..2 {
+            let id = format!("m-{i}");
+            storage.insert_match(&match_record(&id, 100 + i)).unwrap();
+            storage
+                .save_match_timeline(&timeline_record(&id, 100 + i))
+                .unwrap();
+            storage
+                .save_match_review(&MatchAiReview {
+                    match_id: id.clone(),
+                    model: "deepseek-chat".into(),
+                    review_markdown: "## 本局总评".into(),
+                    prompt_tokens: Some(10),
+                    completion_tokens: Some(20),
+                    created_at: 100 + i,
+                    cached: true,
+                })
+                .unwrap();
+        }
+        let reviewable = storage.list_reviewable_matches(10).unwrap();
+        assert_eq!(reviewable.len(), 2);
+        assert!(reviewable[0].has_review);
+        assert!(reviewable[0].has_timeline);
+
+        storage.delete_match("m-0").unwrap();
+        assert_eq!(
+            storage
+                .conn
+                .query_row("SELECT COUNT(*) FROM match_timelines WHERE match_id='m-0'", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(storage.get_match_review("m-0").unwrap().is_none());
+        assert_eq!(storage.list_reviewable_matches(10).unwrap().len(), 1);
+
+        // delete_match_with_intent cascades too (delete files variant)
+        storage.delete_match_with_intent("m-1", true).unwrap();
+        assert!(storage.get_match_timeline("m-1").unwrap().is_none());
+        assert!(storage.get_match_review("m-1").unwrap().is_none());
+        assert!(storage.list_reviewable_matches(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn match_ai_reviews_roundtrip_and_force_flag_storage() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.insert_match(&match_record("m-r", 10)).unwrap();
+        storage.save_match_timeline(&timeline_record("m-r", 10)).unwrap();
+        storage
+            .save_match_review(&MatchAiReview {
+                match_id: "m-r".into(),
+                model: "deepseek-reasoner".into(),
+                review_markdown: "## 本局总评\n测试".into(),
+                prompt_tokens: Some(100),
+                completion_tokens: Some(200),
+                created_at: 10,
+                cached: false,
+            })
+            .unwrap();
+        let cached = storage.get_match_review("m-r").unwrap().unwrap();
+        assert!(cached.cached);
+        assert_eq!(cached.model, "deepseek-reasoner");
+        assert_eq!(cached.prompt_tokens, Some(100));
+        assert_eq!(cached.completion_tokens, Some(200));
+        assert_eq!(storage.get_match_timeline("m-r").unwrap().unwrap().format, "STANDARD");
+    }
+
+
+    #[test]
+    fn save_match_review_rejects_deleted_or_missing_parent_match() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.insert_match(&match_record("m-deleted", 10)).unwrap();
+        storage.delete_match("m-deleted").unwrap();
+        let review = MatchAiReview {
+            match_id: "m-deleted".into(),
+            model: "deepseek-chat".into(),
+            review_markdown: "## 本局总评\n晚到的复盘".into(),
+            prompt_tokens: Some(1),
+            completion_tokens: Some(2),
+            created_at: 10,
+            cached: false,
+        };
+        let err = storage.save_match_review(&review).unwrap_err();
+        assert!(err.contains("已被删除") || err.contains("不存在"));
+        assert!(storage.get_match_review("m-deleted").unwrap().is_none());
+
+        // Missing parent without any delete intent is also rejected.
+        let orphan = MatchAiReview {
+            match_id: "missing".into(),
+            ..review
+        };
+        assert!(storage.save_match_review(&orphan).is_err());
+        assert!(storage.get_match_review("missing").unwrap().is_none());
+
+        // Explicit delete intent with a lingering row (should never happen) is rejected too.
+        storage.insert_match(&match_record("m-intent", 11)).unwrap();
+        storage.record_deleted_match_intent("m-intent", false).unwrap();
+        let intent_review = MatchAiReview {
+            match_id: "m-intent".into(),
+            model: "m".into(),
+            review_markdown: "x".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            created_at: 11,
+            cached: false,
+        };
+        assert!(storage.save_match_review(&intent_review).is_err());
+        assert!(storage.get_match_review("m-intent").unwrap().is_none());
+    }
+
+    #[test]
+    fn reviewable_list_keeps_matches_with_only_cached_reviews() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage.insert_match(&match_record("m-cached", 20)).unwrap();
+        // No timeline row (e.g. rolled out of the 50-match cap), only a cached review.
+        storage
+            .save_match_review(&MatchAiReview {
+                match_id: "m-cached".into(),
+                model: "deepseek-chat".into(),
+                review_markdown: "## 本局总评".into(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+                created_at: 20,
+                cached: true,
+            })
+            .unwrap();
+        let list = storage.list_reviewable_matches(5).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].match_id, "m-cached");
+        assert!(list[0].has_review);
+        assert!(!list[0].has_timeline);
+        assert!(storage.get_reviewable_match("m-cached").unwrap().is_some());
+        assert!(storage.get_match_review("m-cached").unwrap().is_some());
+    }
+
 }

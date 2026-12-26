@@ -1,34 +1,18 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   BarChart3,
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   ClipboardPaste,
   Copy,
   Layers,
-  Link2,
   Plus,
-  RefreshCw,
   Search,
   Sparkles,
   Star,
   Trash2,
-  X,
 } from "lucide-react";
-import { api, events } from "../lib/tauri";
-import {
-  MULLIGAN_RANK_OPTIONS,
-  formatGamesCount,
-  formatImpact,
-  formatMulliganScope,
-  formatSyncAge,
-  getMulliganRankLabel,
-  getMulliganVerdict,
-  impactTextClass,
-  normalizeMulliganRank,
-} from "../lib/mulligan";
+import { api } from "../lib/tauri";
 import {
   CLASS_META,
   cardRenderUrl,
@@ -38,9 +22,6 @@ import {
   type Deck,
   type DeckStatSummary,
   type DecodedDeckPreview,
-  type MulliganCardStat,
-  type MulliganGuide,
-  type MulliganRankBracket,
   type ResolvedDeckCard,
 } from "../types/tracker";
 
@@ -173,77 +154,12 @@ export const DeckLibrary: React.FC<Props> = ({
     top: number;
   } | null>(null);
   const [failedRenderIds, setFailedRenderIds] = useState<Record<string, boolean>>({});
-  const [mulliganGuides, setMulliganGuides] = useState<MulliganGuide[]>([]);
-  const [mulliganRank, setMulliganRank] = useState<MulliganRankBracket>("diamond_to_legend");
-  const [mulliganCoinTab, setMulliganCoinTab] = useState<"all" | "first" | "coin">("all");
-  const [mulliganOppFilter, setMulliganOppFilter] = useState<string>("ALL");
-  const [mulliganExpanded, setMulliganExpanded] = useState(false);
-  const [syncingMulligan, setSyncingMulligan] = useState(false);
-  const [mulliganNotice, setMulliganNotice] = useState<{
-    tone: "info" | "error";
-    text: string;
-  } | null>(null);
-  const [showLinkEditor, setShowLinkEditor] = useState(false);
-  const [linkInput, setLinkInput] = useState("");
-  const [linkingHsguru, setLinkingHsguru] = useState(false);
   const [copiedDeckId, setCopiedDeckId] = useState<string | null>(null);
-  const mulliganReqSeqRef = React.useRef(0);
   const cardsReqSeqRef = React.useRef(0);
-
-  const refreshMulliganGuides = useCallback(
-    (deckId: string | null, rankOverride?: MulliganRankBracket) => {
-      const seq = ++mulliganReqSeqRef.current;
-      if (!deckId) {
-        setMulliganGuides([]);
-        return;
-      }
-      api
-        .listDeckMulliganGuides(deckId, rankOverride ?? mulliganRank)
-        .then((list) => {
-          if (seq !== mulliganReqSeqRef.current) return;
-          setMulliganGuides(list);
-        })
-        .catch(() => {
-          if (seq !== mulliganReqSeqRef.current) return;
-          setMulliganGuides([]);
-        });
-    },
-    [mulliganRank]
-  );
-
-  useEffect(() => {
-    api
-      .getSettings()
-      .then((s) => setMulliganRank(normalizeMulliganRank(s.mulliganRank)))
-      .catch(() => {});
-    const unlisten = events.onSettingsUpdated((s) => {
-      setMulliganRank(normalizeMulliganRank(s.mulliganRank));
-    });
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, []);
 
   useEffect(() => {
     setHoveredCard(null);
   }, [selectedId, decks]);
-
-  useEffect(() => {
-    setMulliganGuides([]);
-    setMulliganNotice(null);
-    setShowLinkEditor(false);
-    setMulliganOppFilter("ALL");
-    refreshMulliganGuides(selectedId, mulliganRank);
-  }, [selectedId, decks, mulliganRank, refreshMulliganGuides]);
-
-  useEffect(() => {
-    const unlisten = events.onMulliganGuideUpdated(() => {
-      refreshMulliganGuides(selectedId, mulliganRank);
-    });
-    return () => {
-      unlisten.then((fn) => fn());
-    };
-  }, [selectedId, mulliganRank, refreshMulliganGuides]);
 
   const handleCardMouseEnter = (
     card: ResolvedDeckCard,
@@ -283,124 +199,6 @@ export const DeckLibrary: React.FC<Props> = ({
         setResolvedCards([]);
       });
   }, [selectedId, decks]);
-
-  const availableOppClasses = useMemo(() => {
-    const set = new Set<string>(["ALL"]);
-    for (const g of mulliganGuides) {
-      if (g.opponentClass) set.add(g.opponentClass.toUpperCase());
-    }
-    return Array.from(set);
-  }, [mulliganGuides]);
-
-  const activeMulliganGuide = useMemo(() => {
-    if (mulliganGuides.length === 0) return null;
-    return (
-      mulliganGuides.find(
-        (g) => g.coinMode === mulliganCoinTab && g.opponentClass.toUpperCase() === mulliganOppFilter
-      ) ?? null
-    );
-  }, [mulliganGuides, mulliganCoinTab, mulliganOppFilter]);
-
-  // Keep coin tab synced to an available mode whenever opponent filter or cached guides change
-  useEffect(() => {
-    if (mulliganGuides.length === 0) return;
-    const exactExists = mulliganGuides.some(
-      (g) => g.coinMode === mulliganCoinTab && g.opponentClass.toUpperCase() === mulliganOppFilter
-    );
-    if (exactExists) return;
-    const forOpp = mulliganGuides.filter(
-      (g) => g.opponentClass.toUpperCase() === mulliganOppFilter
-    );
-    if (forOpp.length > 0) {
-      const preferred =
-        forOpp.find((g) => g.coinMode === "all") ??
-        forOpp.find((g) => g.coinMode === "first") ??
-        forOpp[0];
-      if (preferred && (preferred.coinMode === "all" || preferred.coinMode === "first" || preferred.coinMode === "coin")) {
-        setMulliganCoinTab(preferred.coinMode);
-      }
-    }
-  }, [mulliganGuides, mulliganCoinTab, mulliganOppFilter]);
-
-  const overallStatMap = useMemo(() => {
-    const guide =
-      mulliganGuides.find((g) => g.coinMode === "all" && g.opponentClass.toUpperCase() === "ALL") ??
-      mulliganGuides[0];
-    const byDbf = new Map<number, MulliganCardStat>();
-    const byCardId = new Map<string, MulliganCardStat>();
-    if (guide) {
-      for (const c of guide.cards) {
-        if (c.dbfId > 0) byDbf.set(c.dbfId, c);
-        if (c.cardId) byCardId.set(c.cardId, c);
-      }
-    }
-    return { byDbf, byCardId };
-  }, [mulliganGuides]);
-
-  const handleLinkHsguru = async () => {
-    if (!selectedDeck || !linkInput.trim()) return;
-    setLinkingHsguru(true);
-    setMulliganNotice(null);
-    try {
-      const updated = await api.linkDeckHsguru(selectedDeck.id, linkInput.trim());
-      setShowLinkEditor(false);
-      setLinkInput("");
-      const tag = updated.hsguruDeckId
-        ? `ID ${updated.hsguruDeckId}`
-        : updated.hsguruArchetype
-          ? `原型 ${updated.hsguruArchetype}`
-          : "已绑定";
-      setMulliganNotice({
-        tone: "info",
-        text: `已关联驴子网（${tag}）；云端留牌同步接入中，已缓存数据仍可正常查看。`,
-      });
-      onDecksChanged();
-      refreshMulliganGuides(selectedDeck.id);
-    } catch (e) {
-      setMulliganNotice({ tone: "error", text: String(e) });
-    } finally {
-      setLinkingHsguru(false);
-    }
-  };
-
-  const handleChangeMulliganRank = async (nextRank: MulliganRankBracket) => {
-    setMulliganRank(nextRank);
-    setMulliganNotice(null);
-    try {
-      await api.setMulliganRank(nextRank);
-    } catch (e) {
-      console.error("Failed to save mulligan rank:", e);
-    }
-    refreshMulliganGuides(selectedId, nextRank);
-  };
-
-  const handleSyncMulligan = async () => {
-    if (!selectedDeck) return;
-    setSyncingMulligan(true);
-    setMulliganNotice(null);
-    try {
-      const synced = await api.syncDeckMulligan(selectedDeck.id, true, mulliganRank);
-      const count = synced[0]?.cards.length ?? 0;
-      const modes = synced
-        .map((g) => (g.coinMode === "first" ? "先手" : g.coinMode === "coin" ? "后手" : "综合"))
-        .join(" / ");
-      setMulliganNotice({
-        tone: "info",
-        text: `同步成功（${getMulliganRankLabel(mulliganRank)}）：已缓存 ${count} 张卡牌（${modes}）`,
-      });
-      setMulliganExpanded(true);
-      onDecksChanged();
-      refreshMulliganGuides(selectedDeck.id, mulliganRank);
-    } catch (e) {
-      const text = String(e);
-      setMulliganNotice({
-        tone: text.includes("云端留牌同步接入中") ? "info" : "error",
-        text,
-      });
-    } finally {
-      setSyncingMulligan(false);
-    }
-  };
 
   const manaCurve = useMemo(() => {
     const buckets = [0, 0, 0, 0, 0, 0, 0, 0]; // 0,1,2,3,4,5,6,7+
@@ -483,10 +281,10 @@ export const DeckLibrary: React.FC<Props> = ({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 lg:space-y-0 lg:flex lg:flex-col lg:gap-4 lg:flex-1 lg:min-h-0">
       {/* Clipboard auto-detected banner */}
       {clipboardPreview && (
-        <div className="flex items-center justify-between gap-4 rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-3">
+        <div className="flex shrink-0 items-center justify-between gap-4 rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-3">
           <div className="flex items-center gap-3">
             <ClipboardPaste className="h-5 w-5 text-[var(--accent)] shrink-0" />
             <div>
@@ -521,7 +319,7 @@ export const DeckLibrary: React.FC<Props> = ({
       )}
 
       {/* Import Box */}
-      <div className="apple-card rounded-2xl p-4">
+      <div className="apple-card shrink-0 rounded-2xl p-4">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
             <Plus className="h-4 w-4 text-[var(--accent)]" />
@@ -561,16 +359,16 @@ export const DeckLibrary: React.FC<Props> = ({
       </div>
 
       {/* Main Split: Deck List + Selected Deck Detail */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:flex-1 lg:min-h-0">
         {/* Left: Deck List */}
-        <div className="lg:col-span-5 space-y-2.5">
-          <div className="flex items-center justify-between px-1">
+        <div className="lg:col-span-5 flex flex-col gap-2.5 lg:min-h-0">
+          <div className="flex shrink-0 items-center justify-between px-1">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
               已保存卡组 ({visibleDecks.length}/{decks.length})
             </h3>
           </div>
           {decks.length > 0 && (
-            <div className="space-y-2">
+            <div className="shrink-0 space-y-2">
               <label className="apple-input flex items-center gap-2 rounded-xl px-3 py-2 text-xs">
                 <Search className="h-3.5 w-3.5 text-[var(--text-tertiary)]" />
                 <input type="search" aria-label="搜索卡组" value={search} onChange={(e) => setSearch(e.target.value)}
@@ -604,7 +402,7 @@ export const DeckLibrary: React.FC<Props> = ({
               <button className="ml-2 text-[var(--accent-text)]" onClick={resetFilters}>清空筛选</button>
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-2 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:pr-1">
               {visibleDecks.map((d) => {
                 const summary = statsById.get(d.id);
                 const starred = favorites.has(d.id);
@@ -702,10 +500,10 @@ export const DeckLibrary: React.FC<Props> = ({
         </div>
 
         {/* Right: Mana Curve & Card List */}
-        <div className="apple-card lg:col-span-7 rounded-2xl p-4">
+        <div className="apple-card lg:col-span-7 rounded-2xl p-4 lg:h-full lg:min-h-0 lg:flex lg:flex-col">
           {selectedDeck ? (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
+            <div className="flex flex-col gap-4 lg:min-h-0 lg:flex-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3 shrink-0">
                 <div className="min-w-0">
                   <h3 className="break-all text-base font-bold text-[var(--text-primary)]">
                     {selectedDeck.name}
@@ -753,7 +551,7 @@ export const DeckLibrary: React.FC<Props> = ({
               </div>
 
               {/* Mana Curve */}
-              <div className="apple-subtle rounded-xl p-3">
+              <div className="apple-subtle rounded-xl p-3 shrink-0">
                 <div className="mb-2 text-[11px] font-medium text-[var(--text-secondary)]">
                   法力曲线
                 </div>
@@ -780,341 +578,13 @@ export const DeckLibrary: React.FC<Props> = ({
                 </div>
               </div>
 
-              {/* Mulligan Guide Sync & Table */}
-              <div className="apple-subtle rounded-xl p-3 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <BarChart3 className="h-3.5 w-3.5 text-[var(--accent)] shrink-0" />
-                    <span className="text-xs font-semibold text-[var(--text-primary)]">
-                      起手留牌数据（驴子网）
-                    </span>
-                    {selectedDeck.hsguruDeckId || selectedDeck.hsguruArchetype ? (
-                      <span className="truncate rounded-full border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                        {selectedDeck.hsguruDeckId
-                          ? `Deck #${selectedDeck.hsguruDeckId}`
-                          : selectedDeck.hsguruArchetype}
-                        {selectedDeck.hsguruDeckId && selectedDeck.hsguruArchetype
-                          ? ` · ${selectedDeck.hsguruArchetype}`
-                          : ""}
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-[var(--text-tertiary)]">
-                        未绑定（同步时将自动匹配热门卡组）
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <select
-                      value={mulliganRank}
-                      onChange={(e) =>
-                        handleChangeMulliganRank(normalizeMulliganRank(e.target.value))
-                      }
-                      title="留牌数据段位筛选"
-                      className="apple-input rounded-lg px-2 py-1 text-[11px] font-medium"
-                    >
-                      {MULLIGAN_RANK_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowLinkEditor((v) => !v);
-                        setLinkInput(
-                          selectedDeck.hsguruDeckId || selectedDeck.hsguruArchetype || ""
-                        );
-                      }}
-                      className="apple-btn-secondary inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium"
-                    >
-                      <Link2 className="h-3 w-3" />
-                      绑定ID
-                    </button>
-                    <button
-                      type="button"
-                      disabled={syncingMulligan}
-                      onClick={handleSyncMulligan}
-                      className="apple-btn-primary inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`h-3 w-3 ${syncingMulligan ? "animate-spin" : ""}`}
-                      />
-                      {syncingMulligan ? "同步中..." : "同步留牌"}
-                    </button>
-                    {mulliganGuides.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setMulliganExpanded((v) => !v)}
-                        className="apple-btn-secondary inline-flex items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] font-medium"
-                      >
-                        {mulliganExpanded ? (
-                          <>
-                            收起 <ChevronUp className="h-3 w-3" />
-                          </>
-                        ) : (
-                          <>
-                            留牌榜 <ChevronDown className="h-3 w-3" />
-                          </>
-                        )}
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Cached status line */}
-                {activeMulliganGuide ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[var(--text-secondary)]">
-                    <span>
-                      {getMulliganRankLabel(mulliganRank)} · 已缓存{" "}
-                      {activeMulliganGuide.cards.length} 张牌 ·{" "}
-                      {mulliganGuides
-                        .filter((g) => g.opponentClass.toUpperCase() === "ALL")
-                        .map((g) =>
-                          g.coinMode === "first"
-                            ? "先手"
-                            : g.coinMode === "coin"
-                              ? "后手"
-                              : "综合"
-                        )
-                        .join("/") || "综合"}
-                      {availableOppClasses.length > 1
-                        ? ` + ${availableOppClasses.length - 1} 个职业对阵`
-                        : ""}
-                    </span>
-                    <span>{formatSyncAge(activeMulliganGuide.fetchedAt)}</span>
-                  </div>
-                ) : (selectedDeck.hsguruDeckId || selectedDeck.hsguruArchetype) ? (
-                  <div className="text-[10px] text-[var(--text-tertiary)]">
-                    「{getMulliganRankLabel(mulliganRank)}」暂未缓存；云端留牌同步接入中，已缓存数据仍可正常查看
-                  </div>
-                ) : null}
-
-                {/* Inline HSGuru link editor */}
-                {showLinkEditor && (
-                  <div className="flex items-center gap-1.5 pt-0.5">
-                    <input
-                      value={linkInput}
-                      onChange={(e) => setLinkInput(e.target.value)}
-                      placeholder="输入驴子网数字 ID（如 43673340）、卡组链接或原型英文名"
-                      className="apple-input flex-1 rounded-lg px-2.5 py-1.5 text-[11px]"
-                    />
-                    <button
-                      type="button"
-                      disabled={linkingHsguru || !linkInput.trim()}
-                      onClick={handleLinkHsguru}
-                      className="apple-btn-primary rounded-lg px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-40"
-                    >
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowLinkEditor(false)}
-                      className="apple-btn-secondary rounded-lg p-1.5"
-                      title="取消"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                )}
-
-                {/* Feedback / Error notice */}
-                {mulliganNotice && (
-                  <div
-                    className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11px] ${
-                      mulliganNotice.tone === "error"
-                        ? "border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300"
-                        : mulliganNotice.tone === "info"
-                          ? "border border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
-                          : "border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                    }`}
-                  >
-                    <span className="leading-snug flex-1">{mulliganNotice.text}</span>
-                    <button
-                      type="button"
-                      onClick={() => setMulliganNotice(null)}
-                      className="shrink-0 opacity-70 hover:opacity-100"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                )}
-
-                {/* Expanded Mulligan Ranking Table */}
-                {mulliganExpanded && mulliganGuides.length > 0 && (
-                  <div className="space-y-2 border-t border-[var(--border)] pt-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11px]">
-                        {(
-                          [
-                            { id: "all", label: "综合" },
-                            { id: "first", label: "先手" },
-                            { id: "coin", label: "后手" },
-                          ] as const
-                        ).map((tab) => {
-                          const hasMode = mulliganGuides.some(
-                            (g) =>
-                              g.coinMode === tab.id &&
-                              g.opponentClass.toUpperCase() === mulliganOppFilter
-                          );
-                          const active = mulliganCoinTab === tab.id;
-                          return (
-                            <button
-                              key={tab.id}
-                              type="button"
-                              disabled={!hasMode && !active}
-                              onClick={() => setMulliganCoinTab(tab.id)}
-                              className={`rounded-md px-2.5 py-0.5 font-medium transition ${
-                                active
-                                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] shadow-xs font-semibold"
-                                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-35"
-                              }`}
-                            >
-                              {tab.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      {availableOppClasses.length > 1 && (
-                        <select
-                          value={mulliganOppFilter}
-                          onChange={(e) => {
-                            const nextOpp = e.target.value;
-                            setMulliganOppFilter(nextOpp);
-                            const forOpp = mulliganGuides.filter(
-                              (g) => g.opponentClass.toUpperCase() === nextOpp
-                            );
-                            if (
-                              forOpp.length > 0 &&
-                              !forOpp.some((g) => g.coinMode === mulliganCoinTab)
-                            ) {
-                              const preferred =
-                                forOpp.find((g) => g.coinMode === "all") ??
-                                forOpp.find((g) => g.coinMode === "first") ??
-                                forOpp[0];
-                              if (
-                                preferred &&
-                                (preferred.coinMode === "all" ||
-                                  preferred.coinMode === "first" ||
-                                  preferred.coinMode === "coin")
-                              ) {
-                                setMulliganCoinTab(preferred.coinMode);
-                              }
-                            }
-                          }}
-                          className="apple-input rounded-lg px-2 py-1 text-[11px]"
-                        >
-                          {availableOppClasses.map((opp) => (
-                            <option key={opp} value={opp}>
-                              {opp === "ALL"
-                                ? "对阵：全职业"
-                                : `对阵：${CLASS_META[opp]?.zh ?? opp}`}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-
-                    {activeMulliganGuide ? (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between text-[10px] text-[var(--text-tertiary)] px-0.5">
-                          <span>
-                            当前表格口径：{formatMulliganScope(activeMulliganGuide)}
-                          </span>
-                          <span>
-                            {activeMulliganGuide.sourceKey.startsWith("arch:")
-                              ? "原型汇总数据"
-                              : "精确卡组数据"}
-                          </span>
-                        </div>
-                        <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)]">
-                      <table className="w-full text-left text-[11px]">
-                        <thead className="sticky top-0 bg-[var(--bg-subtle)] text-[10px] text-[var(--text-secondary)] border-b border-[var(--border)]">
-                          <tr>
-                            <th className="py-1.5 pl-2.5 pr-2 font-medium">卡牌</th>
-                            <th className="py-1.5 px-2 font-medium">建议</th>
-                            <th className="py-1.5 px-2 text-right font-medium">起手胜率影响</th>
-                            <th className="py-1.5 px-2 text-right font-medium">主动留牌影响</th>
-                            <th className="py-1.5 pl-2 pr-2.5 text-right font-medium">抽到胜率影响</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[var(--border)]">
-                          {activeMulliganGuide.cards.map((row) => {
-                            const verdict = getMulliganVerdict(row);
-                            return (
-                              <tr
-                                key={`${row.dbfId}-${row.cardId}`}
-                                className="hover:bg-[var(--bg-hover)]/60"
-                              >
-                                <td className="py-1.5 pl-2.5 pr-2">
-                                  <div className="flex items-center gap-1.5 min-w-0">
-                                    <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded bg-[var(--accent)] text-[10px] font-bold text-white">
-                                      {row.cost}
-                                    </span>
-                                    <span className="truncate font-medium text-[var(--text-primary)] max-w-[140px]">
-                                      {row.name}
-                                    </span>
-                                  </div>
-                                </td>
-                                <td className="py-1.5 px-2">
-                                  <span
-                                    className={`inline-block rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${verdict.badgeClass}`}
-                                  >
-                                    {verdict.label}
-                                  </span>
-                                </td>
-                                <td className="py-1.5 px-2 text-right font-mono">
-                                  <div
-                                    className={`font-semibold ${impactTextClass(row.mulliganImpact)}`}
-                                  >
-                                    {formatImpact(row.mulliganImpact)}
-                                  </div>
-                                  <div className="text-[9px] text-[var(--text-tertiary)]">
-                                    {formatGamesCount(row.mulliganSamples)}
-                                  </div>
-                                </td>
-                                <td className="py-1.5 px-2 text-right font-mono">
-                                  <div
-                                    className={`font-medium ${impactTextClass(row.keptImpact)}`}
-                                  >
-                                    {formatImpact(row.keptImpact)}
-                                  </div>
-                                  <div className="text-[9px] text-[var(--text-tertiary)]">
-                                    {formatGamesCount(row.keptSamples)}
-                                  </div>
-                                </td>
-                                <td
-                                  className={`py-1.5 pl-2 pr-2.5 text-right font-mono ${impactTextClass(row.drawnImpact)}`}
-                                >
-                                  {formatImpact(row.drawnImpact)}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                      </div>
-                    ) : (
-                      <div className="rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg)] px-3 py-4 text-center text-[11px] text-[var(--text-tertiary)]">
-                        当前筛选组合暂无缓存数据，请切换其他先后手/职业或重新同步。
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
               {/* Cards */}
               <div
                 onScroll={() => setHoveredCard(null)}
                 onMouseLeave={() => setHoveredCard(null)}
-                className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 max-h-[340px] overflow-y-auto pr-1"
+                className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 auto-rows-max max-h-[340px] overflow-y-auto pr-1 content-start lg:flex-1 lg:min-h-0 lg:max-h-none"
               >
                 {resolvedCards.map((c) => {
-                  const mStat =
-                    overallStatMap.byDbf.get(c.dbfId) ?? overallStatMap.byCardId.get(c.cardId);
                   return (
                     <div
                       key={`${c.cardId}-${c.dbfId}`}
@@ -1142,14 +612,6 @@ export const DeckLibrary: React.FC<Props> = ({
                         </span>
                       </div>
                       <div className="relative ml-2 flex items-center gap-1 shrink-0">
-                        {mStat?.mulliganImpact != null && (
-                          <span
-                            title={`起手胜率影响 ${formatImpact(mStat.mulliganImpact)}（${formatGamesCount(mStat.mulliganSamples)}）`}
-                            className={`rounded-md border border-[var(--border)] bg-[var(--bg-elevated)]/90 px-1 py-0.5 font-mono text-[10px] font-semibold backdrop-blur-xs ${impactTextClass(mStat.mulliganImpact)}`}
-                          >
-                            {formatImpact(mStat.mulliganImpact)}
-                          </span>
-                        )}
                         <span
                           className={`rounded-md border border-[var(--border)] bg-[var(--bg-elevated)]/90 px-1.5 py-0.5 text-[11px] font-bold backdrop-blur-xs ${
                             c.rarity === "LEGENDARY"
@@ -1166,7 +628,7 @@ export const DeckLibrary: React.FC<Props> = ({
               </div>
             </div>
           ) : (
-            <div className="flex h-full min-h-[260px] items-center justify-center text-xs text-[var(--text-tertiary)]">
+            <div className="flex h-full min-h-[260px] items-center justify-center text-xs text-[var(--text-tertiary)] lg:min-h-0 lg:flex-1">
               选择左侧卡组查看法力曲线与卡牌明细
             </div>
           )}
